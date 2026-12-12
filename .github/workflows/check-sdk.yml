@@ -6,10 +6,6 @@ on:
         description: Platform selection from the caller.
         type: string
         default: all
-      package-documentation:
-        description: Compatibility input for older workflow callers. Source checks run for every change.
-        type: string
-        default: ""
       source-macos:
         description: macOS version that runs source and binding checks.
         type: string
