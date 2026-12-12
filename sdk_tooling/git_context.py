@@ -1,9 +1,12 @@
 """Select a checkout without inheriting repository paths from Git hooks."""
 
 import os
+import re
 import subprocess
 
 INSPECTION_OPTIONS = ("-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false")
+
+_SOURCE_URL = re.compile(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/([A-Za-z0-9._~/-]+)")
 
 _REPOSITORY_VARIABLES = {
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -21,6 +24,24 @@ _REPOSITORY_VARIABLES = {
     "GIT_SHALLOW_FILE",
     "GIT_WORK_TREE",
 }
+
+
+def source_url(url):
+    """Require an exact HTTPS Git URL that can be written literally to Git configuration."""
+    match = _SOURCE_URL.fullmatch(url) if isinstance(url, str) else None
+    if match:
+        host, port, path = match.groups()
+        if (
+            len(host) <= 253
+            and all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.split(".")
+            )
+            and (port is None or (port != "443" and int(port) <= 65535))
+            and all(part.lower() not in ("", ".", "..", ".git") for part in path.split("/"))
+        ):
+            return url
+    raise ValueError("Select a canonical HTTPS Git URL without credentials, query or fragment")
 
 
 def repository_environment(environment=None):

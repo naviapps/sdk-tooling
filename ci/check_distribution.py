@@ -21,6 +21,7 @@ c_headers = import_module("sdk_tooling.c_headers")
 check_options = import_module("sdk_tooling.check_options")
 dotnet_tools = import_module("sdk_tooling.dotnet")
 manifest = import_module("sdk_tooling.manifest")
+producer_tooling = import_module("ci.producer_tooling")
 nuget = import_module("sdk_tooling.nuget")
 distribution = import_module("sdk_tooling.distribution")
 exact_cbindgen_pin = import_module("sdk_tooling.hosted_windows").exact_cbindgen_pin
@@ -29,6 +30,7 @@ temporary_workspace = import_module("sdk_tooling.workspaces").temporary_workspac
 
 REVISION = re.compile(r"[a-f0-9]{40}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
+GITHUB_REPOSITORY = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PLATFORMS = distribution.PLATFORMS
 EXCLUDED_CHILD_VARIABLES = {
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
@@ -108,18 +110,6 @@ def pinned_cli(tooling):
     return (sys.executable, "-I", "-B", str(tooling / launcher))
 
 
-def mise_configuration(source):
-    if (source / "mise.toml").exists():
-        return tomllib.loads(read_regular(source, "mise.toml").decode("utf-8"))
-    return {}
-
-
-def tooling_revision(source, repository):
-    return adapters.tooling_task_revision(
-        mise_configuration(source), f"https://github.com/{repository}.git"
-    )
-
-
 def has_dotnet_pin(source):
     path = source / "global.json"
     if not (path.exists() or path.is_symlink()):
@@ -182,7 +172,9 @@ def workflow_plan(source, plan, pin, *, windows_on_arm=False):
         "xcframeworks": str("macos" in plan and builds_xcframeworks(source, "macos")).lower(),
         "nuget": str(combined).lower(),
         "windows-cbindgen": (
-            exact_cbindgen_pin(mise_configuration(source).get("tools")) if hosted_windows else ""
+            exact_cbindgen_pin(producer_tooling.mise_configuration(source).get("tools"))
+            if hosted_windows
+            else ""
         ),
         "windows-rust": windows_rust_pin(source) if hosted_windows else "",
     }
@@ -436,8 +428,8 @@ def main(argv=None):
     owner = repository.partition("/")[0]
     sdk_repository = f"{owner}/{args.sdk}"
     if (
-        not adapters.GITHUB_REPOSITORY.fullmatch(repository)
-        or not adapters.GITHUB_REPOSITORY.fullmatch(sdk_repository)
+        not GITHUB_REPOSITORY.fullmatch(repository)
+        or not GITHUB_REPOSITORY.fullmatch(sdk_repository)
         or ".." in sdk_repository
         or sdk_repository.endswith(".git")
         or not REVISION.fullmatch(args.revision)
@@ -469,7 +461,7 @@ def main(argv=None):
     env = child_environment(args.revision)
     verify_checkout(source, args.revision, sdk_repository, env, require_main=True)
     plan = distribution_plan(source)
-    pin = tooling_revision(source, repository)
+    pin = producer_tooling.tooling_revision(source, repository)
     if args.mode == "plan":
         write_output(**workflow_plan(source, plan, pin, windows_on_arm=args.windows_on_arm))
         return

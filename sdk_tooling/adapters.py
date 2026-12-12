@@ -5,7 +5,6 @@ import re
 import shlex
 import subprocess
 import sys
-import tomllib
 from functools import partial
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
@@ -13,13 +12,11 @@ from pathlib import Path
 from uuid import uuid4
 
 from .artifacts import hashes
-from .git_context import repository_environment
+from .git_context import repository_environment, source_url
 from .manifest import MANIFEST
 from .quality import EXCLUDED
 
 _TOOLING_ROOT = Path(__file__).resolve().parents[1]
-_DEFAULT_TOOLING_REPOSITORY = "naviapps/sdk-tooling"
-GITHUB_REPOSITORY = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 _FIXTURE_SOURCE_EXTENSIONS = {
     ".c",
     ".cs",
@@ -94,41 +91,18 @@ def _load(package, name):
     return import_module(f"{package}.{name}")
 
 
-def tooling_task_revision(configuration, url):
-    """Require the exact immutable command selecting a Tooling checkout."""
-    tasks = configuration.get("tasks", {})
-    if not isinstance(tasks, dict):
-        raise ValueError("SDK mise tasks must be a table")
-    task = tasks.get("sdk-tooling")
-    command = task.get("run") if isinstance(task, dict) else None
-    pattern = rf"uvx --from git\+{re.escape(url)}@([a-f0-9]{{40}}) sdk-tooling"
-    match = re.fullmatch(pattern, command) if isinstance(command, str) else None
-    if match is None:
-        raise ValueError("Pin [tasks.sdk-tooling] in mise.toml to a full Git SHA")
-    return match[1]
-
-
-def pinned_tooling(root, checkout, *, tooling_repository=_DEFAULT_TOOLING_REPOSITORY):
-    """Load a dependency's build tools from its declared revision in a fresh checkout."""
-    if (
-        not isinstance(tooling_repository, str)
-        or not GITHUB_REPOSITORY.fullmatch(tooling_repository)
-        or ".." in tooling_repository
-        or tooling_repository.endswith(".git")
-    ):
-        raise ValueError("Select a trusted tooling repository as GitHub owner/name")
-    url = f"https://github.com/{tooling_repository}.git"
-    manifest = Path(root).resolve(strict=True) / "mise.toml"
-    if manifest.resolve() != manifest or not manifest.is_file():
-        raise ValueError("Expected an ordinary mise.toml in the dependency SDK")
-    revision = tooling_task_revision(tomllib.loads(manifest.read_text(encoding="utf-8")), url)
+def pinned_tooling(checkout, *, repository_url, revision):
+    """Load build modules from a trusted repository at an exact Git commit."""
+    source_url(repository_url)
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("Select the full lowercase Git commit SHA for SDK Tooling")
 
     checkout = Path(checkout)
     checkout.mkdir()
     git(None, "init", "--quiet", checkout)
     git(checkout, "config", "core.autocrlf", "false")
     git(checkout, "config", "core.longpaths", "true")
-    git(checkout, "fetch", "--quiet", "--depth=1", "--no-tags", url, revision)
+    git(checkout, "fetch", "--quiet", "--depth=1", "--no-tags", repository_url, revision)
     git(checkout, "checkout", "--quiet", "--detach", revision)
     if git(checkout, "rev-parse", "HEAD^{commit}").decode().strip() != revision:
         raise ValueError("SDK Tooling checkout differs from the dependency pin")

@@ -175,7 +175,11 @@ commands = [
 commands = [["sdk-tooling", "python", "distribution/check_windows.py", "{temp}"]]
 
 [distribution.nuget]
-native = true
+package_id = "Example.NativeSDK"
+project = "bindings/dotnet/NativeSDK.csproj"
+nuget_config = "build/NuGet.Config"
+readme = "README.md"
+license = "LICENSE"
 ```
 
 Keep only the platforms and operations the SDK supports. The host tables are
@@ -230,13 +234,21 @@ the same host check. Set `SDK_TOOLING_REVISION` to a reviewed full commit SHA:
 Start from the [workflow command](../README.md#sdk-distribution). The dispatcher
 selects SDKs in the workflow repository's account. An SDK in another account can
 use the local CLI in its own workflow or pin a Tooling fork in that account.
-The dispatcher checks out the requested commit from `main`, reads the SDK's immutable
-`[tasks.sdk-tooling]` pin in `mise.toml`, and runs the SDK's
-[distribution commands](#distribution-cli).
+Declare the producer revision in the SDK's `sdk-tooling.toml`:
+
+```toml
+[tooling]
+revision = "<full lowercase SDK Tooling commit SHA>"
+```
+
+The dispatcher checks out the requested SDK commit from `main`, selects the
+producer revision from the workflow repository, and runs the SDK's
+[distribution commands](#distribution-cli). Earlier producers can keep their
+exact `[tasks.sdk-tooling]` pin in `mise.toml`.
 
 After host setup, the dispatcher compares the pinned CLI's plan with the plan
 it approved, then runs `distribution check --platform` for that host. macOS and Linux use
-the SDK's mise environment and passes the pinned CLI to Make in `SDK_TOOLING`.
+the SDK's mise environment when configured and pass the pinned CLI to Make in `SDK_TOOLING`.
 Windows uses the x64 .NET SDK selected by `global.json` when present.
 
 When updating the SDK Tooling pin, remove `--driver-prepares-headers` from
@@ -520,12 +532,11 @@ SDKs with one native Windows x64 product can use
 receipt-verified DLL staging and C fixture execution. The SDK selects its
 fixtures, managed build properties and package acceptance rules.
 
-When an SDK builds a native package for a pinned dependency, use
-`adapters.pinned_tooling(dependency, checkout)` to load the build modules
-from that dependency's declared Tooling commit. Use the same revision to
-verify its receipt, including when building and packaging on different hosts.
-To use a trusted fork, pass `tooling_repository="owner/name"`. The dependency's
-mise task must match that repository and select a full commit SHA.
+When an SDK builds a native package for a pinned dependency, pass the trusted
+HTTPS repository URL and full lowercase Git commit SHA from the dependency's
+build configuration to `adapters.pinned_tooling(checkout, repository_url=url, revision=sha)`.
+The helper creates a new checkout and loads its modules in a separate Python
+package. Use the same revision to verify the receipt on each build host.
 
 Windows receipts use schema 2; macOS framework receipts use schema 3.
 

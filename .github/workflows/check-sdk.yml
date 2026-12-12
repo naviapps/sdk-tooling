@@ -87,17 +87,22 @@ jobs:
         with:
           path: sdk
           persist-credentials: false
-      - name: Check out the fixed SDK Tooling revision
+      - name: Check out the fixed workflow revision
         uses: actions/checkout@v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: tooling
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.15.2"
           architecture: x64
+      - name: Select the producer's SDK Tooling revision
+        env:
+          TOOLING_REPOSITORY: ${{ job.workflow_repository }}
+        run: python -I -B ../tooling/ci/producer_tooling.py $env:TOOLING_REPOSITORY
       - name: Install pinned x64 .NET SDK
         uses: actions/setup-dotnet@v6.1.0
         env:

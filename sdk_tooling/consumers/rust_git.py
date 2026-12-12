@@ -10,10 +10,10 @@ from pathlib import Path
 
 from .. import windows
 from ..cargo_build import completed_artifacts
+from ..git_context import source_url
 from ..rust_tools import compiled_tool
 from .workspace import _environment, _git, _run
 
-_SOURCE_URL = re.compile(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/([A-Za-z0-9._~/-]+)")
 _REVISION = re.compile(r"[a-f0-9]{40}")
 PUBLIC_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
@@ -46,26 +46,8 @@ def _prepare_git_delivery(
     return mirror
 
 
-def _source_url(url):
-    """Require an exact HTTPS Git URL that can be written literally to Git configuration."""
-    match = _SOURCE_URL.fullmatch(url) if isinstance(url, str) else None
-    if match:
-        host, port, path = match.groups()
-        if (
-            len(host) <= 253
-            and all(
-                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
-                for label in host.split(".")
-            )
-            and (port is None or (port != "443" and int(port) <= 65535))
-            and all(part.lower() not in ("", ".", "..", ".git") for part in path.split("/"))
-        ):
-            return url
-    raise ValueError("Select a canonical HTTPS Git URL without credentials, query or fragment")
-
-
 def _extra_dependencies(spec, git_url, packages):
-    _source_url(git_url)
+    source_url(git_url)
     if spec is None:
         return {}
     if not isinstance(spec, dict):
@@ -84,7 +66,7 @@ def _extra_dependencies(spec, git_url, packages):
             raise ValueError(
                 "The additional SDK Git dependency needs a unique package and full revision"
             )
-        url = _source_url(pin["git"])
+        url = source_url(pin["git"])
         if url == git_url:
             raise ValueError("The additional SDK Git dependency duplicates the producer repository")
         if repositories.setdefault(url, pin["rev"]) != pin["rev"]:

@@ -34,7 +34,7 @@ class AdapterTests(unittest.TestCase):
             revision = adapters.git(upstream, "rev-parse", "HEAD").decode().strip()
             (package / "ffi.py").write_text("identity = 'latest'\n", encoding="utf-8")
             self._commit(upstream)
-            manifest = root / "mise.toml"
+            latest = adapters.git(upstream, "rev-parse", "HEAD").decode().strip()
             caller = root / "caller"
             adapters.git(None, "init", "--quiet", caller)
             caller_head = (caller / ".git/HEAD").read_bytes()
@@ -46,59 +46,50 @@ class AdapterTests(unittest.TestCase):
                 "GIT_INDEX_FILE": str(caller / ".git/index"),
             }
 
-            def pin(repository, revision):
-                url = f"https://github.com/{repository}.git"
-                manifest.write_text(
-                    f'[tasks.sdk-tooling]\nrun = "uvx --from git+{url}@{revision} sdk-tooling"\n',
-                    encoding="utf-8",
-                )
-                return url
-
-            for repository, options in (
-                ("naviapps/sdk-tooling", {}),
-                ("example/build-tools", {"tooling_repository": "example/build-tools"}),
+            url = "https://git.example.invalid:8443/teams/native/sdk-tooling"
+            checkout = root / "dependency-tooling"
+            with patch.dict(
+                os.environ,
+                GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_NOSYSTEM="1",
+                GIT_CONFIG_COUNT="1",
+                GIT_CONFIG_KEY_0=f"url.{upstream.resolve().as_uri()}.insteadOf",
+                GIT_CONFIG_VALUE_0=url,
+                GIT_ALLOW_PROTOCOL="file",
+                **hook_environment,
             ):
-                with self.subTest(repository=repository):
-                    checkout = root / repository.partition("/")[0]
-                    url = pin(repository, revision)
-                    if options:
-                        with self.assertRaisesRegex(ValueError, "full Git SHA"):
-                            adapters.pinned_tooling(root, checkout)
-                        self.assertFalse(checkout.exists())
-                    with patch.dict(
-                        os.environ,
-                        GIT_CONFIG_COUNT="1",
-                        GIT_CONFIG_KEY_0=f"url.{upstream.resolve().as_uri()}.insteadOf",
-                        GIT_CONFIG_VALUE_0=url,
-                        **hook_environment,
-                    ):
-                        selected = adapters.pinned_tooling(root, checkout, **options)
+                selected = adapters.pinned_tooling(checkout, repository_url=url, revision=revision)
+                updated = adapters.pinned_tooling(
+                    root / "updated", repository_url=url, revision=latest
+                )
 
-                    self.assertEqual(selected("windows").ffi.identity, "pinned")
-                    self.assertIs(selected("ffi"), selected("windows").ffi)
-                    self.assertIsNot(selected("ffi"), adapters.load("ffi"))
-                    self.assertEqual(
-                        Path(selected("ffi").__file__).resolve().parents[1], checkout.resolve()
-                    )
-
-                    pin(repository, "main")
-                    with self.assertRaisesRegex(ValueError, "full Git SHA"):
-                        adapters.pinned_tooling(root, root / "unpinned", **options)
-                    self.assertFalse((root / "unpinned").exists())
+            self.assertEqual(selected("windows").ffi.identity, "pinned")
+            self.assertEqual(updated("windows").ffi.identity, "latest")
+            self.assertIs(selected("ffi"), selected("windows").ffi)
+            self.assertIsNot(selected("ffi"), adapters.load("ffi"))
+            self.assertEqual(
+                Path(selected("ffi").__file__).resolve().parents[1], checkout.resolve()
+            )
             self.assertEqual((caller / ".git/HEAD").read_bytes(), caller_head)
             self.assertEqual((caller / ".git/config").read_bytes(), caller_config)
             self.assertFalse((caller / ".git/index").exists())
 
-    def test_dependency_tooling_requires_a_github_repository_name(self):
+    def test_dependency_tooling_rejects_invalid_pins_before_checkout(self):
+        url = "https://git.example.invalid/tooling"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for name in ("example/tooling.git", "example/../tooling", "example/tools..bak"):
-                with (
-                    self.subTest(name=name),
-                    self.assertRaisesRegex(ValueError, "GitHub owner/name"),
-                ):
-                    adapters.pinned_tooling(root, root / "checkout", tooling_repository=name)
-            self.assertFalse((root / "checkout").exists())
+            checkout = Path(directory) / "checkout"
+            for source, revision, reason in (
+                ("file:///tmp/tools", "a" * 40, "HTTPS Git URL"),
+                ("https://user@git.example.invalid/tools", "a" * 40, "HTTPS Git URL"),
+                (url, "main", "lowercase Git commit SHA"),
+                (url, "a" * 39, "lowercase Git commit SHA"),
+                (url, "A" * 40, "lowercase Git commit SHA"),
+                (url, None, "lowercase Git commit SHA"),
+            ):
+                with self.subTest(source=source, revision=revision):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        adapters.pinned_tooling(checkout, repository_url=source, revision=revision)
+                    self.assertFalse(checkout.exists())
 
     @staticmethod
     def _commit(root):

@@ -15,6 +15,7 @@ from pathlib import Path
 from textwrap import dedent
 from unittest.mock import Mock, patch
 
+from ci import producer_tooling
 from sdk_tooling.distribution import load_plan, run_nuget_packer, validate_package_names
 from tests.git_fixtures import fixture_git
 
@@ -239,11 +240,11 @@ class DistributionTests(unittest.TestCase):
             main = DISPATCH["main"]
             with (
                 patch("pathlib.Path.cwd", return_value=source),
+                patch.object(producer_tooling, "tooling_revision", return_value="c" * 40),
                 patch.dict(
                     main.__globals__,
                     verify_checkout=lambda *_args, **_kwargs: log.append("verify"),
                     child_environment=lambda _: environment.copy(),
-                    tooling_revision=lambda *_: "c" * 40,
                     distribution_plan=lambda _: {
                         "macos": [],
                         "nuget": {"pack": "distribution/pack.py"},
@@ -763,7 +764,7 @@ class DistributionTests(unittest.TestCase):
             & actual.keys()
         )
 
-    def test_pin_requires_the_exact_mise_task(self):
+    def test_legacy_pin_requires_the_exact_mise_task(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable)
             repository = "example-org/verification-tools"
@@ -778,9 +779,9 @@ class DistributionTests(unittest.TestCase):
                 )
 
             with self.assertRaisesRegex(ValueError, "mise.toml"):
-                DISPATCH["tooling_revision"](root, repository)
+                producer_tooling.tooling_revision(root, repository)
             write(prefix + revision + suffix)
-            self.assertEqual(DISPATCH["tooling_revision"](root, repository), revision)
+            self.assertEqual(producer_tooling.tooling_revision(root, repository), revision)
             for location in (
                 prefix + "main" + suffix,
                 prefix + revision + "&token=override" + suffix,
@@ -790,7 +791,56 @@ class DistributionTests(unittest.TestCase):
                 with self.subTest(location=location):
                     write(location)
                     with self.assertRaises(ValueError):
-                        DISPATCH["tooling_revision"](root, repository)
+                        producer_tooling.tooling_revision(root, repository)
+
+    def test_explicit_producer_pin_does_not_require_mise_or_fall_back_when_invalid(self):
+        with tempfile.TemporaryDirectory() as disposable:
+            root = Path(disposable)
+            repository = "example-org/verification-tools"
+            revision = "c" * 40
+            config = root / "sdk-tooling.toml"
+            config.write_text(
+                f'[tooling]\nrevision = "{revision}"\n[distribution.linux]\n'
+                'commands = [["make", "check"]]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(producer_tooling.tooling_revision(root, repository), revision)
+            self.assertEqual(DISPATCH["distribution_plan"](root), {"linux": [["make", "check"]]})
+            (root / "mise.toml").write_text(
+                f'[tasks.sdk-tooling]\nrun = "uvx --from git+https://github.com/{repository}.git@'
+                f'{revision} sdk-tooling"\n',
+                encoding="utf-8",
+            )
+            config.write_text('[tooling]\nrevision = "main"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "full lowercase Git SHA"):
+                producer_tooling.tooling_revision(root, repository)
+
+    def test_producer_revision_must_belong_to_the_fixed_workflow_history(self):
+        with tempfile.TemporaryDirectory() as disposable:
+            root = Path(disposable)
+            sdk = root / "sdk"
+            sdk.mkdir()
+            checkout = root / "tooling"
+            checkout.mkdir()
+            git = partial(fixture_git, checkout)
+            git("init", "--quiet", "--initial-branch=main")
+            git("commit", "--quiet", "--allow-empty", "-m", "Public producer")
+            producer = git("rev-parse", "HEAD")
+            git("switch", "--quiet", "-c", "other")
+            git("commit", "--quiet", "--allow-empty", "-m", "Different branch")
+            other = git("rev-parse", "HEAD")
+            git("switch", "--quiet", "main")
+            git("commit", "--quiet", "--allow-empty", "-m", "Current workflow")
+
+            config = sdk / "sdk-tooling.toml"
+            config.write_text(f'[tooling]\nrevision = "{other}"\n', encoding="utf-8")
+            with self.assertRaises(subprocess.CalledProcessError):
+                producer_tooling.select_workflow_ancestor(sdk, checkout, "example-org/tooling")
+            self.assertEqual(git("branch", "--show-current"), "main")
+            config.write_text(f'[tooling]\nrevision = "{producer}"\n', encoding="utf-8")
+            producer_tooling.select_workflow_ancestor(sdk, checkout, "example-org/tooling")
+            self.assertEqual(git("rev-parse", "HEAD"), producer)
+            self.assertEqual(git("branch", "--show-current"), "")
 
     def test_windows_dotnet_is_optional_and_uses_the_project_pin(self):
         with tempfile.TemporaryDirectory() as temporary:

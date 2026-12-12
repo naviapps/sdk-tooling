@@ -2,12 +2,13 @@
 
 import hashlib
 import json
+import re
 import tomllib
 from pathlib import Path
 
 MANIFEST = "sdk-tooling.toml"
 NATIVE_SECTION_INPUT = f"{MANIFEST}#native"
-SECTIONS = {"native", "checks", "distribution"}
+SECTIONS = {"tooling", "native", "checks", "distribution"}
 
 
 def read_section(root, name, *, required=True):
@@ -25,6 +26,21 @@ def read_section(root, name, *, required=True):
     if not isinstance(value, dict):
         raise ValueError(f"Declare [{name}] in {MANIFEST}")
     return value
+
+
+def tooling_revision(root):
+    """Return the producer's declared immutable tooling revision, if present."""
+    settings = read_section(root, "tooling", required=False)
+    if settings is None:
+        return None
+    revision = settings.get("revision")
+    if (
+        settings.keys() != {"revision"}
+        or not isinstance(revision, str)
+        or not re.fullmatch(r"[a-f0-9]{40}", revision)
+    ):
+        raise ValueError("Declare only a full lowercase Git SHA in [tooling].revision")
+    return revision
 
 
 def native_section_sha256(root):
