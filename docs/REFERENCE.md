@@ -24,8 +24,7 @@ To run the Markdown, structured data and workflow gate:
 mise exec python -- python3 -B -m sdk_tooling quality check --language data
 ```
 
-Native CI follows source, test, template and build-policy changes;
-documentation-only changes do not start workers.
+Source CI runs the same checks for source and documentation changes.
 
 ### Source selection
 
@@ -178,9 +177,7 @@ Rebuild a retained native artifact when its recorded Tooling inputs change.
 
 The default runs the same Swift tests and standalone consumer on macOS 26
 and 27. Source checks run on macOS 27. Override `source-macos` to select 26 or
-`source-target` to select an SDK-specific Make target. Supply
-`package-documentation` when the SDK's ordinary checks exercise Markdown as a
-packaging input.
+`source-target` to select an SDK-specific Make target.
 
 Set `windows` to `rust` for x64 workspace tests, `bindings` to also test the
 managed bindings declared in `[checks]`, or `managed` to install .NET for an
@@ -679,16 +676,11 @@ with `sdk-tooling python SCRIPT` or modules with `sdk-tooling python -m MODULE`.
 
 ### Contributor workflows
 
-SDKs can call [check selection](../.github/workflows/plan-checks.yml) once per
-workflow to run Markdown formatting and local link checks for documentation-only
-changes, including text edits to `bindings/dotnet/README.md`. Adding, removing,
-or relocating that NuGet README requires the full checks. NuGet distribution
-verification checks the packaged README. Set `package-documentation` when any
-change to one Markdown path must run the SDK's ordinary source checks.
-Source changes, manual runs and an unavailable diff use the full checks.
-Use a distinct concurrency group for each push. A documentation-only push must
-leave source verification for an earlier push running. Pull request runs can
-supersede each other because they compare the current merge tree with its base.
+The shared source workflow runs [Markdown formatting and local link checks](../.github/workflows/check-docs.yml)
+alongside source checks on pushes and pull requests. A manual run uses its selected
+platform checks. NuGet distribution verification checks the packaged README.
+Use a distinct concurrency group for each push so each pushed revision completes
+its checks. Pull request runs can supersede each other.
 
 Run the relevant checks locally while iterating. For shared changes, verify the
 affected SDKs with the updated Tooling checkout before pushing the related

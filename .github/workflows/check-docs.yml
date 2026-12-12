@@ -1,0 +1,32 @@
+name: SDK documentation checks
+on: workflow_call
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: Markdown format and links
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.3.0
+        with:
+          version: "2026.11.14"
+          cache: false
+          install_args: dprint
+          add_shims_to_path: false
+          export_path: false
+          env: false
+      - name: Check Markdown formatting
+        run: |
+          git ls-files -z -- README.md AGENTS.md bindings/dotnet/README.md ':(glob)docs/**/*.md' |
+            xargs -0 -r mise exec dprint -- dprint check --config .dprint.json --
+      - uses: lycheeverse/lychee-action@v2.9.0
+        with:
+          # The optional .NET guide must be a glob so its absence is allowed.
+          args: "--offline --include-fragments --no-progress './*.md' './docs/**/*.md' './bindings/dotnet/[R]EADME.md'"
+          failIfEmpty: false
