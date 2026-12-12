@@ -53,6 +53,9 @@ jobs:
         with:
           path: dispatcher
           persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.15.2"
       - name: Validate the requested source identity
         id: source
         run: python3 -I -B dispatcher/ci/check_distribution.py identity "$SDK_NAME" "$SDK_REVISION"

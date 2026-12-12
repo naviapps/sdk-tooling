@@ -73,10 +73,9 @@ jobs:
           path: dispatcher
           persist-credentials: false
       - uses: actions/setup-python@v7.1.0
-        if: inputs.platform != 'macos'
         with:
           python-version: "3.15.2"
-          architecture: x64
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - name: Check out the candidate SDK
         uses: actions/checkout@v7.0.1
         with:
