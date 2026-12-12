@@ -57,7 +57,7 @@ class DistributionTests(unittest.TestCase):
         )
 
     def test_distribution_plan_accepts_a_project_with_only_one_platform(self):
-        for platform in ("macos", "windows"):
+        for platform in ("macos", "windows", "linux"):
             with self.subTest(platform=platform):
                 plan = self.distribution_plan(
                     f'[distribution.{platform}]\ncommands = [["make", "check"]]'
@@ -67,7 +67,7 @@ class DistributionTests(unittest.TestCase):
     def test_distribution_plan_rejects_unknown_settings_and_invalid_commands(self):
         plans = (
             "[distribution]",
-            '[distribution.linux]\ncommands = [["make", "check"]]',
+            '[distribution.freebsd]\ncommands = [["make", "check"]]',
             '[distribution.macos]\ncommands = [["make", "check"]]\nrunner = "custom"',
             "[distribution.macos]",
             '[distribution.macos]\ncommands = "make check"',
@@ -154,6 +154,7 @@ class DistributionTests(unittest.TestCase):
                 plan,
                 {
                     "platforms": '["macos", "windows"]',
+                    "linux": "false",
                     "revision": pin,
                     "dotnet": "true",
                     "xcframeworks": "true",
@@ -164,9 +165,12 @@ class DistributionTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "requires a combined NuGet"):
                 workflow_plan(source, normal, pin, windows_on_arm=True)
-            combined = normal | {"nuget": {"native": True}}
+            linux = {"linux": [["make", "check"]]}
+            self.assertEqual(json.loads(workflow_plan(source, linux, pin)["platforms"]), [])
+            combined = normal | linux | {"nuget": {"native": True}}
             plan = workflow_plan(source, combined, pin, windows_on_arm=True)
             self.assertEqual(json.loads(plan["platforms"]), ["windows"])
+            self.assertEqual(plan["linux"], "true")
             self.assertEqual(plan["nuget"], "true")
 
     def test_hosted_windows_distribution_exposes_only_an_exact_cbindgen_pin(self):

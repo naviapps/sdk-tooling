@@ -11,14 +11,14 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
-from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 from . import artifacts, distribution, windows
 from . import dotnet as dotnet_tools
 from .artifacts import build_lock, canonical_relative, file_sha256, hashes, stage_file, write_json
 from .c_headers import prepare_generated
-from .manifest import MANIFEST, read_section
+from .manifest import MANIFEST
 from .native_plan import ffi_product
 from .workspaces import temporary_workspace
 from .xcframework import xcframework
@@ -91,46 +91,24 @@ class _PackageMaterialScan:
         return False
 
 
-def _audit_package_member(archive, name, sources, markers, expected_digest):
+def _read_package_member(archive, name, markers, *, checksum):
     scanner = _PackageMaterialScan(markers)
     private = b"" in markers
-    mismatch = ValueError("Packaged bytes differ from the accepted input: " + name)
-    digest = hashlib.sha256() if expected_digest is not None else None
-    with archive.open(name) as member, ExitStack() as source_files:
-        comparisons = []
-        for source in sources:
-            try:
-                comparisons.append(source_files.enter_context(Path(source).open("rb")))
-            except OSError as error:
-                comparisons.append(error)
-
-        def compare(data, count):
-            for index, source in enumerate(comparisons):
-                if isinstance(source, Exception):
-                    continue
-                try:
-                    if source.read(count) != data:
-                        comparisons[index] = mismatch
-                except OSError as error:
-                    comparisons[index] = error
-
-        # Drain the ZIP stream even after a rejection so CRC failures still
-        # take precedence over policy or retained-input failures.
+    digest = hashlib.sha256() if checksum else None
+    xml = bytearray() if name.lower().endswith(".nuspec") else None
+    with archive.open(name) as member:
+        # Finish reading the member so CRC errors take precedence over audit failures.
         while chunk := member.read(_PACKAGE_CHUNK_BYTES):
+            private = private or scanner.found_in(chunk)
+            if private:
+                continue
             if digest is not None:
                 digest.update(chunk)
-            if not private:
-                private = scanner.found_in(chunk)
-                if not private:
-                    compare(chunk, len(chunk))
-        if private:
-            raise ValueError("Private path/material in package member: " + name)
-        compare(b"", 1)
-        for comparison in comparisons:
-            if isinstance(comparison, Exception):
-                raise comparison
-        if digest is not None and digest.hexdigest() != expected_digest:
-            raise mismatch
+            if xml is not None:
+                xml.extend(chunk)
+    if private:
+        raise ValueError("Private path/material in package member: " + name)
+    return xml, digest.hexdigest() if digest is not None else None
 
 
 def audit_package(
@@ -150,7 +128,7 @@ def audit_package(
         b"-----begin private key",
         b"-----begin openssh private key",
     ),
-    forbidden_nuspec_elements=("repository", "projectUrl"),
+    forbidden_nuspec_elements=(),
 ):
     """Check package content and optional exact runtime members against source bytes.
 
@@ -159,8 +137,8 @@ def audit_package(
     runtime_files additionally forbids any unselected runtimes/ members. When
     using accepted digests alone, pass expected_runtime_members for the exact
     runtime inventory.
-    Stream binary/data members while retaining exact comparisons. Parse .nuspec
-    XML as before. Return the package's SHA-256; errors never include member data.
+    A caller can forbid specific .nuspec elements. Return the package's SHA-256;
+    errors never include member data.
     """
     package = Path(package)
     if runtime_files is not None:
@@ -169,6 +147,7 @@ def audit_package(
         expected_runtime_members = runtime_files
     before = file_sha256(package)
     forbidden_tags = {name.casefold() for name in forbidden_nuspec_elements}
+    suffixes = tuple(suffix.lower() for suffix in forbidden_suffixes)
     markers = tuple(marker.lower() for marker in forbidden_markers)
     expected_sha256 = expected_sha256 or {}
     selected_sources = {}
@@ -207,36 +186,43 @@ def audit_package(
         ):
             raise ValueError("Expected one NuGet package manifest")
         for name in files:
-            if (
-                name.lower().endswith(tuple(suffix.lower() for suffix in forbidden_suffixes))
-                or PurePosixPath(name).name in forbidden_names
-            ):
+            if name.lower().endswith(suffixes) or PurePosixPath(name).name in forbidden_names:
                 raise ValueError("Forbidden package member: " + name)
             sources = selected_sources.get(name, ())
-            digest = expected_sha256.get(name)
-            if not name.lower().endswith(".nuspec"):
-                _audit_package_member(archive, name, sources, markers, digest)
-                continue
-
-            # Keep the existing XML parse and malformed-metadata behavior.
-            data = archive.read(name)
-            if _PackageMaterialScan(markers).found_in(data):
-                raise ValueError("Private path/material in package member: " + name)
-            metadata = ET.fromstring(data)
-            if any(
-                element.tag.rsplit("}", 1)[-1].casefold() in forbidden_tags
-                for element in metadata.iter()
-            ):
-                raise ValueError("Forbidden package metadata in: " + name)
-            if expected_dependencies is not None:
-                dependencies = sorted(
-                    (item.get("id", ""), item.get("version", ""))
-                    for item in metadata.findall("./{*}metadata/{*}dependencies//{*}dependency")
-                )
-                if dependencies != expected_dependencies:
-                    raise ValueError("Packaged dependencies differ from the managed project")
-            if (digest is not None and hashlib.sha256(data).hexdigest() != digest) or any(
-                data != Path(source).read_bytes() for source in sources
+            expected = expected_sha256.get(name)
+            xml, digest = _read_package_member(
+                archive, name, markers, checksum=bool(sources) or expected is not None
+            )
+            if xml is not None:
+                metadata = ET.fromstring(xml)
+                for element in metadata.iter():
+                    tag = element.tag.rsplit("}", 1)[-1].casefold()
+                    if tag in forbidden_tags:
+                        raise ValueError("Forbidden package metadata in: " + name)
+                    url = {"projecturl": element.text, "repository": element.get("url")}.get(tag)
+                    if url:
+                        try:
+                            parsed = urlsplit(url)
+                            valid = (
+                                parsed.scheme in {"http", "https"}
+                                and parsed.hostname
+                                and parsed.username is None
+                                and not parsed.query
+                                and not parsed.fragment
+                            )
+                        except ValueError:
+                            valid = False
+                        if not valid:
+                            raise ValueError("Invalid package metadata URL in: " + name)
+                if expected_dependencies is not None:
+                    dependencies = sorted(
+                        (item.get("id", ""), item.get("version", ""))
+                        for item in metadata.findall("./{*}metadata/{*}dependencies//{*}dependency")
+                    )
+                    if dependencies != expected_dependencies:
+                        raise ValueError("Packaged dependencies differ from the managed project")
+            if (expected is not None and digest != expected) or any(
+                file_sha256(Path(source)) != digest for source in sources
             ):
                 raise ValueError("Packaged bytes differ from the accepted input: " + name)
         for member in selected_sources.keys() | expected_sha256.keys():
@@ -554,26 +540,6 @@ def native_package_product(root, runtimes, *, environment=None, verify_headers=F
     return ffi_product(root) if windows_only else xcframework(root)
 
 
-def native_package_project(root, settings):
-    """Select the SDK's standard project from its NuGet consumer declaration."""
-    package = settings.get("package_id") if isinstance(settings, dict) else None
-    if not isinstance(package, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", package):
-        raise ValueError("Declare a NuGet package identifier in checks.nuget.package_id")
-    project = distribution.ordinary_file(
-        root.resolve(strict=True), f"bindings/dotnet/src/{package}/{package}.csproj"
-    )
-    return package, project
-
-
-def native_package_files(root, *, notice_prefix="licenses"):
-    """Select the SDK's standard license, package readme and retained notice files."""
-    return {
-        "LICENSE": root / "LICENSE",
-        "README.md": root / "bindings/dotnet/README.md",
-        **retained_notice_files(root / "ThirdParty", notice_prefix),
-    }
-
-
 def pack_declared(root, runtimes, *, environment=None, native=None, sources=()):
     """Pack the SDK's declared single-product managed and native assets."""
     root = Path(root).resolve(strict=True)
@@ -582,16 +548,24 @@ def pack_declared(root, runtimes, *, environment=None, native=None, sources=()):
     if set(runtimes) - set(distribution.DEFAULT_NUGET_RUNTIMES):
         raise ValueError("Select osx-arm64, osx-x64 or win-x64 for native NuGet packaging")
 
-    inputs = [distribution.ordinary_file(root, path) for path in ("mise.toml", MANIFEST)]
+    inputs = [distribution.ordinary_file(root, MANIFEST)]
+    mise = root / "mise.toml"
+    if mise.exists() or mise.is_symlink():
+        inputs.append(distribution.ordinary_file(root, mise.name))
     selected_inputs = hashes(inputs, root)
     packaging = distribution.load_plan(root).get("nuget", {})
-    if "native" not in packaging:
-        raise ValueError("Declare nuget.native = true to pack a single native product")
     supported = distribution.DEFAULT_NUGET_RUNTIMES
     if packaging.get("require_all") and set(runtimes) != set(supported):
         raise ValueError("Select all package runtimes: " + ", ".join(supported))
 
-    package, project = native_package_project(root, read_section(root, "checks").get("nuget"))
+    if "project" not in packaging:
+        raise ValueError(
+            "Declare package_id, project, nuget_config, readme and license in distribution.nuget"
+        )
+    paths = {
+        key: distribution.ordinary_file(root, packaging[key])
+        for key in distribution.NUGET_PROJECT_FILES
+    }
     if native is None:
         native = native_package_product(
             root,
@@ -603,17 +577,19 @@ def pack_declared(root, runtimes, *, environment=None, native=None, sources=()):
         raise ValueError("The accepted native product must belong to the SDK checkout")
     return pack_native(
         native,
-        project=project,
-        package_files=native_package_files(
-            root, notice_prefix=packaging.get("notice_prefix", "licenses")
-        ),
-        nuget_config=root / "bindings/dotnet/NuGet.Config",
+        project=paths["project"],
+        package_files={
+            "README.md": paths["readme"],
+            "LICENSE": paths["license"],
+            **retained_notice_files(native.notice_root, packaging.get("notice_prefix", "licenses")),
+        },
+        nuget_config=paths["nuget_config"],
         runtimes=runtimes,
         sources=sources,
         input_files=inputs,
         environment=environment,
         _expected_inputs=selected_inputs,
-        _expected_package_id=package,
+        _expected_package_id=packaging["package_id"],
     )
 
 

@@ -29,7 +29,7 @@ temporary_workspace = import_module("sdk_tooling.workspaces").temporary_workspac
 
 REVISION = re.compile(r"[a-f0-9]{40}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
-PLATFORMS = ("macos", "windows")
+PLATFORMS = distribution.PLATFORMS
 EXCLUDED_CHILD_VARIABLES = {
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_URL",
@@ -148,7 +148,7 @@ def distribution_plan(source):
         raise ValueError(f"Declare distribution commands under {' or '.join(PLATFORMS)}")
     if packaging is not None:
         if (
-            set(selected) != set(PLATFORMS)
+            not {"macos", "windows"} <= selected.keys()
             or not has_dotnet_pin(source)
             or not builds_xcframeworks(source, "macos")
         ):
@@ -173,8 +173,11 @@ def workflow_plan(source, plan, pin, *, windows_on_arm=False):
     return {
         "revision": pin,
         "platforms": json.dumps(
-            ["windows"] if combined else [platform for platform in PLATFORMS if platform in plan]
+            ["windows"]
+            if combined
+            else [platform for platform in ("macos", "windows") if platform in plan]
         ),
+        "linux": str("linux" in plan).lower(),
         "dotnet": str("windows" in plan and has_dotnet_pin(source)).lower(),
         "xcframeworks": str("macos" in plan and builds_xcframeworks(source, "macos")).lower(),
         "nuget": str(combined).lower(),
@@ -194,7 +197,7 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
         sdk_cli = pinned_cli(tooling)
     except ValueError:
         raise ValueError("Pinned SDK Tooling must provide ci/run_sdk_tooling.py") from None
-    if platform == "macos" and (source / "mise.toml").is_file():
+    if platform != "windows" and (source / "mise.toml").is_file():
         run(source, env, "mise", "trust", "mise.toml")
         run(source, env, "mise", "install")
         prefix = ("mise", "exec", "--")

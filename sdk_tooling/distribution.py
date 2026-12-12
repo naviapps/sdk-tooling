@@ -10,12 +10,14 @@ from functools import partial
 from pathlib import Path
 
 from .adapters import make_tooling_command, python_command, tooling_command
+from .artifacts import canonical_relative
 from .manifest import read_section
 from .workspaces import temporary_workspace
 
 PLATFORMS = ("macos", "windows", "linux")
 HOSTS = {"darwin": "macos", "win32": "windows", "linux": "linux"}
 DEFAULT_NUGET_RUNTIMES = ("osx-arm64", "osx-x64", "win-x64")
+NUGET_PROJECT_FILES = ("project", "nuget_config", "readme", "license")
 PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.nupkg")
 
 
@@ -78,20 +80,43 @@ def load_plan(root):
                 raise ValueError(
                     "nuget.pack must select a Python script by its checkout-relative path"
                 )
-        elif not (
-            isinstance(packaging, dict)
-            and packaging.get("native") is True
-            and packaging.keys() <= {"native", "require_all", "notice_prefix", "verify_headers"}
-        ):
-            raise ValueError("Declare nuget.native = true or select a script under nuget.pack")
-        elif (
-            type(packaging.get("require_all", False)) is not bool
-            or type(packaging.get("verify_headers", False)) is not bool
-            or packaging.get("notice_prefix", "licenses") not in ("licenses", "ThirdParty")
-        ):
-            raise ValueError("Invalid native NuGet runtime, notice or header policy")
+        else:
+            _validate_native_package(packaging)
         plan["nuget"] = packaging
     return plan
+
+
+def _validate_native_package(settings):
+    if not isinstance(settings, dict):
+        raise ValueError("Declare the NuGet package project or a pack script")
+    options = {"require_all", "notice_prefix", "verify_headers"}
+    if any(
+        type(settings.get(name, False)) is not bool for name in ("require_all", "verify_headers")
+    ):
+        raise ValueError("NuGet require_all and verify_headers must be booleans")
+    prefix = settings.get("notice_prefix", "licenses")
+    if settings.get("native") is True and settings.keys() <= options | {"native"}:
+        # Hosted checks compare this plan with the producer's pinned CLI before execution.
+        if prefix not in ("licenses", "ThirdParty"):
+            raise ValueError("Invalid legacy NuGet notice prefix")
+        return
+    required = {"package_id", *NUGET_PROJECT_FILES}
+    if not required <= settings.keys() <= required | options:
+        raise ValueError(
+            "Declare package_id, project, nuget_config, readme and license in distribution.nuget"
+        )
+    package_id = settings["package_id"]
+    if not isinstance(package_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]*", package_id
+    ):
+        raise ValueError("Invalid NuGet package_id")
+    for value in [prefix, *(settings[name] for name in NUGET_PROJECT_FILES)]:
+        if not _argument(value) or ntpath.isreserved(value) or not canonical_relative(value):
+            raise ValueError("NuGet paths must use portable checkout-relative spellings")
+    if prefix.split("/")[0].casefold() in {"license", "readme.md", "lib", "runtimes"}:
+        raise ValueError("Select a notice_prefix outside reserved package paths")
+    if not settings["project"].lower().endswith(".csproj"):
+        raise ValueError("Select the managed .csproj under distribution.nuget.project")
 
 
 def expand_command(argv, *, temp, tooling):
@@ -216,7 +241,7 @@ def run_operation(args, *, root):
             execute(plan, root, args.platform or HOSTS.get(sys.platform))
         else:
             if (packaging := plan.get("nuget")) is None:
-                raise ValueError("Declare nuget.native = true or select a script under nuget.pack")
+                raise ValueError("Declare the NuGet package project or a pack script")
             if "pack" in packaging:
 
                 def pack(*options):

@@ -217,21 +217,38 @@ class NuGetTests(CommandTestCase):
                 nuget.audit_package(self.package({member: b""}), forbidden_markers=(b"",))
 
     def test_nuspec_policy_is_explicit_and_namespace_aware(self):
-        package = self.package(
-            {
-                "Example.nuspec": b'<package xmlns="urn:nuget"><metadata><projectUrl>https://example.invalid</projectUrl></metadata></package>'
-            }
+        name = "Example.nuspec"
+        xml = (
+            b'<package xmlns="urn:nuget"><metadata>'
+            b"<projectUrl>https://example.invalid</projectUrl>"
+            b'<repository type="git" url="https://example.invalid/source.git"/>'
+            b"</metadata></package>"
         )
-        with self.assertRaises(ValueError):
-            nuget.audit_package(package)
-        nuget.audit_package(package, forbidden_nuspec_elements=("repository",))
-        package = self.package(
-            {
-                "Example.nuspec": b'<package><metadata><repository url="private" /></metadata></package>'
-            }
+        package = self.package({name: xml})
+        spec = self.file("source.nuspec", xml)
+        inputs = {name: spec}
+        nuget.audit_package(
+            package, expected_files=inputs, expected_sha256={name: hashlib.sha256(xml).hexdigest()}
         )
-        with self.assertRaises(ValueError):
-            nuget.audit_package(package, forbidden_nuspec_elements=("repository",))
+        for tag in ("projectUrl", "repository"):
+            with (
+                self.subTest(tag=tag),
+                self.assertRaisesRegex(ValueError, "Forbidden package metadata"),
+            ):
+                nuget.audit_package(package, forbidden_nuspec_elements=(tag,))
+        spec.write_bytes(xml + b" ")
+        with self.assertRaisesRegex(ValueError, "Packaged bytes differ"):
+            nuget.audit_package(package, expected_files=inputs)
+        for url in (
+            b"https://user:fixture-password@example.invalid",
+            b"https://example.invalid/?token=fixture",
+            b"https://example.invalid/#token",
+            b"file:///local/source",
+        ):
+            with self.subTest(url=url):
+                other = self.package({name: xml.replace(b"https://example.invalid", url, 1)})
+                with self.assertRaisesRegex(ValueError, "Invalid package metadata URL"):
+                    nuget.audit_package(other)
 
     def test_package_audit_rejects_nonportable_member_paths(self):
         for name in (

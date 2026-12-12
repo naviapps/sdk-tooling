@@ -169,19 +169,49 @@ class PublicDistributionTests(unittest.TestCase):
                 self.assertNotEqual(invocation.returncode, 0)
                 self.assertIn("nonempty package result file", invocation.stderr)
 
-    def test_native_packer_uses_the_declared_package_id(self):
-        (self.root / "mise.toml").touch()
-        self.manifest.write_text(
-            '[distribution.nuget]\nnative = true\n[checks.nuget]\npackage_id = "Example.Core"\n',
-            encoding="utf-8",
+    def test_native_pack_selects_the_producer_project_independently_of_consumer_checks(self):
+        declaration = """[distribution.nuget]
+package_id = "Example.Core"
+project = "managed bridge/Library.csproj"
+nuget_config = "NuGet.Config"
+readme = "package.md"
+license = "LICENSE"
+"""
+        self.manifest.write_text(declaration)
+        plan = self.invoke("plan")
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertEqual(
+            json.loads(plan.stdout)["nuget"]["project"], "managed bridge/Library.csproj"
         )
+        build = self.invoke("pack-nuget", "--runtime", "win-x64")
+        self.assertNotEqual(build.returncode, 0)
+        self.assertIn("managed bridge/Library.csproj", build.stderr)
+        self.assertFalse((self.root / ".native-build").exists())
+        for source, expected in (
+            (declaration.replace("managed bridge/", "../"), "portable checkout-relative"),
+            (declaration.replace("package.md", "/absolute/readme"), "portable checkout-relative"),
+            (declaration.replace("package.md", "docs/NUL.txt"), "portable checkout-relative"),
+            (declaration + 'notice_prefix = "LICENSE/notice"\n', "reserved package paths"),
+            (declaration.replace('package_id = "Example.Core"', ""), "Declare package_id"),
+            (
+                declaration.replace('project = "managed bridge/Library.csproj"', "project = true"),
+                "portable checkout-relative",
+            ),
+        ):
+            with self.subTest(source=source):
+                self.manifest.write_text(source)
+                rejected = self.invoke("plan")
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(expected, rejected.stderr)
+
+    def test_legacy_native_plan_is_preserved_for_execution_by_its_pinned_cli(self):
+        self.manifest.write_text("[distribution.nuget]\nnative = true\n")
         plan = self.invoke("plan")
         self.assertEqual(plan.returncode, 0, plan.stderr)
         self.assertEqual(json.loads(plan.stdout), {"nuget": {"native": True}})
         build = self.invoke("pack-nuget", "--runtime", "win-x64")
         self.assertNotEqual(build.returncode, 0)
-        self.assertIn("bindings/dotnet/src/Example.Core/Example.Core.csproj", build.stderr)
-        self.assertFalse((self.root / ".native-build").exists())
+        self.assertIn("Declare package_id", build.stderr)
 
     def test_combined_native_packer_preserves_an_accepted_package_on_partial_request(self):
         (self.root / "mise.toml").touch()

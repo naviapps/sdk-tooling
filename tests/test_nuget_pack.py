@@ -751,18 +751,23 @@ class NativePackageTests(unittest.TestCase):
         self.assert_previous()
 
     def test_declarative_pack_binds_the_selected_project_files_and_manifest(self):
-        declaration = (
-            b'[checks.nuget]\npackage_id = "Example"\n'
-            b'[distribution.nuget]\nnative = true\nnotice_prefix = "ThirdParty"\n'
-        )
+        declaration = b"""[distribution.nuget]
+package_id = "Example"
+project = "bindings/src/Example.csproj"
+nuget_config = "bindings/NuGet.Config"
+readme = "guides/package.md"
+license = "legal/copying.txt"
+notice_prefix = "legal/notices"
+"""
         manifest = self.file("sdk-tooling.toml", declaration)
         mise = self.file("mise.toml")
-        self.file("bindings/dotnet/NuGet.Config", self.config.read_bytes())
-        project = self.file("bindings/dotnet/src/Example/Example.csproj", self.project.read_bytes())
+        self.native.notice_root = self.root / "attribution"
         self.selected = {
-            "LICENSE": self.selected["LICENSE"],
-            "README.md": self.file("bindings/dotnet/README.md", b"NuGet readme"),
-            "ThirdParty/Upstream/NOTICE": self.selected["ThirdParty/Upstream/NOTICE"],
+            "LICENSE": self.file("legal/copying.txt"),
+            "README.md": self.file("guides/package.md", b"NuGet readme"),
+            "legal/notices/Upstream/NOTICE": self.file(
+                "attribution/Upstream/NOTICE", b"verbatim\r\nnotice\x00"
+            ),
         }
 
         def pack(native=self.native):
@@ -776,14 +781,16 @@ class NativePackageTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pack(), self.output)
         receipt = json.loads(self.previous_record.read_text())
-        for path in (manifest, mise, project, *self.selected.values()):
+        for path in (manifest, mise, self.project, self.config, *self.selected.values()):
             self.assertEqual(
                 receipt["managedInputs"][path.relative_to(self.root).as_posix()],
                 hashlib.sha256(path.read_bytes()).hexdigest(),
             )
         with zipfile.ZipFile(self.output) as archive:
             self.assertEqual(archive.read("README.md"), b"NuGet readme")
-            self.assertEqual(archive.read("ThirdParty/Upstream/NOTICE"), b"verbatim\r\nnotice\x00")
+            self.assertEqual(
+                archive.read("legal/notices/Upstream/NOTICE"), b"verbatim\r\nnotice\x00"
+            )
 
         accepted = (self.output.read_bytes(), self.previous_record.read_bytes())
         self.mutate = lambda: manifest.write_bytes(b"[distribution.nuget]\npack = 'other.py'\n")

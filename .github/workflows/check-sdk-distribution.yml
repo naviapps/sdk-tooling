@@ -40,6 +40,7 @@ jobs:
     outputs:
       repository: ${{ steps.source.outputs.repository }}
       platforms: ${{ steps.plan.outputs.platforms }}
+      linux: ${{ steps.plan.outputs.linux }}
       tooling-revision: ${{ steps.plan.outputs.revision }}
       dotnet: ${{ steps.plan.outputs.dotnet }}
       xcframeworks: ${{ steps.plan.outputs.xcframeworks }}
@@ -85,6 +86,7 @@ jobs:
   distribution:
     name: Distribution
     needs: plan
+    if: needs.plan.outputs.platforms != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +103,18 @@ jobs:
       combined-nuget: ${{ needs.plan.outputs.nuget == 'true' }}
       windows-cbindgen: ${{ needs.plan.outputs.windows-cbindgen }}
       windows-rust: ${{ needs.plan.outputs.windows-rust }}
+
+  linux:
+    name: Linux distribution
+    needs: plan
+    if: needs.plan.outputs.linux == 'true'
+    uses: ./.github/workflows/check-sdk-distribution-platform.yml
+    with:
+      sdk: ${{ inputs.sdk }}
+      repository: ${{ needs.plan.outputs.repository }}
+      revision: ${{ inputs.revision }}
+      tooling-revision: ${{ needs.plan.outputs.tooling-revision }}
+      platform: linux
 
   combined:
     name: Distribution and combined NuGet

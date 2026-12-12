@@ -202,10 +202,8 @@ toolchains on the host. These commands can run from a local checkout with any
 remote or without a Git remote.
 
 `pack-nuget` packs the selected runtimes. A local plan for packaging alone can
-declare just `[distribution.nuget]`. For a single native product with the
-standard managed layout, set `native = true`. The package ID comes from
-`[checks.nuget].package_id`. See [NuGet package publication](#nuget-package-publication)
-for the files and native artifacts included in the package.
+declare just `[distribution.nuget]`. Select the managed project and package
+inputs under [NuGet package publication](#nuget-package-publication).
 
 SDKs with custom or dependent packages can set `pack = "distribution/pack_nuget.py"`
 to run their own packer. With `--result`, the packer writes the verified filename
@@ -237,7 +235,7 @@ The dispatcher checks out the requested commit from `main`, reads the SDK's immu
 [distribution commands](#distribution-cli).
 
 After host setup, the dispatcher compares the pinned CLI's plan with the plan
-it approved, then runs `distribution check --platform` for that host. macOS uses
+it approved, then runs `distribution check --platform` for that host. macOS and Linux use
 the SDK's mise environment and passes the pinned CLI to Make in `SDK_TOOLING`.
 Windows uses the x64 .NET SDK selected by `global.json` when present.
 
@@ -255,6 +253,10 @@ executable for matching Rust and cbindgen pins. The dispatcher validates its
 architecture and version before saving it, then runs the SDK's build and tests
 in the fresh checkout. Older tooling revisions install the generator for that
 run.
+
+A `[distribution.linux]` plan runs on a GitHub-hosted Ubuntu runner. Its job
+runs independently of the macOS and Windows package builds, which allows a
+Linux check alongside the combined NuGet plan.
 
 ### Framework and NuGet artifacts
 
@@ -574,20 +576,36 @@ target environment before building or checking the native artifacts.
 MSBuild Pack target. The project owns package metadata and layout. The packer
 compares its emitted dependency requirements to the evaluated project.
 
-The `native = true` declaration selects `bindings/dotnet/src/<id>/<id>.csproj`,
-`bindings/dotnet/NuGet.Config`, `bindings/dotnet/README.md` and the root `LICENSE`.
-It includes retained `ThirdParty/` notices under `licenses/` and accepts
-`osx-arm64`, `osx-x64` and `win-x64`. Set `notice_prefix = "ThirdParty"` to retain
-that archive directory for an existing package, or `require_all = true` to
-require all three runtimes in the same package. `verify_headers = true` checks
-retained macOS declarations before generating build headers and uses the
-already prepared Windows declarations for a Windows-only package.
-The receipt binds the check and distribution manifests, `mise.toml`, and the
-verified native and managed inputs. A distribution driver can call
-`nuget.pack_declared(root, runtimes)` or pass a previously selected native
-product from that checkout as `native=`. Independent binding fixtures can use
-`nuget.native_package_project` and `nuget.native_package_files` to select the
-same managed project and notices.
+For a single native product, the producer selects these files relative to its
+checkout. The package ID must match the evaluated MSBuild project. The project
+packs the selected readme and license at `README.md` and `LICENSE` respectively.
+Consumer tests are configured separately.
+
+```toml
+[distribution.nuget]
+package_id = "Example.Core"
+project = "src/Managed/Bridge.csproj"
+nuget_config = "build/NuGet.Config"
+readme = "docs/package.md"
+license = "COPYING"
+```
+
+The packer includes retained files from the native product's notice directory
+under `licenses/`. Set `notice_prefix` to select a different archive directory.
+Select one or more of `osx-arm64`, `osx-x64` and `win-x64`, or set
+`require_all = true` to require all three. With `verify_headers = true`, the
+packer checks retained macOS declarations before generation and uses the
+prepared Windows declarations for Windows-only packaging. Both switches default
+to false. The receipt records the producer manifest, `mise.toml` when present,
+and the verified native and managed inputs.
+
+A driver can call `nuget.pack_declared(root, runtimes)` and optionally supply a
+verified product from that checkout as `native=`. Independent fixtures can
+call `nuget.pack_native` with their selected files. Hosted checks still read
+`native = true` plans and execute the producer's pinned tooling revision.
+When updating that revision, replace `native = true` with the five fields above.
+Drivers that previously imported `native_package_project` or
+`native_package_files` can select those same paths from the producer declaration.
 
 Custom entry points can use `nuget.pack_native_cli(pack)` to share runtime
 arguments and exclusive result-file writing. The callback takes the selected
@@ -620,6 +638,10 @@ runtime's slice from the staged universal library, ad-hoc signs the standalone
 dylib and verifies its architecture and signature.
 The package receipt records both the verified native source digest and the digest
 of each delivered member, and the package audit checks those delivered bytes.
+Repository and project URLs in the package use HTTP or HTTPS without credentials,
+query strings, or fragments. Pass
+`forbidden_nuspec_elements` to `nuget.audit_package` for a package-specific
+metadata restriction.
 When one SDK builds multiple Windows products, its packer can select the
 product's accepted output directory with `windows_output_root` and the exact
 verified inventory with `windows_source_inputs`.

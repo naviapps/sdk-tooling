@@ -118,9 +118,9 @@ class DotnetIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="native-package-timestamp-") as directory:
             root = Path(directory).resolve()
             self.select_sdk(root)
-            project = root / "bindings/src/TimestampFixture.csproj"
+            project = root / "bridge/src/Unrelated.csproj"
             project.parent.mkdir(parents=True)
-            inherited_settings = root / "bindings/Directory.Build.props"
+            inherited_settings = root / "bridge/Directory.Build.props"
             inherited_settings.write_text(
                 '<Project><ItemGroup><AssemblyMetadata Include="Settings" Value="directory-policy" />'
                 "</ItemGroup></Project>",
@@ -130,6 +130,7 @@ class DotnetIntegrationTests(unittest.TestCase):
                 """<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <PackageId>TimestampFixture</PackageId>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
@@ -155,6 +156,16 @@ class DotnetIntegrationTests(unittest.TestCase):
             config.write_text(
                 "<configuration><packageSources><clear /></packageSources></configuration>"
             )
+            (root / "sdk-tooling.toml").write_text(
+                """[distribution.nuget]
+package_id = "TimestampFixture"
+project = "bridge/src/Unrelated.csproj"
+nuget_config = "NuGet.Config"
+readme = "README.md"
+license = "LICENSE"
+""",
+                encoding="utf-8",
+            )
             native_dir = root / ".native-build/windows/win-x64"
             native_dir.mkdir(parents=True)
             library = native_dir / "fixture.dll"
@@ -162,7 +173,11 @@ class DotnetIntegrationTests(unittest.TestCase):
             record = {"outputs": {library.name: hashlib.sha256(library.read_bytes()).hexdigest()}}
             (native_dir / "native-build.json").write_text(json.dumps(record), encoding="utf-8")
             native = SimpleNamespace(
-                root=root, version="1.2.3", library="fixture", build_sources=dict
+                root=root,
+                version="1.2.3",
+                library="fixture",
+                build_sources=dict,
+                notice_root=root / "notices",
             )
             fresh, stale = root / "fresh feed", root / "stale feed"
             for feed, marker in ((fresh, "fresh-dependency"), (stale, "stale-dependency")):
@@ -200,36 +215,34 @@ class DotnetIntegrationTests(unittest.TestCase):
             )
             with mock.patch.object(nuget.windows, "_verify_receipt"):
                 arguments = dict(
-                    project=project,
-                    package_files=package_files,
-                    nuget_config=config,
+                    native=native,
                     runtimes=["win-x64"],
                     sources=[fresh],
                 )
-                package = nuget.pack_native(
-                    native,
+                package = nuget.pack_declared(
+                    root,
                     environment=dict(env, NUGET_PACKAGES=str(root / "obj/reference-cache")),
                     **arguments,
                 )
                 first = hashlib.sha256(package.read_bytes()).hexdigest()
                 for path in [library, *package_files.values()]:
                     os.utime(path, (1700000000, 1700000000))
-                package = nuget.pack_native(native, environment=stale_env, **arguments)
+                package = nuget.pack_declared(root, environment=stale_env, **arguments)
                 empty = root / "empty feed"
                 empty.mkdir()
                 with self.assertRaises(subprocess.CalledProcessError) as error:
-                    nuget.pack_native(
-                        native, environment=stale_env, **(arguments | {"sources": [empty]})
+                    nuget.pack_declared(
+                        root, environment=stale_env, **(arguments | {"sources": [empty]})
                     )
                 self.assertEqual(error.exception.cmd[1], "restore")
             self.assertEqual(hashlib.sha256(package.read_bytes()).hexdigest(), first)
             receipt = json.loads(package.with_suffix(".nupkg.json").read_bytes())
             self.assertEqual(
-                receipt["managedInputs"]["bindings/Directory.Build.props"],
+                receipt["managedInputs"]["bridge/Directory.Build.props"],
                 hashlib.sha256(inherited_settings.read_bytes()).hexdigest(),
             )
             with zipfile.ZipFile(package) as archive:
-                assembly = archive.read("lib/net10.0/TimestampFixture.dll")
+                assembly = archive.read("lib/net10.0/Unrelated.dll")
                 self.assertIn(b"fresh-dependency", assembly)
                 self.assertIn(b"directory-policy", assembly)
                 self.assertEqual(
