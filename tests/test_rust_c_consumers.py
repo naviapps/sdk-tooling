@@ -19,8 +19,8 @@ from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework, rust_c, rust_git, workspace
 from tests.filesystem_fixtures import write_pe
 
-GIT_URL = "https://github.com/naviapps/fixture.git"
-DEPENDENCY_URL = "https://github.com/naviapps/dependency.git"
+GIT_URL = "https://producer.example.org:8443/team/sdk/fixture.git"
+DEPENDENCY_URL = "https://git.example.net/team/libs/dependency"
 FRAMEWORK = Path("Artifacts/CFixture.xcframework/macos-arm64_x86_64/CFixture.framework")
 HEADER = "fixture.h"
 
@@ -120,7 +120,7 @@ class InstalledConsumersTests(unittest.TestCase):
         self.assertEqual(workspace._source_revision(remote, rev), (rev, tree))
         self.assertEqual(workspace._source_revision(root, rev), (rev, tree))
 
-    def test_ci_dependency_bundle_head_must_match_its_pin(self):
+    def test_host_mirror_head_must_match_its_pin(self):
         root = self.repository()
         revision, tree = workspace._source_revision(root, None)
         (root / "producer").write_text("another revision", encoding="utf-8")
@@ -130,9 +130,9 @@ class InstalledConsumersTests(unittest.TestCase):
 
         task = self.directory("ci")
         env = workspace._environment(task, rust=True)
-        with self.assertRaisesRegex(ValueError, "HEAD differs from its advertised SDK Git pin"):
+        with self.assertRaisesRegex(ValueError, "HEAD differs from the SDK Git pin"):
             rust_git._prepare_git_delivery(
-                bundle, task, env, GIT_URL, revision, tree, require_bundle_head=True
+                bundle, task, env, GIT_URL, revision, tree, require_head=True
             )
         self.assertEqual(Path(env["GIT_CONFIG_GLOBAL"]).read_bytes(), b"")
 
@@ -141,25 +141,20 @@ class InstalledConsumersTests(unittest.TestCase):
         mirror = rust_git._prepare_git_delivery(bundle, task, env, GIT_URL, revision, tree)
         self.assertEqual(workspace._git(mirror, "rev-parse", revision + "^{tree}", env=env), tree)
 
-    def dependency_bundle(self, name="dependency", index=0):
+    def dependency_repository(self, name="dependency"):
         source = self.repository(name)
         (source / "producer").write_text("distinct " + name, encoding="utf-8")
         self.commit(source)
         revision, _ = workspace._source_revision(source, None)
-        bundle = self.work / f"{index}.bundle"
-        workspace._git(source, "bundle", "create", str(bundle), "HEAD")
         row = {
-            "repository": "naviapps/" + name,
-            "url": "https://github.com/naviapps/" + name + ".git",
+            "url": f"https://git.example.net/team/libs/{name}",
             "revision": revision,
-            "bundle": bundle.name,
-            "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
         }
         return source, row
 
     def test_additional_sdk_uses_exact_file_only_delivery(self):
         root = self.repository()
-        source, row = self.dependency_bundle()
+        source, row = self.dependency_repository()
         revision = row["revision"]
         self.rust_fixture(root, ("configuration-storage",), revision)
         producer, tree = workspace._source_revision(root, None)
@@ -170,8 +165,10 @@ class InstalledConsumersTests(unittest.TestCase):
             "workspace-crate": extra,
             "registry-crate": "registry+https://github.com/rust-lang/crates.io-index",
         }
-        manifest = self.work / "manifest.json"
-        manifest.write_text(json.dumps([row]), encoding="utf-8")
+        config = self.work / "host.gitconfig"
+        config.write_text(
+            f'[url "{source.as_uri()}"]\n  insteadOf = {row["url"]}\n', encoding="utf-8"
+        )
         original = rust_git._run_rust
 
         def cargo(command, *, cwd, env):
@@ -224,13 +221,13 @@ class InstalledConsumersTests(unittest.TestCase):
                     {
                         "GH_TOKEN": "fixture",
                         "GIT_CONFIG_COUNT": "0",
-                        "VM_RUNNER_SOURCE_MANIFEST": str(manifest) if delivery is None else "",
+                        "GIT_CONFIG_GLOBAL": str(config),
                     },
                 ),
             ):
                 argv = ["--language", "rust", "--evidence", str(report)]
                 if delivery:
-                    argv += ["--git-dependency-source", str(delivery)]
+                    argv += ["--git-dependency-source", f"{DEPENDENCY_URL}={delivery}"]
                 self.cli(root, argv, rust_git_dependencies={"dependency": pin})
                 evidence = json.loads(report.read_text(encoding="utf-8"))
                 self.assertEqual(evidence["state"], "passed")
@@ -238,38 +235,34 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.assertEqual(evidence["rust"]["gitIdentity"], sources["configuration-storage"])
                 self.assertEqual(evidence["rust"]["gitDependencies"], {"dependency": extra})
 
-    def test_additional_sdk_refuses_wrong_pin_checksum_or_ambiguous_bundle(self):
-        _, row = self.dependency_bundle()
-        manifest = self.work / "manifest.json"
-        pin = {"git": DEPENDENCY_URL, "rev": row["revision"]}
-        pins = {row["repository"]: pin}
-        with patch.dict(os.environ, {"VM_RUNNER_SOURCE_MANIFEST": str(manifest)}):
-            for rows, message in (
-                ([], "Missing or ambiguous"),
-                ([row, dict(row, bundle="1.bundle")], "Missing or ambiguous"),
-                ([row, dict(row, repository="NaviApps/dependency")], "Missing or ambiguous"),
-                ([row, {"repository": "naviappſ/dependency"}], "Missing or ambiguous"),
-                ([row, {"repository": "other", "bundle": "0.bundle"}], "bundle identity"),
-                ([dict(row, revision="a" * 40)], "bundle identity"),
-                ([dict(row, bundle="../0.bundle")], "bundle identity"),
-                ([dict(row, sha256="invalid")], "bundle checksum"),
+    def test_only_imports_one_exact_file_rewrite_from_the_selected_git_config(self):
+        env = workspace._environment(self.directory("client"), rust=True)
+        mirror = self.directory("local mirror % # with spaces")
+        entry = f'[url "{mirror.as_uri()}"]\n  insteadOf = {DEPENDENCY_URL}\n'
+        config = self.work / "host.gitconfig"
+        other = self.work / "extra.gitconfig"
+        other.write_text(entry, encoding="utf-8")
+        with patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)):
+            config.write_text(entry + "[include]\n  path = extra.gitconfig\n", encoding="utf-8")
+            self.assertEqual(rust_git._host_mirror(DEPENDENCY_URL, self.work, env), mirror)
+            config.write_text(entry.replace("%23", "#").replace("%20", " "), encoding="utf-8")
+            self.assertEqual(rust_git._host_mirror(DEPENDENCY_URL, self.work, env), mirror)
+            for ignored in (
+                entry + entry,
+                entry.replace(DEPENDENCY_URL, DEPENDENCY_URL[:-4]),
+                entry.replace(mirror.as_uri(), "https://example.org/dep.git"),
+                entry.replace(mirror.as_uri(), "file://storage.example.org/dep.git"),
+                "[include]\n  path = extra.gitconfig\n",
             ):
-                with self.subTest(rows=rows):
-                    manifest.write_text(json.dumps(rows), encoding="utf-8")
-                    with self.assertRaisesRegex(ValueError, message):
-                        rust_git._ci_dependency_bundles(pins, type(self).verifier)
-            root = self.repository()
-            with self.assertRaisesRegex(ValueError, "Choose either"):
-                self.cli(
-                    root,
-                    ["--language", "rust", "--git-dependency-source", "0.bundle"],
-                    rust_git_dependencies={"dependency": pin},
-                )
+                with self.subTest(ignored=ignored):
+                    config.write_text(ignored, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "one exact local Git mirror"):
+                        rust_git._host_mirror(DEPENDENCY_URL, self.work, env)
 
     def test_multiple_private_repositories_and_workspace_crates_use_exact_git_identities(self):
         root = self.repository()
-        first, first_row = self.dependency_bundle()
-        second, second_row = self.dependency_bundle("layout", 1)
+        first, first_row = self.dependency_repository()
+        second, second_row = self.dependency_repository("layout")
         origins = (first_row, second_row)
         dependencies = {
             name: {"git": row["url"], "rev": row["revision"]}
@@ -291,8 +284,14 @@ class InstalledConsumersTests(unittest.TestCase):
             for name, pin in dependencies.items()
         }
         identities["configuration-storage"] = rust_git._git_identity(GIT_URL, revision)
-        manifest = self.work / "manifest.json"
-        manifest.write_text(json.dumps(origins), encoding="utf-8")
+        config = self.work / "host.gitconfig"
+        config.write_text(
+            "".join(
+                f'[url "{repo.as_uri()}"]\n  insteadOf = {row["url"]}\n'
+                for repo, row in ((first, first_row), (second, second_row))
+            ),
+            encoding="utf-8",
+        )
         calls = []
 
         def cargo(command, *, cwd, env):
@@ -333,9 +332,9 @@ class InstalledConsumersTests(unittest.TestCase):
         original = rust_git._run_rust
         explicit = [
             "--git-dependency-source",
-            f"{second_row['repository']}={second}",
+            f"{second_row['url']}={second}",
             "--git-dependency-source",
-            f"{first_row['repository']}={first}",
+            f"{first_row['url']}={first}",
         ]
         with (
             patch.object(
@@ -345,12 +344,12 @@ class InstalledConsumersTests(unittest.TestCase):
             ),
             patch.object(shutil, "which", return_value="prepared-cargo"),
         ):
-            for uses_ci in (True, False):
-                evidence = self.work / f"multiple-{uses_ci}.json"
+            for host_mirrors in (True, False):
+                evidence = self.work / f"multiple-{host_mirrors}.json"
                 with (
-                    self.subTest(uses_ci=uses_ci),
+                    self.subTest(host_mirrors=host_mirrors),
                     patch.dict(
-                        os.environ, {"VM_RUNNER_SOURCE_MANIFEST": str(manifest) if uses_ci else ""}
+                        os.environ, {"GIT_CONFIG_GLOBAL": str(config) if host_mirrors else ""}
                     ),
                 ):
                     self.cli(
@@ -360,7 +359,7 @@ class InstalledConsumersTests(unittest.TestCase):
                             "rust",
                             "--evidence",
                             str(evidence),
-                            *([] if uses_ci else explicit),
+                            *([] if host_mirrors else explicit),
                         ],
                         rust_git_dependencies=dependencies,
                     )
@@ -373,60 +372,36 @@ class InstalledConsumersTests(unittest.TestCase):
                         {name: identities[name] for name in dependencies},
                     )
 
-            for change, error in (
-                ({"sha256": "a" * 64}, "bundle checksum differs"),
-                ({"revision": "a" * 40}, "bundle identity"),
-            ):
-                manifest.write_text(json.dumps([first_row, second_row | change]), encoding="utf-8")
-                with (
-                    self.subTest(change=change),
-                    patch.dict(os.environ, {"VM_RUNNER_SOURCE_MANIFEST": str(manifest)}),
-                    self.assertRaisesRegex(ValueError, error),
-                ):
-                    self.cli(root, ["--language", "rust"], rust_git_dependencies=dependencies)
-                self.assertEqual(calls, [])
-
             (second / "producer").write_text("newer than the advertised pin", encoding="utf-8")
             self.commit(second)
-            unrelated_head = self.work / "unrelated-head.bundle"
-            workspace._git(second, "bundle", "create", unrelated_head, "HEAD")
-            content = unrelated_head.read_bytes()
-            (self.work / second_row["bundle"]).write_bytes(content)
-            manifest.write_text(
-                json.dumps(
-                    [first_row, second_row | {"sha256": hashlib.sha256(content).hexdigest()}]
-                ),
-                encoding="utf-8",
-            )
             with (
-                patch.dict(os.environ, {"VM_RUNNER_SOURCE_MANIFEST": str(manifest)}),
-                self.assertRaisesRegex(ValueError, "bundle HEAD differs"),
+                patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)),
+                self.assertRaisesRegex(ValueError, "mirror HEAD differs"),
             ):
                 self.cli(root, ["--language", "rust"], rust_git_dependencies=dependencies)
             self.assertEqual(calls, [])
 
-            with (
-                patch.dict(os.environ, {"VM_RUNNER_SOURCE_MANIFEST": ""}),
-                self.assertRaisesRegex(ValueError, "requires a distinct delivery"),
-            ):
+            with self.assertRaisesRegex(ValueError, "requires a distinct delivery"):
                 self.cli(
                     root,
                     [
                         "--language",
                         "rust",
                         *explicit[:1],
-                        f"{second_row['repository']}={first}",
+                        f"{second_row['url']}={first}",
                         *explicit[2:],
                     ],
                     rust_git_dependencies=dependencies,
                 )
             self.assertEqual(calls, [])
 
-    def test_multiple_repository_paths_require_exact_mappings_and_keep_the_legacy_single_path(self):
-        a, b = "naviapps/first", "naviapps/second"
+    def test_each_local_source_needs_its_full_https_url_even_for_one_repository(self):
+        a, b = GIT_URL, DEPENDENCY_URL
         pins = dict.fromkeys((a, b))
         path = "file with an=equals sign"
-        self.assertEqual(rust_git._local_dependency_sources([path], {a: None}), {a: Path(path)})
+        for unqualified in (path, f"org/fixture={path}"):
+            with self.assertRaisesRegex(ValueError, "HTTPS_URL=PATH"):
+                rust_git._local_dependency_sources([unqualified], {a: None})
         self.assertEqual(
             rust_git._local_dependency_sources([f"{a}={path}"], {a: None}), {a: Path(path)}
         )
@@ -443,19 +418,31 @@ class InstalledConsumersTests(unittest.TestCase):
             ):
                 rust_git._local_dependency_sources(values, pins)
 
-    def test_conflicting_revisions_or_aliases_of_one_repository_are_rejected(self):
+    def test_git_urls_are_exact_and_safe_for_both_the_sdk_and_dependencies(self):
         first = {"git": DEPENDENCY_URL, "rev": "a" * 40}
-        for conflict in (
-            {"rev": "b" * 40},
-            {"git": DEPENDENCY_URL.replace("naviapps", "NaviApps")},
+        with self.assertRaisesRegex(ValueError, "one exact revision"):
+            rust_git._extra_dependencies(
+                {"first": first, "second": first | {"rev": "b" * 40}}, GIT_URL, ()
+            )
+        for url in (
+            "http://git.example.net/project",
+            "https://user:pass@git.example.net/project",
+            "https://git.example.net/project?rev=main",
+            "https://git.example.net/project#main",
+            "https://Git.Example.Net/project",
+            "https://git.example.net:443/project",
+            "https://git.example.net:65536/project",
+            "https://git.example.net/a/../project",
+            "https://git.example.net//project",
+            "https://git.example.net/project/.git/config",
+            "https://git.example.net/project%2fother",
+            "https://git.example.net/project\n",
         ):
-            with (
-                self.subTest(conflict=conflict),
-                self.assertRaisesRegex(ValueError, "one exact URL and revision"),
-            ):
-                rust_git._extra_dependencies(
-                    {"first": first, "second": first | conflict}, GIT_URL, ()
-                )
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(ValueError, "HTTPS Git URL"):
+                    rust_git._extra_dependencies(None, url, ())
+                with self.assertRaisesRegex(ValueError, "HTTPS Git URL"):
+                    rust_git._extra_dependencies({"dependency": first | {"git": url}}, GIT_URL, ())
 
     def test_shallow_source_cannot_replace_complete_delivery(self):
         root = self.repository()

@@ -9,7 +9,7 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 
-from .. import vm_environment, windows
+from .. import windows
 from ..workspaces import temporary_workspace
 from . import c_framework, rust_git
 from .workspace import _source_revision
@@ -31,7 +31,7 @@ def add_arguments(parser):
     parser.add_argument(
         "--git-dependency-source",
         action="append",
-        metavar="[OWNER/REPO=]PATH",
+        metavar="HTTPS_URL=PATH",
         help="Complete local mirror or bundle for an additional SDK Git repository",
     )
     parser.add_argument(
@@ -111,8 +111,6 @@ def check_installed(
     if args.git_dependency_source:
         if not dependencies or "rust" not in selected:
             raise ValueError("Select the installed Rust consumer and declare its SDK Git sources")
-        if vm_environment.source_manifest() is not None:
-            raise ValueError("Choose either the CI source manifest or --git-dependency-source")
         rust_options["dependency_sources"] = rust_git._local_dependency_sources(
             args.git_dependency_source, rust_git._dependency_pins(dependencies)
         )

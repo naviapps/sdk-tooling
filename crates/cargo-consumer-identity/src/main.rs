@@ -113,56 +113,6 @@ fn select_executable(input: &str) -> Result<&str, String> {
     }
 }
 
-fn select_ci_bundle(input: &str) -> Result<String, String> {
-    let fields: Vec<_> = input.split('\0').collect();
-    let [
-        repository,
-        folded_repository,
-        url,
-        folded_url,
-        revision,
-        rows @ ..,
-    ] = fields.as_slice()
-    else {
-        return Err("Incomplete CI source manifest evidence".into());
-    };
-    let (records, remainder) = rows.as_chunks::<6>();
-    if !remainder.is_empty() {
-        return Err("Incomplete CI source manifest evidence".into());
-    }
-    let mut matching = records
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row[1] == *folded_repository || row[3] == *folded_url);
-    let (
-        Some((
-            index,
-            [
-                observed_repository,
-                _,
-                observed_url,
-                _,
-                observed_revision,
-                bundle,
-            ],
-        )),
-        None,
-    ) = (matching.next(), matching.next())
-    else {
-        return Err("Missing or ambiguous additional SDK Git pin in CI source manifest".into());
-    };
-    let member = format!("{index}.bundle");
-    if observed_repository != repository
-        || observed_url != url
-        || observed_revision != revision
-        || *bundle != member
-        || records.iter().filter(|row| row[5] == member).count() != 1
-    {
-        return Err("Invalid additional SDK Git bundle identity".into());
-    }
-    Ok(index.to_string())
-}
-
 fn run() -> Result<(), String> {
     let operation = env::args().nth(1).ok_or("Missing Cargo evidence label")?;
     let mut input = String::new();
@@ -170,9 +120,8 @@ fn run() -> Result<(), String> {
         .read_to_string(&mut input)
         .map_err(|_| "Cannot read Cargo package evidence")?;
     let selected = match operation.as_str() {
-        "select-binary" => select_binary(&input)?.to_owned(),
-        "select-executable" => select_executable(&input)?.to_owned(),
-        "select-ci-bundle" => select_ci_bundle(&input)?,
+        "select-binary" => select_binary(&input)?,
+        "select-executable" => select_executable(&input)?,
         _ => return verify(&operation, &input),
     };
     io::stdout()

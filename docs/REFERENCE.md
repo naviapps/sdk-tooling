@@ -827,12 +827,20 @@ the Cargo workspace. In the fixture manifest, repeat the URL and supply the
 full revision or use `rev = "@GIT_REVISION_example-sdk@"` for the `example-sdk`
 dependency. Tooling fills the token from the declared workspace pin.
 Packages from the same repository share a mirror and must use the same URL
-and revision. In CI, the Rust verifier selects the exact
-`VM_RUNNER_SOURCE_MANIFEST` row and its positional bundle. The gate then
-checks the selected bundle's checksum and advertised HEAD before Cargo starts.
-Outside CI, pass `--git-dependency-source OWNER/REPO=PATH` once per
-repository, using a complete checkout, mirror, or bundle. A single repository
-also accepts the unqualified `--git-dependency-source PATH` form.
+and revision. Use canonical HTTPS URLs for the SDK and its dependencies.
+They may point to different hosts and include a nondefault port or nested
+repository path. Pass `--git-dependency-source HTTPS_URL=PATH` once per
+repository, using its exact URL and a complete checkout, mirror, or bundle.
+For example, `--git-dependency-source https://git.example.org/group/library=/tmp/library.git`.
+When upgrading an SDK's tooling pin, expand its existing local source arguments
+to this URL-to-path form.
+
+A host can instead supply an absolute Git configuration file in `GIT_CONFIG_GLOBAL`.
+Each dependency URL must have one exact `insteadOf` entry pointing to a local
+repository by `file:///` URI. Its HEAD must match the declared revision. The
+verifier reads those entries with includes disabled and gives Cargo its own
+configuration containing only the freshly verified mirrors. Hosts that deliver
+bundles check their transport checksums before preparing those repositories.
 
 On Windows, if the consumer reports a long checkout path, use short writable
 `TEMP` and `TMP` paths. The verifier creates its own Cargo home in temporary

@@ -8,19 +8,18 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-from .. import vm_environment, windows
-from ..artifacts import copy_sha256
+from .. import windows
 from ..cargo_build import completed_artifacts
 from ..rust_tools import compiled_tool
 from .workspace import _environment, _git, _run
 
-_REPOSITORY_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\.git")
+_SOURCE_URL = re.compile(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/([A-Za-z0-9._~/-]+)")
 _REVISION = re.compile(r"[a-f0-9]{40}")
 PUBLIC_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
 
 def _prepare_git_delivery(
-    source, work, env, git_url, revision, tree, *, name="sdk.git", require_bundle_head=False
+    source, work, env, git_url, revision, tree, *, name="sdk.git", require_head=False
 ):
     source = Path(source).resolve(strict=True)
     if not (source.is_dir() or source.is_file()):
@@ -30,7 +29,7 @@ def _prepare_git_delivery(
     mirror = work / name
     _git(work, "clone", "--bare", "--no-local", "--", str(source), str(mirror), env=env)
     objects = [revision + "^{commit}", revision + "^{tree}"]
-    if require_bundle_head:
+    if require_head:
         objects.append("HEAD^{commit}")
     shallow, actual_revision, actual_tree, *head = _git(
         mirror, "rev-parse", "--is-shallow-repository", *objects, env=env
@@ -40,21 +39,33 @@ def _prepare_git_delivery(
     _git(mirror, "fsck", "--full", "--no-reflogs", env=env)
     if actual_revision != revision or (tree is not None and actual_tree != tree):
         raise ValueError("The local Git delivery differs from the clean producer commit/tree")
-    if require_bundle_head and head != [revision]:
-        raise ValueError("The CI source bundle HEAD differs from its advertised SDK Git pin")
+    if require_head and head != [revision]:
+        raise ValueError("The local Git mirror HEAD differs from the SDK Git pin")
     with Path(env["GIT_CONFIG_GLOBAL"]).open("a", encoding="utf-8") as configuration:
         configuration.write(f'[url "{mirror.as_uri()}"]\n  insteadOf = {git_url}\n')
     return mirror
 
 
-def _repository(url):
-    match = _REPOSITORY_URL.fullmatch(url) if isinstance(url, str) else None
-    if not match or any(part in {".", ".."} for part in match[1].split("/")):
-        raise ValueError("The Rust Git dependency needs a canonical GitHub repository URL")
-    return match[1]
+def _source_url(url):
+    """Require an exact HTTPS Git URL that can be written literally to Git configuration."""
+    match = _SOURCE_URL.fullmatch(url) if isinstance(url, str) else None
+    if match:
+        host, port, path = match.groups()
+        if (
+            len(host) <= 253
+            and all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.split(".")
+            )
+            and (port is None or (port != "443" and int(port) <= 65535))
+            and all(part.lower() not in ("", ".", "..", ".git") for part in path.split("/"))
+        ):
+            return url
+    raise ValueError("Select a canonical HTTPS Git URL without credentials, query or fragment")
 
 
 def _extra_dependencies(spec, git_url, packages):
+    _source_url(git_url)
     if spec is None:
         return {}
     if not isinstance(spec, dict):
@@ -73,32 +84,27 @@ def _extra_dependencies(spec, git_url, packages):
             raise ValueError(
                 "The additional SDK Git dependency needs a unique package and full revision"
             )
-        repository = _repository(pin["git"]).casefold()
-        if repository == _repository(git_url).casefold():
+        url = _source_url(pin["git"])
+        if url == git_url:
             raise ValueError("The additional SDK Git dependency duplicates the producer repository")
-        if repositories.setdefault(repository, pin) != pin:
-            raise ValueError("Each additional SDK Git repository needs one exact URL and revision")
+        if repositories.setdefault(url, pin["rev"]) != pin["rev"]:
+            raise ValueError("Each SDK Git URL needs one exact revision")
     return spec
 
 
 def _dependency_pins(dependencies):
-    return {_repository(pin["git"]): pin for pin in dependencies.values()}
+    return {pin["git"]: pin["rev"] for pin in dependencies.values()}
 
 
 def _local_dependency_sources(arguments, repositories):
-    if len(repositories) == len(arguments) == 1:
-        repository = next(iter(repositories))
-        argument = arguments[0]
-        if not argument.startswith(repository + "="):
-            return {repository: Path(argument)}
     sources = {}
     for argument in arguments:
         repository, separator, path = argument.partition("=")
         if not separator or not path or repository not in repositories or repository in sources:
-            raise ValueError("Supply each SDK Git source once as OWNER/REPO=PATH")
+            raise ValueError("Supply each SDK Git source once as HTTPS_URL=PATH")
         sources[repository] = Path(path)
     if sources.keys() != repositories.keys():
-        raise ValueError("Supply each SDK Git source once as OWNER/REPO=PATH")
+        raise ValueError("Supply each SDK Git source once as HTTPS_URL=PATH")
     return sources
 
 
@@ -129,57 +135,46 @@ def _registry_dependencies(spec, git_packages):
     return spec
 
 
-def _unique_members(pairs):
-    row = dict(pairs)
-    if len(row) != len(pairs):
-        raise ValueError("Duplicate key in CI source manifest")
-    return row
-
-
-def _ci_dependency_bundles(pins, verifier):
-    manifest = vm_environment.source_manifest()
-    if manifest is None:
-        raise ValueError(
-            "Supply the additional SDK Git bundles through CI or --git-dependency-source"
-        )
-    if manifest.is_symlink() or not manifest.is_file():
-        raise ValueError("The CI source manifest must be an ordinary absolute file")
-    rows = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique_members)
-    if not isinstance(rows, list):
-        raise ValueError("The CI source manifest must be a list of source bundles")
-    return {
-        repository: _ci_dependency_bundle(manifest, rows, repository, pin, verifier)
-        for repository, pin in pins.items()
-    }
-
-
-def _ci_dependency_bundle(manifest, rows, repository, pin, verifier):
-    def field(value):
-        # The expected identities and generated members are ASCII and nonempty.
-        # Invalid strings cannot match them; keep their rows in the manifest order.
-        if not isinstance(value, str) or "\0" in value:
-            return ""
-        return value.encode("utf-8", "backslashreplace").decode("utf-8")
-
-    url = pin["git"]
-    fields = [repository, repository.casefold(), url, url.casefold(), pin["rev"]]
-    for row in rows:
-        row = row if isinstance(row, dict) else {}
-        repo, location, revision, bundle = map(
-            field, (row.get(key) for key in ("repository", "url", "revision", "bundle"))
-        )
-        fields.extend((repo, repo.casefold(), location, location.casefold(), revision, bundle))
-    response = verifier("select-ci-bundle", fields, selects=True)
-    if not re.fullmatch(r"[0-9]+", response) or (index := int(response)) >= len(rows):
-        raise ValueError("Unexpected additional SDK Git bundle selection")
-    member = f"{index}.bundle"
-    bundle = manifest.parent / member
-    if bundle.is_symlink() or not bundle.is_file():
-        raise ValueError("The additional SDK Git bundle must be an ordinary manifest member")
-    checksum = rows[index].get("sha256")
-    if not isinstance(checksum, str) or not re.fullmatch(r"[a-f0-9]{64}", checksum):
-        raise ValueError("Invalid additional SDK Git bundle checksum")
-    return bundle, checksum
+def _host_mirror(url, work, env):
+    """Import only an exact local rewrite from the host's explicitly selected Git file."""
+    config = Path(os.environ.get("GIT_CONFIG_GLOBAL", ""))
+    if (
+        not config.is_absolute()
+        or config.anchor.startswith(("//", "\\\\"))
+        or config.is_symlink()
+        or not config.is_file()
+    ):
+        raise ValueError("Supply a local Git mirror with --git-dependency-source")
+    mapping = subprocess.run(
+        [
+            "git",
+            "config",
+            "--file",
+            str(config),
+            "--no-includes",
+            "--null",
+            "--name-only",
+            "--fixed-value",
+            "--get-regexp",
+            r"^url\..*\.insteadof$",
+            url,
+        ],
+        cwd=work,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    keys = mapping.stdout.split(b"\0")
+    if mapping.returncode or len(keys) != 2 or keys[1] or not keys[0].startswith(b"url.file:///"):
+        raise ValueError(f"Expected one exact local Git mirror for {url}")
+    uri = os.fsdecode(keys[0]).removeprefix("url.").removesuffix(".insteadof")
+    # Git's file transport treats literal '?' and '#' as filename characters.
+    path = Path.from_uri(uri.replace("?", "%3F").replace("#", "%23"))
+    if path.anchor.startswith(("//", "\\\\")) or path.is_symlink() or not path.is_dir():
+        raise ValueError("The host Git mirror must be a local directory")
+    return path
 
 
 def _rust_manifest(
@@ -455,32 +450,25 @@ def _run_rust(
     _prepare_git_delivery(delivery, work, env, git_url, revision, tree)
     if dependencies:
         pins = _dependency_pins(dependencies)
-        sources = (
-            _ci_dependency_bundles(pins, verifier)
-            if dependency_sources is None
-            else {repository: (path, None) for repository, path in dependency_sources.items()}
-        )
         used = [Path(delivery)]
-        for index, (repository, pin) in enumerate(sorted(pins.items())):
-            source, checksum = sources[repository]
+        for index, (url, pin) in enumerate(sorted(pins.items())):
+            source = (
+                _host_mirror(url, work, env)
+                if dependency_sources is None
+                else dependency_sources[url]
+            )
             if any(source.samefile(path) for path in used):
                 raise ValueError("Each SDK Git repository requires a distinct delivery")
             used.append(source)
-            if checksum is not None:
-                snapshot = work / source.name
-                with source.open("rb") as bundle, snapshot.open("xb") as output:
-                    if copy_sha256(bundle, output) != checksum:
-                        raise ValueError("The additional SDK Git bundle checksum differs")
-                source = snapshot
             _prepare_git_delivery(
                 source,
                 work,
                 env,
-                pin["git"],
-                pin["rev"],
+                url,
+                pin,
                 None,
                 name=f"dependency-{index}.git",
-                require_bundle_head=dependency_sources is None,
+                require_head=dependency_sources is None,
             )
     fixture = root / "fixtures/consumers/rust"
     client = work / "client"
