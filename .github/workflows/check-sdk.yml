@@ -15,9 +15,13 @@ on:
         type: string
         default: check-source
       prepare-native:
-        description: Build the SDK's local framework before Swift checks.
+        description: Build the SDK's local framework before macOS checks.
         type: boolean
         default: false
+      swift:
+        description: Test the Swift package on both supported macOS toolchains.
+        type: boolean
+        default: true
       windows:
         description: Windows x64 check mode (off, rust, bindings, or managed).
         type: string
@@ -40,13 +44,14 @@ jobs:
     uses: ./.github/workflows/check-docs.yml
 
   swift:
-    name: Swift
+    name: ${{ inputs.swift && 'Swift' || 'Native' }}
     if: ${{ !inputs.native-aot && inputs.platform != 'windows' }}
     uses: ./.github/workflows/check-swift.yml
     with:
       source-macos: ${{ inputs.source-macos }}
       source-target: ${{ inputs.source-target }}
       prepare-native: ${{ inputs.prepare-native }}
+      swift: ${{ inputs.swift }}
 
   windows:
     name: ${{ inputs.windows == 'rust' && 'Test Rust' || 'Test Rust and .NET' }}

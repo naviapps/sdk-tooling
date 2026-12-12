@@ -11,9 +11,13 @@ on:
         type: string
         default: check-source
       prepare-native:
-        description: Build the SDK's local framework before Swift checks.
+        description: Build the SDK's local framework before macOS checks.
         type: boolean
         default: false
+      swift:
+        description: Test the Swift package on both supported macOS toolchains.
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -22,24 +26,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - macos: "26"
-            runner: macos-26
-            xcode: /Applications/Xcode_26.6.app/Contents/Developer
-          - macos: "27"
-            runner: xcode-27
-            xcode: /Applications/Xcode_27.2.app/Contents/Developer
-    runs-on: ${{ matrix.runner }}
+        macos: ${{ fromJSON(inputs.swift && '["26", "27"]' || inputs.source-macos == '26' && '["26"]' || '["27"]') }}
+    runs-on: ${{ matrix.macos == '26' && 'macos-26' || 'xcode-27' }}
     timeout-minutes: ${{ (matrix.macos == inputs.source-macos || inputs.prepare-native) && 65 || 20 }}
     env:
-      DEVELOPER_DIR: ${{ matrix.xcode }}
+      DEVELOPER_DIR: ${{ matrix.macos == '26' && '/Applications/Xcode_26.6.app/Contents/Developer' || '/Applications/Xcode_27.2.app/Contents/Developer' }}
       GIT_TERMINAL_PROMPT: "0"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Check Swift toolchain
-        id: swift-toolchain
+      - name: Check selected macOS toolchain
         env:
           SOURCE_MACOS: ${{ inputs.source-macos }}
         run: |
@@ -48,7 +45,7 @@ jobs:
             *) echo "source-macos must be 26 or 27" >&2; exit 1 ;;
           esac
           sw_vers
-          xcrun swift --version
+          xcodebuild -version
       - name: Install SDK tools
         id: tools
         uses: jdx/mise-action@v5.3.0
@@ -56,7 +53,7 @@ jobs:
           version: "2026.11.14"
           cache: ${{ matrix.macos == inputs.source-macos }}
           cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-          cache_key: "{{default}}-${{ matrix.macos }}-${{ matrix.xcode }}-${{ hashFiles('rust-toolchain.toml', 'global.json') }}"
+          cache_key: "{{default}}-${{ matrix.macos }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('rust-toolchain.toml', 'global.json') }}"
           install_args: ${{ !inputs.prepare-native && matrix.macos != inputs.source-macos && 'uv python' || '' }}
           add_shims_to_path: false
       - name: Prepare local native framework
@@ -67,8 +64,10 @@ jobs:
           mise exec -- cargo fetch --locked
           mise exec -- make prepare-native
       - name: Test Swift SDK
+        if: inputs.swift
         run: make test
       - name: Test standalone Swift consumer
+        if: inputs.swift
         env:
           MISE_AUTO_INSTALL: "false"
         run: mise exec -- make test-consumer

@@ -172,7 +172,7 @@ def workflow_plan(source, plan, pin, *, windows_on_arm=False):
         "xcframeworks": str("macos" in plan and builds_xcframeworks(source, "macos")).lower(),
         "nuget": str(combined).lower(),
         "windows-cbindgen": (
-            exact_cbindgen_pin(producer_tooling.mise_configuration(source).get("tools"))
+            exact_cbindgen_pin(adapters.mise_configuration(source).get("tools"))
             if hosted_windows
             else ""
         ),
