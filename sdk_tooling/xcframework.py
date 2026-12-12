@@ -18,6 +18,7 @@ from .artifacts import (
     files,
     hashes,
     publish,
+    publish_framework,
     write_json,
 )
 from .cargo import build_script_targets
@@ -423,6 +424,19 @@ class XcframeworkBuilder(FfiProduct):
         with build_lock(self.root / ".native-build"):
             self._build(env)
 
+    def _installed_product(self):
+        destination = self.artifact.parent
+        if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+            raise ValueError("Artifact destination must be an ordinary directory")
+        if self.artifact.is_symlink() or (self.artifact.exists() and not self.artifact.is_dir()):
+            raise ValueError("Replaced XCFramework must be an ordinary directory")
+        if self.receipt.is_symlink() or (self.receipt.exists() and not self.receipt.is_file()):
+            raise ValueError("Replaced XCFramework receipt must be an ordinary file")
+        paths = files(self.artifact)
+        if self.receipt.is_file():
+            paths.append(self.receipt)
+        return self.artifact.is_dir(), hashes(paths, self.root)
+
     def _build(self, env):
         if sys.platform != "darwin":
             raise ValueError("XCFramework generation requires native macOS tools")
@@ -445,7 +459,7 @@ class XcframeworkBuilder(FfiProduct):
         )
         before = self.build_sources()
         before_directories = self._build_script_inventory(script_roots)[1]
-        previous_outputs = hashes(files(self.root / "Artifacts"), self.root)
+        previous_outputs = self._installed_product()
         # Let the final library link lay out Mach-O with its installed name.
         cargo_build = {}
         for target in self.targets:
@@ -480,21 +494,7 @@ class XcframeworkBuilder(FfiProduct):
             stage = work / "Artifacts"
             destination = self.root / "Artifacts"
             output = stage / self.artifact.name
-            if destination.is_symlink():
-                raise ValueError("Artifact destination must not be a symlink")
-            if destination.exists():
-                if self.artifact.is_symlink() or (
-                    self.artifact.exists() and not self.artifact.is_dir()
-                ):
-                    raise ValueError("Replaced XCFramework must be an ordinary directory")
-                shutil.copytree(
-                    destination,
-                    stage,
-                    symlinks=True,
-                    ignore=lambda source, _: {output.name} if Path(source) == destination else (),
-                )
-            else:
-                stage.mkdir()
+            stage.mkdir()
             framework = work / (self.module + ".framework")
             contents = framework / "Versions/A"
             for name in ("Headers", "Modules", "Resources"):
@@ -570,19 +570,23 @@ class XcframeworkBuilder(FfiProduct):
                 inputs=source_inputs,
                 outputs=hashes(files(output), work),
             )
-            write_json(stage / self.receipt.name, record)
+            receipt = stage / self.receipt.name
+            write_json(receipt, record)
             if (
                 self.dependency_provenance(env, targets=self.targets) != dependencies
                 or self.build_sources() != before
                 or self.tool_inputs() != tool_inputs
-                or hashes(files(destination), self.root) != previous_outputs
+                or self._installed_product() != previous_outputs
                 or self._input_snapshot(production, build_script_roots=script_roots)
                 != (source_inputs, script_directories)
             ):
                 raise ValueError(
                     "SDK source or artifact changed during build; staged output was not installed"
                 )
-            publish(stage, destination, lambda: self.verify(env))
+            if destination.exists():
+                publish_framework(output, receipt, destination, lambda: self.verify(env))
+            else:
+                publish(stage, destination, lambda: self.verify(env))
 
 
 def xcframeworks(root=None, *, product=None):

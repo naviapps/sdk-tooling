@@ -220,6 +220,66 @@ class ArtifactTests(unittest.TestCase):
         )
         self.assertFalse(stage.exists())
 
+    def test_framework_publication_keeps_siblings_and_rolls_back_the_selected_pair(self):
+        destination = self.root / "Artifacts"
+        bundle, receipt = "CSelected.xcframework", "selected.json"
+        old_bundle = self.file(f"Artifacts/{bundle}/Native", b"previous native")
+        old_receipt = self.file(f"Artifacts/{receipt}", b"previous receipt")
+        sibling = self.file("Artifacts/COther.xcframework/Native", b"independent native")
+        sibling_inode = sibling.stat().st_ino
+        for reject in (True, False):
+            with self.subTest(reject=reject):
+                new_bundle = self.file(f"stage/{bundle}/Native", b"new native")
+                new_receipt = self.file(f"stage/{receipt}", b"new receipt")
+
+                def verify():
+                    self.assertEqual(old_bundle.read_bytes(), b"new native")
+                    self.assertEqual(old_receipt.read_bytes(), b"new receipt")
+                    if reject:
+                        raise ValueError("invalid selected product")
+
+                if reject:
+                    with self.assertRaisesRegex(ValueError, "invalid selected product"):
+                        artifacts.publish_framework(
+                            new_bundle.parent, new_receipt, destination, verify
+                        )
+                    self.assertEqual(old_bundle.read_bytes(), b"previous native")
+                    self.assertEqual(old_receipt.read_bytes(), b"previous receipt")
+                else:
+                    artifacts.publish_framework(new_bundle.parent, new_receipt, destination, verify)
+                    self.assertEqual(old_bundle.read_bytes(), b"new native")
+                    self.assertEqual(old_receipt.read_bytes(), b"new receipt")
+                self.assertEqual(sibling.stat().st_ino, sibling_inode)
+                self.assertEqual(sibling.read_bytes(), b"independent native")
+                self.assertEqual(list(destination.glob(".*.rollback-*")), [])
+
+    def test_framework_publication_recovers_both_previous_members_if_rollback_is_blocked(self):
+        destination = self.root / "Artifacts"
+        bundle, receipt = "CSelected.xcframework", "selected.json"
+        self.file(f"Artifacts/{bundle}/Native", b"previous native")
+        self.file(f"Artifacts/{receipt}", b"previous receipt")
+        new_bundle = self.file(f"stage/{bundle}/Native", b"new native")
+        new_receipt = self.file(f"stage/{receipt}", b"new receipt")
+        replace = os.replace
+
+        def deny_rollback(source, target):
+            if target == destination / bundle and ".rollback-" in source.parent.name:
+                raise PermissionError("bundle restore blocked")
+            replace(source, target)
+
+        def reject():
+            raise ValueError("invalid selected product")
+
+        with (
+            patch("sdk_tooling.artifacts.os.replace", side_effect=deny_rollback),
+            self.assertRaises(PermissionError) as failure,
+        ):
+            artifacts.publish_framework(new_bundle.parent, new_receipt, destination, reject)
+        (recovery,) = destination.glob(".*.rollback-*")
+        self.assertIn(str(recovery), "\n".join(failure.exception.__notes__))
+        self.assertEqual((recovery / bundle / "Native").read_bytes(), b"previous native")
+        self.assertEqual((recovery / receipt).read_bytes(), b"previous receipt")
+
     def test_atomic_json_never_exposes_a_partial_record(self):
         destination = self.root / "receipt.json"
         destination.write_text('{"previous": true}')

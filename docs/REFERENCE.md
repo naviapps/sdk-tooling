@@ -662,13 +662,16 @@ See [consumer verification](#consumer-verification) for independent package and 
 
 ### Recover previous artifacts
 
-An unsuccessful replacement restores the previous accepted outputs. If rollback
-also fails, the error identifies a retained rollback directory beside the
-destination. The build's temporary staging cleanup preserves that directory.
+An XCFramework build replaces only the selected bundle and its build receipt.
+Other products under `Artifacts` remain in place. An unsuccessful replacement
+restores the previous accepted outputs. If rollback also fails, the error
+identifies a retained rollback directory beside the destination. The build's
+temporary staging cleanup preserves that directory.
 
 Stop publishers for the affected output and resolve the reported filesystem
-error. Recover a native output directory together with its build receipt, or a
-NuGet package with its matching `.nupkg.json` receipt. Verify the recovered
+error. Recover the framework bundle and its matching build receipt, a Windows
+native output directory with its build receipt, or a NuGet package with its
+matching `.nupkg.json` receipt. Verify the recovered
 outputs against the SDK revision that produced them. For NuGet, check the archive
 digest against its receipt. Remove the rollback directory after verification.
 
