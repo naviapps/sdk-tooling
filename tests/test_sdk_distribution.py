@@ -371,8 +371,6 @@ class DistributionTests(unittest.TestCase):
         ):
             checksum = pack(source, {}, cli, output, macos_x64_env=x64_env)
             self.assertEqual(producer_reads, [primary, *dependencies])
-            if not dependencies:
-                self.assertEqual(checksum, hashlib.sha256(primary.encode("ascii")).hexdigest())
             for host in ("x64", "arm64"):
                 self.assertEqual(
                     consume(source, {}, cli, output, expected=checksum, windows_host=host),
@@ -397,6 +395,11 @@ class DistributionTests(unittest.TestCase):
                 consume(source, {}, cli, output, expected=checksum)
             publish(candidate, original, rid="win-arm64")
             with self.assertRaisesRegex(ValueError, "accepted receipt"):
+                consume(source, {}, cli, output, expected=checksum)
+            publish(candidate, original)
+            receipt = candidate.with_suffix(".nupkg.json")
+            receipt.write_bytes(receipt.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "accepted digest"):
                 consume(source, {}, cli, output, expected=checksum)
             publish(candidate, original)
 

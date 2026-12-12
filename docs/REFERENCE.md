@@ -318,9 +318,11 @@ The workflow checks the same package set on macOS ARM64, Rosetta x64 and
 Windows x64, with optional [Windows on Arm coverage](../README.md#windows-on-arm).
 For a transient failure in one Windows NuGet consumer, rerun that job from the
 original workflow run. It downloads the combined package by the macOS job's
-artifact ID and checks its digest again. This works while the artifact is
-available. Packaged desktop fixtures such as MSIX installation run in the
-Windows producer. Rerunning the producer also reruns its dependent jobs.
+artifact ID and checks the digest of its package and receipt set again. This
+digest covers the receipt even when the SDK delivers one package. This works
+while the artifact is available. Packaged desktop fixtures such as MSIX
+installation run in the Windows producer. Rerunning the producer also reruns
+its dependent jobs.
 Start a new distribution run when the inputs change or the original run
 lacks the Windows host you need. See [GitHub's job rerun guide].
 

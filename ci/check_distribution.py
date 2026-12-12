@@ -313,8 +313,6 @@ def artifact_snapshot(artifact):
 
 
 def artifact_digest(snapshot):
-    if len(snapshot) == 1:
-        return next(iter(snapshot.values()))[0]
     # The primary is first; dependencies are sorted by filename on every host.
     members = [
         (package.name, checksum, hashlib.sha256(receipt).hexdigest())
@@ -365,7 +363,7 @@ def _consume_accepted_package(
             ) from error
         if final != snapshot:
             raise ValueError("Combined NuGet package or receipt changed during consumer acceptance")
-        print(f"Verified identical NuGet artifact bytes: {primary.name} sha256:{checksum}")
+        print(f"Verified identical NuGet package and receipt set: {primary.name} sha256:{checksum}")
     return checksum
 
 
