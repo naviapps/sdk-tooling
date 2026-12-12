@@ -102,14 +102,11 @@ class XcframeworkBuilder(FfiProduct):
         )
         self.module = re.search(r"\bmodule\s+(\w+)", self.module_map.read_text())[1]
         settings = self.manifest["package"].get("metadata", {}).get("xcframework", {})
-        if not isinstance(settings, dict) or settings.keys() - {"bundle-identifier"}:
+        if not isinstance(settings, dict) or settings.keys() != {"bundle-identifier"}:
             raise ValueError("Declare bundle-identifier under Cargo package.metadata.xcframework")
-        self.bundle_identifier = settings.get(
-            "bundle-identifier", "com.naviapps.native." + self.module
-        )
-        if settings and (
-            not isinstance(self.bundle_identifier, str)
-            or not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", self.bundle_identifier)
+        self.bundle_identifier = settings["bundle-identifier"]
+        if not isinstance(self.bundle_identifier, str) or not re.fullmatch(
+            r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*", self.bundle_identifier
         ):
             raise ValueError(
                 "The XCFramework bundle identifier must use letters, digits, dots or hyphens"

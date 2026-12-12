@@ -648,18 +648,20 @@ class DistributionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as disposable, patch.object(subprocess, "run") as run:
             root = Path(disposable).resolve()
             execute = DISPATCH["execute"]
-            with self.assertRaisesRegex(ValueError, "must provide ci/run_sdk_tooling.py"):
-                execute(root, "windows", [], {}, root, root / "tooling")
-            launcher = root / "ci/run_sdk_tooling.py"
-            launcher.parent.mkdir()
-            launcher.touch()
-            with (
-                patch.dict(execute.__globals__, __file__=str(root / "dispatcher/ci/check.py")),
-                self.assertRaisesRegex(
-                    ValueError, "ordinary file inside the checkout: ci/run_sdk_tooling.py"
-                ),
-            ):
-                execute(root, "macos", [["make"]], {}, root, root, xcframework_output=root / "out")
+            for platform, output in (("windows", None), ("macos", root / "out")):
+                with (
+                    self.subTest(platform=platform),
+                    self.assertRaisesRegex(ValueError, "must provide ci/run_sdk_tooling.py"),
+                ):
+                    execute(
+                        root,
+                        platform,
+                        [["make"]],
+                        {},
+                        root,
+                        root / "tooling",
+                        xcframework_output=output,
+                    )
             run.assert_not_called()
 
     def test_linked_pinned_launcher_fails_before_running_commands(self):
@@ -751,17 +753,12 @@ class DistributionTests(unittest.TestCase):
                             ("make", "test"),
                             (*pinned_cli, "swift-consumer", "--distribution"),
                             (
-                                sys.executable,
-                                "-I",
-                                "-B",
-                                str(SCRIPT.with_name("run_sdk_tooling.py")),
+                                *pinned_cli,
                                 "xcframework-archive",
                                 "--output",
                                 str(output),
                                 "--revision",
                                 env["GITHUB_SHA"],
-                                "--producer",
-                                str(tooling),
                             ),
                         ],
                     )

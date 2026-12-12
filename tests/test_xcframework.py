@@ -18,6 +18,7 @@ from tests.filesystem_fixtures import symlink_or_skip
 NATIVE_SPECIFICATION = (
     '[[native.artifacts]]\nid = "fixture"\nsymbol_prefix = "fixture_"\nminimum_macos = "26.0"\n'
 )
+XCFRAMEWORK_METADATA = '[package.metadata.xcframework]\nbundle-identifier="org.example.fixture"\n'
 
 
 class NativeInputsTests(unittest.TestCase):
@@ -29,7 +30,8 @@ class NativeInputsTests(unittest.TestCase):
             "Cargo.toml": '[workspace]\nmembers=["crates/core","crates/ffi"]\n',
             "Cargo.lock": "version = 4\n",
             "rust-toolchain.toml": '[toolchain]\nchannel="1.99.1"\n',
-            "crates/ffi/Cargo.toml": '[package]\nname="fixture-ffi"\n[lib]\nname="fixture"\n',
+            "crates/ffi/Cargo.toml": '[package]\nname="fixture-ffi"\n[lib]\nname="fixture"\n'
+            + XCFRAMEWORK_METADATA,
             "crates/core/Cargo.toml": '[package]\nname="fixture"\n',
             "crates/ffi/module.modulemap": 'framework module CFixture { header "fixture.h" export * }\n',
             "crates/ffi/include/fixture.h": "#include <stdint.h>\n#define FIXTURE_ABI_VERSION 1u\nuint32_t fixture_abi_version(void);\n",
@@ -268,11 +270,15 @@ class NativeInputsTests(unittest.TestCase):
         self.assertNotEqual(builder.inputs(self.production, build_script_roots=[]), before)
 
     def test_cargo_version_can_be_declared_locally_or_inherited(self):
-        self.write("crates/ffi/Cargo.toml", '[package]\nname="fixture-ffi"\nversion="0.2.0"\n')
+        self.write(
+            "crates/ffi/Cargo.toml",
+            '[package]\nname="fixture-ffi"\nversion="0.2.0"\n' + XCFRAMEWORK_METADATA,
+        )
         builder = XcframeworkBuilder(self.root, symbol_prefix="fixture_", minimum_macos="26.0")
         self.assertEqual(builder.version, "0.2.0")
         self.write(
-            "crates/ffi/Cargo.toml", '[package]\nname="fixture-ffi"\nversion.workspace=true\n'
+            "crates/ffi/Cargo.toml",
+            '[package]\nname="fixture-ffi"\nversion.workspace=true\n' + XCFRAMEWORK_METADATA,
         )
         self.write("Cargo.toml", '[workspace.package]\nversion="0.3.0"\n')
         builder = XcframeworkBuilder(self.root, symbol_prefix="fixture_", minimum_macos="26.0")
@@ -713,21 +719,10 @@ class NativeInputsTests(unittest.TestCase):
     def test_build_configuration_is_derived_from_cargo_and_module_map(self):
         self.assertEqual(self.builder.configuration["library"], "fixture")
         self.assertEqual(self.builder.configuration["module"], "CFixture")
-        self.assertEqual(
-            self.builder.configuration["bundleIdentifier"], "com.naviapps.native.CFixture"
-        )
+        self.assertEqual(self.builder.configuration["bundleIdentifier"], "org.example.fixture")
         self.assertEqual(self.builder.public_symbols(), {"_fixture_abi_version"})
 
     def test_sdk_bundle_identifier_must_match_even_when_output_hashes_match(self):
-        manifest = self.builder.ffi / "Cargo.toml"
-        manifest.write_text(
-            manifest.read_text()
-            + '\n[package.metadata.xcframework]\nbundle-identifier = "org.example.native-fixture"\n'
-        )
-        self.builder = XcframeworkBuilder(self.root, symbol_prefix="fixture_", minimum_macos="26.0")
-        self.assertEqual(
-            self.builder.configuration["bundleIdentifier"], "org.example.native-fixture"
-        )
         receipt = self.accept([])
         self.verify_without_tools()
         (

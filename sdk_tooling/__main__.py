@@ -88,7 +88,6 @@ def main(argv=None):
     )
     command.add_argument("--output", type=Path, required=True, help="New directory outside the SDK")
     command.add_argument("--revision", help="Exact SDK commit; defaults to HEAD")
-    command.add_argument("--producer", type=Path, help="Pinned SDK Tooling producer checkout")
     command.set_defaults(handler=xcframework_archive.archive_command)
     c_headers.add_command(commands)
     distribution.add_command(commands)

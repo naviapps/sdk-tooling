@@ -99,35 +99,25 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.product._verify_receipt.assert_not_called()
         self.assertFalse(destination.exists())
 
-    def test_pinned_verifier_owns_header_generation_after_the_clean_source_check(self):
-        producer = self.workspace / "exact producer"
-        launcher = producer / "ci/run_sdk_tooling.py"
-        launcher.parent.mkdir(parents=True)
-        launcher.write_text(
-            "from pathlib import Path\n"
-            "import sys\n"
-            "assert sys.argv[1:3] == ['xcframework', '--verify']\n"
-            "assert Path(sys.argv[3]) == Path.cwd()\n"
-            "Path('.native-build/verified').touch(exist_ok=False)\n",
-            encoding="utf-8",
-        )
-        marker = self.sdk / ".native-build/verified"
+    def test_verifies_generated_headers_only_after_the_clean_source_check(self):
         self.source.write_text("dirty source", encoding="utf-8")
         destination = self.workspace / "archive"
         with (
             patch("sdk_tooling.xcframework_archive.prepare_generated") as headers,
             self.assertRaisesRegex(ValueError, "must be clean"),
         ):
-            archive_xcframeworks(self.sdk, destination, producer=producer)
+            archive_xcframeworks(self.sdk, destination)
         headers.assert_not_called()
-        self.assertFalse(marker.exists())
         fixture_git(self.sdk, "restore", self.source)
-        with patch("sdk_tooling.xcframework_archive.prepare_generated") as headers:
-            index = archive_xcframeworks(self.sdk, destination, producer=producer)
-        headers.assert_not_called()
+        with (
+            patch("sdk_tooling.xcframework_archive.prepare_generated") as headers,
+            self.assertRaisesRegex(ValueError, "headers differ"),
+        ):
+            headers.side_effect = ValueError("headers differ")
+            archive_xcframeworks(self.sdk, destination)
+        headers.assert_called_once_with(self.sdk, verify=True)
         self.product._verify_receipt.assert_not_called()
-        self.assertTrue(marker.is_file())
-        self.assertTrue(index.is_file())
+        self.assertFalse(destination.exists())
 
     def test_rejects_an_escaping_symlink_and_drift_from_verified_receipt(self):
         destination = self.workspace / "archive"

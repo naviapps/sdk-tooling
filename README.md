@@ -1,13 +1,12 @@
 # SDK tooling
 
 Developer tools for native SDK build, packaging and consumer verification.
-The CLI uses standard-library Python with Rust helpers for compiler provenance
-and template synchronization. SwiftPM and NuGet consumers install the SDK's
-distributed artifacts directly.
+The CLI uses standard-library Python with Rust helpers for compiler provenance.
+SwiftPM and NuGet consumers install the SDK's distributed artifacts directly.
 
 ## Documentation
 
-- [Check source and synchronize SDK policy][quality checks]
+- [Check and format source][quality checks]
 - [Configure distribution and find its artifacts][hosted distribution]
 - [Build and verify SDK packages on Windows on Arm](#windows-on-arm)
 - [Verify installed SwiftPM, NuGet, Rust and C consumers][consumer verification]
@@ -32,8 +31,35 @@ uv tool install "git+https://github.com/naviapps/sdk-tooling.git@FULL_COMMIT_SHA
 If the tool directory is missing from `PATH`, run `uv tool update-shell` and
 open a new terminal. Verify the installation with `sdk-tooling --help`.
 
-The CLI can run in a checkout owned by any organization. Declare [native products][native products],
-[consumer checks][consumer verification] and [distribution commands][distribution CLI] in `sdk-tooling.toml`.
+The CLI reads `sdk-tooling.toml` in the working directory. To try it in a
+new directory, save this file as `sdk-tooling.toml`:
+
+```toml
+[distribution.macos]
+commands = [["python", "check.py"]]
+
+[distribution.windows]
+commands = [["python", "check.py"]]
+
+[distribution.linux]
+commands = [["python", "check.py"]]
+```
+
+Save a check next to it as `check.py`:
+
+```python
+print("SDK check ran")
+```
+
+```sh
+sdk-tooling distribution plan
+sdk-tooling distribution check
+```
+
+Replace the example commands with your SDK's checks. Add
+[native products][native products] and [consumer checks][consumer verification]
+for the packages you ship. `distribution check` runs the current host's
+[declared commands][distribution CLI] in the working directory.
 
 ## Developer bootstrap
 
@@ -50,7 +76,6 @@ mise run check
 
 `mise install` may download the pinned tools. `mise run check` selects the pinned
 Python and Rust and tests both command paths without pip dependencies or .NET.
-The template sync crate may fetch its locked public Cargo dependencies on first use.
 To exercise the managed formatter and clean NuGet consumers with the .NET SDK
 pinned in `global.json`, run:
 
@@ -172,7 +197,7 @@ Keep each language's build conventions and place tests with their owning interfa
   repository, and VM lifecycle and isolation stay in `vm-runner`.
 
 In this repository, `sdk_tooling` is the installed Python package, `crates`
-contains its Rust helpers and the template synchronizer, and `ci` contains the
+contains its Rust helpers, and `ci` contains the
 GitHub distribution dispatcher and its source checkout entry point.
 
 Do not add empty directories for unsupported languages or split small modules

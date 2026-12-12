@@ -64,12 +64,9 @@ defaults for layout and identifier style, plus SourceKit-independent bug checks
 selected from SwiftLint's built-in rules, including unused parameters. SwiftLint
 does not add metrics, TODO policy or encoding preferences.
 
-The SDK's `.swiftlint.yml` points to the [shared rules](../.swiftlint.yml)
-at the root of SDK Tooling's `main` branch. The
-[former rules path](../crates/template-sync/templates/.swiftlint.yml)
-forwards to the same rules for existing SDK checkouts.
-Direct SwiftLint commands and the quality check
-use that parent configuration. Keep `strict: true` in the SDK config because
+An SDK can point its `.swiftlint.yml` at the [shared rules](../.swiftlint.yml)
+or supply local rules. Direct SwiftLint commands and the quality check use the
+configuration selected by the SDK. Keep `strict: true` in the SDK config because
 SwiftLint reads strict mode from the local file. SwiftLint tries to fetch the
 rules on each run and can use a cached copy when the server is unreachable.
 A cold cache needs network access. Add `/.swiftlint/RemoteConfigCache/` to the
@@ -131,39 +128,6 @@ are not inferred to be dead code from a missing local reference.
 Pass literal property values to the managed helpers. They escape values for the
 MSBuild command line. Use the compiler's own syntax for project options such as
 C# `PathMap`.
-
-### Synchronize SDK policy
-
-Run the locked Rust tool from the tooling checkout whose templates you intend
-to adopt. It needs the checkout's pinned Rust and Cargo. On Windows, use a
-Visual Studio developer shell for the selected Rust target.
-
-```sh
-mise exec -- cargo run --quiet --locked -p sdk-template-sync -- \
-  --revision FULL_COMMIT_SHA -- /absolute/path/to/sdk
-mise exec -- cargo run --quiet --locked -p sdk-template-sync -- \
-  --check -- /absolute/path/to/sdk
-```
-
-Put tool options before the `--` that introduces the SDK paths. Relative paths
-resolve from the working directory. To use a prepared Cargo cache without
-network access, add `--offline` to the Cargo options.
-
-Select a Rust or Swift SDK with a pinned `[tasks.sdk-tooling]` command in
-`mise.toml`. Synchronization updates that commit SHA. It aligns a full SHA
-reference to `naviapps/sdk-tooling/.github/workflows/check-sdk.yml` in
-`.github/workflows/check.yml` and preserves a workflow set to `@main`. Each SDK
-owns its dprint configuration and Git attributes.
-
-Rust SDKs receive updates for their existing EditorConfig and Rust toolchain
-files. SDK-specific EditorConfig sections are retained. Use `--quality` to
-update existing Ruff configuration and set existing `.swiftlint.yml` files to
-reference the shared SwiftLint rules.
-
-The tool validates the selected checkout paths before updating files and attempts
-to restore earlier updates if one fails. `--check` requires an immutable CLI
-revision. If the shared workflow uses a SHA, it must match the CLI. Add
-`--revision FULL_COMMIT_SHA` to require every selected checkout to use that CLI revision.
 
 ## Shared source workflow
 
@@ -356,8 +320,8 @@ SDK-owned native specifications describe the shared `ffi.FfiProduct`.
 Cargo manifests and module maps supply package, library and module names.
 `xcframework.XcframeworkBuilder` uses the declaration to build the macOS
 artifact. The SDK selects its C symbol prefix, minimum macOS version and
-component receipt. To assign a [bundle identifier] from the SDK's own namespace,
-add it to the FFI crate's `Cargo.toml`:
+component receipt. Set the framework's [bundle identifier] in the FFI crate's
+`Cargo.toml`:
 
 ```toml
 [package.metadata.xcframework]
@@ -365,9 +329,9 @@ bundle-identifier = "org.example.sdk.native"
 ```
 
 The producer records the identifier in the signed framework and its receipt.
-Omitting the setting retains `com.naviapps.native.<module>` for existing SDKs.
-Keep using the original producer pin to verify previously built frameworks.
-Build again with the new pin before distributing an identifier change.
+When adopting a new producer pin for an existing SDK, copy the identifier
+from its framework receipt to keep the existing identity. Use the original
+producer pin to verify and archive its existing build.
 
 [bundle identifier]: https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleidentifier
 
@@ -486,8 +450,9 @@ each ZIP and receipt. Download the verification output from the completed run:
 gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-xcframeworks-*'
 ```
 
-For a local run, rebuild the native artifacts with the SDK's pinned tooling and
-give the archive command a new destination outside the SDK checkout:
+Build, verify, and archive with the same SDK Tooling revision. Commit retained
+notice inputs, including the registry notice inventory, before the release
+build. Give the archive command a new destination outside the SDK checkout:
 
 ```sh
 sdk-tooling xcframework-archive --output /absolute/path/to/archives

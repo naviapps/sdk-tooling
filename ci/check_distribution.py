@@ -17,6 +17,7 @@ from platform import machine
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 adapters = import_module("sdk_tooling.adapters")
+c_headers = import_module("sdk_tooling.c_headers")
 check_options = import_module("sdk_tooling.check_options")
 dotnet_tools = import_module("sdk_tooling.dotnet")
 manifest = import_module("sdk_tooling.manifest")
@@ -193,8 +194,6 @@ def execute(source, platform, commands, env, temp, tooling, *, xcframework_outpu
         sdk_cli = pinned_cli(tooling)
     except ValueError:
         raise ValueError("Pinned SDK Tooling must provide ci/run_sdk_tooling.py") from None
-    if xcframework_output is not None:
-        archive_cli = pinned_cli(Path(__file__).resolve().parents[1])
     if platform == "macos" and (source / "mise.toml").is_file():
         run(source, env, "mise", "trust", "mise.toml")
         run(source, env, "mise", "install")
@@ -231,20 +230,19 @@ def execute(source, platform, commands, env, temp, tooling, *, xcframework_outpu
         run(source, env, *prefix, "make", "test")
         run(source, env, *prefix, *sdk_cli, "swift-consumer", "--distribution")
 
-    # The dispatcher owns the archive format. Its verifier uses the exact
-    # producer revision that generated the framework and receipt.
+    # Older producer revisions need the explicit generated-header check.
+    if c_headers.has_generated_products(source):
+        run(source, env, *prefix, *sdk_cli, "c-headers", "check")
     run(
         source,
         env,
         *prefix,
-        *archive_cli,
+        *sdk_cli,
         "xcframework-archive",
         "--output",
         str(xcframework_output),
         "--revision",
         env["GITHUB_SHA"],
-        "--producer",
-        str(tooling),
     )
 
 

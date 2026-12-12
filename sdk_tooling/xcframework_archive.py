@@ -5,8 +5,6 @@ import json
 import os
 import re
 import stat
-import subprocess
-import sys
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -32,21 +30,6 @@ def _check_source(root, expected, products):
     if dirty:
         raise ValueError("SDK source outside declared generated artifacts must be clean")
     return revision
-
-
-def _verify_products(root, products, receipts, producer):
-    if producer is None:
-        for product, (_, record) in zip(products, receipts, strict=True):
-            product._verify_receipt(record, inspect_native=True)
-        return
-    runner = producer.resolve(strict=True) / "ci/run_sdk_tooling.py"
-    if runner.is_symlink() or not runner.is_file():
-        raise ValueError("Producer must be an SDK Tooling checkout")
-    subprocess.run(
-        [sys.executable, "-I", "-B", runner, "xcframework", "--verify", root],
-        cwd=root,
-        check=True,
-    )
 
 
 def _member_name(path, parent, seen):
@@ -114,14 +97,10 @@ def _archive_product(product, receipt, record, stage):
     return metadata(archive) | {"receipt": metadata(staged_receipt)}
 
 
-def archive_xcframeworks(root, output, *, revision=None, producer=None):
+def archive_xcframeworks(root, output, *, revision=None):
     """Archive native products only after verification against their SDK source."""
     root = Path(root).resolve(strict=True)
-    if producer is None:
-        prepare_generated(root)
-    else:
-        # The pinned verifier renders and verifies the complete generated headers.
-        prepare_module_maps(root)
+    prepare_module_maps(root)
     products = tuple(xcframeworks(root).values())
     output = Path(output)
     output = output.parent.resolve() / output.name
@@ -129,6 +108,7 @@ def archive_xcframeworks(root, output, *, revision=None, producer=None):
         raise ValueError("Archive output must be a new directory outside the SDK checkout")
     with build_lock(root / ".native-build"):
         revision = _check_source(root, revision, products)
+        prepare_generated(root, verify=True)
         names = {INDEX.casefold()}
         receipts = []
         for product in products:
@@ -146,7 +126,8 @@ def archive_xcframeworks(root, output, *, revision=None, producer=None):
                 names.add(name.casefold())
             raw = product.receipt.read_bytes()
             receipts.append((raw, json.loads(raw.decode("utf-8"))))
-        _verify_products(root, products, receipts, producer)
+        for product, (_, record) in zip(products, receipts, strict=True):
+            product._verify_receipt(record, inspect_native=True)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix="sdk-framework-") as temporary:
             stage = Path(temporary) / "archive"
             stage.mkdir()
@@ -163,4 +144,4 @@ def archive_xcframeworks(root, output, *, revision=None, producer=None):
 
 
 def archive_command(args, *, root):
-    print(archive_xcframeworks(root, args.output, revision=args.revision, producer=args.producer))
+    print(archive_xcframeworks(root, args.output, revision=args.revision))

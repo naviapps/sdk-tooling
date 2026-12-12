@@ -17,7 +17,11 @@ class NativePlanTests(unittest.TestCase):
         for name in ("alpha", "beta"):
             ffi = self.root / "crates" / name
             ffi.mkdir(parents=True)
-            (ffi / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n', encoding="utf-8")
+            (ffi / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\n[package.metadata.xcframework]\n'
+                f'bundle-identifier = "org.example.{name}"\n',
+                encoding="utf-8",
+            )
             (ffi / "include").mkdir()
             (ffi / "include/example.h").write_text("", encoding="utf-8")
             (ffi / "module.modulemap").write_text(
@@ -61,16 +65,18 @@ receipt = "{receipt}"
 
     def test_rejects_malformed_or_case_aliased_bundle_identifiers(self):
         self.write_specs("beta.json")
-        alpha, beta = (self.root / "crates" / name / "Cargo.toml" for name in ("alpha", "beta"))
-        metadata = "\n[package.metadata.xcframework]\nbundle-identifier = "
-        alpha.write_text(alpha.read_text() + metadata + '"org.example.Native"\n')
-        source = beta.read_text() + metadata
+        beta = self.root / "crates/beta/Cargo.toml"
+        source = '[package]\nname = "beta"\n'
+        beta.write_text(source)
+        with self.assertRaisesRegex(ValueError, "Declare bundle-identifier"):
+            xcframeworks(self.root)
+        source += "[package.metadata.xcframework]\nbundle-identifier = "
         for invalid in ('""', '"org.example.bad_id"', '"org..example"', "false"):
             with self.subTest(invalid=invalid):
                 beta.write_text(source + invalid + "\n")
                 with self.assertRaisesRegex(ValueError, "XCFramework bundle identifier"):
                     xcframeworks(self.root)
-        beta.write_text(source + '"ORG.example.native"\n')
+        beta.write_text(source + '"ORG.example.alpha"\n')
         with self.assertRaisesRegex(ValueError, "distinct bundle identifiers"):
             xcframeworks(self.root)
 
