@@ -7,7 +7,13 @@ from pathlib import Path
 
 from .artifacts import files, hashes
 from .c_compiler import compile_c
-from .cargo import CargoDependencies, notice_root, runtime_notices
+from .cargo import (
+    REGISTRY_NOTICE_INDEX,
+    REGISTRY_UPSTREAM_INDEX,
+    CargoDependencies,
+    notice_root,
+    runtime_notices,
+)
 from .manifest import MANIFEST, NATIVE_SECTION_INPUT, native_section_sha256
 
 DARWIN_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
@@ -192,7 +198,8 @@ class FfiProduct:
         paths = [
             p
             for p in files(self.notice_root)
-            if p != rust_provenance and p.name not in (".DS_Store", "registry-notices.json")
+            if p != rust_provenance
+            and p.name not in {".DS_Store", REGISTRY_NOTICE_INDEX, REGISTRY_UPSTREAM_INDEX}
         ]
         if (self.root / "LICENSE").is_file():
             paths.insert(0, self.root / "LICENSE")

@@ -147,6 +147,7 @@ class NuGetTests(CommandTestCase):
             "src/code.rs",
             "tools/run.py",
             "licenses/registry-notices.json",
+            "licenses/registry-upstream-notices.json",
         ):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 nuget.audit_package(self.package({name: b"not distributable"}))

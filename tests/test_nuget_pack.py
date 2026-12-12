@@ -284,6 +284,7 @@ class NativePackageTests(unittest.TestCase):
     def test_retained_notices_keep_member_paths_and_bytes(self):
         self.file("ThirdParty/.DS_Store")
         self.file("ThirdParty/Upstream/registry-notices.json")
+        self.file("ThirdParty/registry-upstream-notices.json")
         self.file("ThirdParty/LICENSE with spaces", b"license\n")
 
         for prefix in ("licenses", "ThirdParty"):

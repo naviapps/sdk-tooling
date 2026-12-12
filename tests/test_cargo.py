@@ -742,6 +742,131 @@ class CargoTests(unittest.TestCase):
             self.dependencies().retain_notices(notice_directory="ThirdParty/HostCore")
         self.assertEqual(list(foreign.iterdir()), [])
 
+    def upstream_notice_fixture(self, *, extra_files=None, dirty=False):
+        revision = "a" * 40
+        package = self.registry_package(
+            "upstream-dep",
+            {
+                "Cargo.toml": b'[package]\nname = "upstream-dep"\nversion = "1.2.3"\n',
+                ".cargo_vcs_info.json": json.dumps(
+                    {"git": {"sha1": revision, "dirty": dirty}}
+                ).encode(),
+                **(extra_files or {}),
+            },
+        )
+        self.select(package)
+        directory = self.root / "ThirdParty/RegistryUpstream"
+        notice = directory / "upstream-dep/LICENSE.md"
+        notice.parent.mkdir(parents=True)
+        notice.write_bytes(b"Original upstream text\r\n")
+        index = directory.parent / "registry-upstream-notices.json"
+        record = {
+            "source": SOURCE,
+            "checksum": self.locked[-1]["checksum"],
+            "gitSha": revision,
+            "files": {notice.relative_to(directory).as_posix(): sha(notice.read_bytes())},
+        }
+        index.write_text(json.dumps({"upstream-dep-1.2.3": record}))
+        return package, notice, index, record
+
+    def test_registry_upstream_original_is_verified_preserved_and_embedded_once(self):
+        _, notice, index, _ = self.upstream_notice_fixture()
+        original = notice.read_bytes(), index.read_bytes()
+        dependencies = self.dependencies()
+        records = dependencies.retain_notices()
+        self.assertEqual([record["directory"] for record in records], ["public-dep-1.2.3"])
+        self.assertEqual((notice.read_bytes(), index.read_bytes()), original)
+        self.assertFalse((index.parent / "upstream-dep-1.2.3").exists())
+        bundled = FfiProduct(self.root, symbol_prefix="sample_").notices()
+        self.assertEqual(bundled.count(original[0]), 1)
+        self.assertNotIn(original[1], bundled)
+
+    def test_registry_upstream_original_requires_exact_package_pin_and_archive_revision(self):
+        _, notice, index, record = self.upstream_notice_fixture()
+        dependencies = self.dependencies()
+        for field, value, diagnostic in (
+            ("source", "registry+https://example.com/index", "locked crate"),
+            ("checksum", "b" * 64, "locked crate"),
+            ("gitSha", "b" * 40, "archive Git revision"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, diagnostic):
+                index.write_text(json.dumps({"upstream-dep-1.2.3": record | {field: value}}))
+                dependencies.retain_notices()
+        index.write_text(json.dumps({"unselected-crate-1.2.3": record}))
+        with self.assertRaisesRegex(
+            RuntimeError, "Missing upstream license notices for upstream-dep"
+        ):
+            dependencies.retain_notices()
+        self.assertFalse((index.parent / "registry-notices.json").exists())
+        self.assertEqual(notice.read_bytes(), b"Original upstream text\r\n")
+
+    def test_registry_upstream_original_rejects_unowned_or_changed_retained_files(self):
+        _, notice, index, record = self.upstream_notice_fixture()
+        dependencies = self.dependencies()
+        extra = notice.with_name("extra")
+        extra.mkdir()
+        with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
+            dependencies.retain_notices()
+        extra.rmdir()
+        extra.write_text("unowned original")
+        with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
+            dependencies.retain_notices()
+        extra.unlink()
+        notice.write_text("modified original")
+        with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
+            dependencies.retain_notices()
+        index.write_text(
+            json.dumps({"upstream-dep-1.2.3": record | {"files": {"../LICENSE": "a" * 64}}})
+        )
+        with self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
+            dependencies.retain_notices()
+        self.assertFalse((index.parent / "registry-notices.json").exists())
+
+    def test_registry_upstream_original_cannot_replace_archive_notice(self):
+        self.upstream_notice_fixture(extra_files={"LICENSE-MIT": b"Original packaged license"})
+        with self.assertRaisesRegex(RuntimeError, "archive already contains license notices"):
+            self.dependencies().retain_notices()
+
+    def test_registry_upstream_original_cannot_replace_empty_archive_notice(self):
+        self.upstream_notice_fixture(extra_files={"LICENSE-MIT": b""})
+        with self.assertRaisesRegex(RuntimeError, "Missing upstream license notices"):
+            self.dependencies().retain_notices()
+
+    def test_registry_upstream_original_rejects_dirty_archive_git_provenance(self):
+        self.upstream_notice_fixture(dirty=True)
+        with self.assertRaisesRegex(RuntimeError, "archive Git revision"):
+            self.dependencies().retain_notices()
+
+    def test_registry_upstream_original_rejects_linked_files(self):
+        _, notice, _, _ = self.upstream_notice_fixture()
+        outside = self.base / "LICENSE.md"
+        notice.rename(outside)
+        symlink_or_skip(self, notice, outside)
+        with self.assertRaisesRegex(RuntimeError, "must be a regular file"):
+            self.dependencies().retain_notices()
+
+    def test_registry_upstream_original_rejects_git_metadata_changed_after_archive_verification(
+        self,
+    ):
+        package, _, _, _ = self.upstream_notice_fixture()
+        crate = Path(package["manifest_path"]).parent
+        tree_hashes = cargo_module._tree_hashes
+
+        def replace_metadata(root, **options):
+            digests = tree_hashes(root, **options)
+            if root == crate:
+                (crate / ".cargo_vcs_info.json").write_text("{}")
+            return digests
+
+        dependencies = self.dependencies()
+        with (
+            patch.object(cargo_module, "_tree_hashes", side_effect=replace_metadata),
+            self.assertRaisesRegex(
+                RuntimeError, "Git provenance differs from its verified locked archive"
+            ),
+        ):
+            dependencies.retain_notices()
+
     def test_changed_generated_notice_is_not_overwritten_or_pruned(self):
         dependencies = self.dependencies()
         dependencies.retain_notices()

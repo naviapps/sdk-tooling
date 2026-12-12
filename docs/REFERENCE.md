@@ -496,6 +496,38 @@ The default graph includes both macOS targets and Windows x64. Explicit Windows
 builds select the Windows target from the build, including on ARM64 hosts.
 Use the tooling pinned by an older SDK revision to verify its historical index.
 Manual upstream notices stay in place.
+
+If a selected registry crate's archive omits license bodies, check the upstream
+commit named by the archive's `.cargo_vcs_info.json`. Retain its original notices.
+If that commit declares the license but omits the body, retain the declaration
+and obtain the original body from a separately pinned, authoritative source.
+Record that source and immutable revision in the SDK's documentation.
+Add `registry-upstream-notices.json` to the product's notice directory and put
+the files under its `RegistryUpstream/` subdirectory. The index maps each exact
+crate name and version to its Cargo source, lock checksum, archive Git SHA, and
+relative paths with SHA-256 hashes:
+
+```json
+{
+  "example-1.2.3": {
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "checksum": "<Cargo.lock checksum>",
+    "gitSha": "<archive git.sha1>",
+    "files": {
+      "example/LICENSE": "<SHA-256 of the original bytes>"
+    }
+  }
+}
+```
+
+Verify each original against its recorded source before retaining it. `gitSha`
+identifies the archive's Git commit regardless of where the body was retained
+from. The builder checks the lock, the checksum-verified archive's Git metadata,
+and the exact ordinary files locally. Multiple rows may reference the same
+retained file. Delete stale rows and their unreferenced files when the dependency
+graph changes. The retained originals ship in native and managed packages, and
+the index remains a build input. A crate with an archived notice uses that notice.
+
 Before the first native build, retain the notices from a verified public
 release tree or prepared source manifest matching `rust-toolchain.toml`:
 

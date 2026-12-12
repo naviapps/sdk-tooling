@@ -18,6 +18,7 @@ from . import artifacts, distribution, windows
 from . import dotnet as dotnet_tools
 from .artifacts import build_lock, canonical_relative, file_sha256, hashes, stage_file, write_json
 from .c_headers import prepare_generated
+from .cargo import REGISTRY_NOTICE_INDEX, REGISTRY_UPSTREAM_INDEX
 from .manifest import MANIFEST
 from .native_plan import ffi_product
 from .workspaces import temporary_workspace
@@ -53,7 +54,7 @@ def retained_notice_files(directory, archive_prefix):
     return {
         f"{archive_prefix}/{path.relative_to(directory).as_posix()}": path
         for path in artifacts.files(directory)
-        if path.name not in {".DS_Store", "registry-notices.json"}
+        if path.name not in {".DS_Store", REGISTRY_NOTICE_INDEX, REGISTRY_UPSTREAM_INDEX}
     }
 
 
@@ -120,7 +121,7 @@ def audit_package(
     expected_runtime_members=None,
     expected_dependencies=None,
     forbidden_suffixes=(".pdb", ".cs", ".rs", ".py"),
-    forbidden_names=("registry-notices.json",),
+    forbidden_names=(REGISTRY_NOTICE_INDEX, REGISTRY_UPSTREAM_INDEX),
     forbidden_markers=(
         b"/users/",
         b".codex/",
