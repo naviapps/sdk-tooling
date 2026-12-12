@@ -9,7 +9,7 @@ from pathlib import Path
 from ..artifacts import files, hashes
 from ..c_compiler import compile_c
 from ..c_headers import bundled_macos_declarations, prepare_generated
-from ..manifest import MANIFEST, NATIVE_SECTION_INPUT, manifest_path, native_section_sha256
+from ..manifest import NATIVE_SECTION_INPUT, native_section_sha256
 from .workspace import _environment, _git, _run, escaping_symlink
 
 _C_FIXTURE = "fixtures/consumers/c/main.c"
@@ -46,8 +46,6 @@ def _matches_receipt_inputs(root, expected, framework, outputs):
     }
     observed = hashes([path for name, path in sources.items() if name not in missing], root)
     if NATIVE_SECTION_INPUT in expected:
-        if manifest_path(root, "native").name != MANIFEST:
-            raise ValueError(f"The native receipt requires [native] in {MANIFEST}")
         observed[NATIVE_SECTION_INPUT] = native_section_sha256(root)
     if observed != {name: digest for name, digest in expected.items() if name not in missing}:
         return False

@@ -69,8 +69,8 @@ class SDKChecksTests(unittest.TestCase):
         for enabled in (False, True):
             with self.subTest(verify_dependencies=enabled):
                 self.write(
-                    "sdk-checks.toml",
-                    f'[swift]\nexecutable = "Example"\ninputs = ["Package.swift"]\n'
+                    "sdk-tooling.toml",
+                    '[checks.swift]\nexecutable = "Example"\ninputs = ["Package.swift"]\n'
                     f"verify_dependencies = {str(enabled).lower()}\n",
                 )
                 with (
@@ -84,9 +84,9 @@ class SDKChecksTests(unittest.TestCase):
         self.write("fixtures/public.cs", "// Public fixture")
         self.write("fixtures/trimming.cs", "// Trimming fixture")
         self.write(
-            "sdk-checks.toml",
+            "sdk-tooling.toml",
             """
-            [nuget]
+            [checks.nuget]
             package_id = "Example.Bindings"
             fixtures = ["fixtures/public.cs", "fixtures/trimming.cs"]
             windows_x64 = true
@@ -176,15 +176,15 @@ class SDKChecksTests(unittest.TestCase):
             """,
         )
         self.write(
-            "sdk-checks.toml",
+            "sdk-tooling.toml",
             """
-            [rust_c]
+            [checks.rust_c]
             git_url = "https://github.com/sdk-team/example-sdk.git"
             rust_packages = ["example-sdk"]
             rust_git_dependencies = ["support-crate"]
             rust_registry_dependencies = {tokio = ["rt"]}
 
-            [rust_c.c]
+            [checks.rust_c.c]
             framework = "Artifacts/CExample.framework"
             header = "example.h"
             options = {path = "{owned}/document.preset", maximumByteCount = 4096}

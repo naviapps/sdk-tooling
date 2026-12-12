@@ -8,7 +8,7 @@ from pathlib import Path
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import CargoDependencies, notice_root, runtime_notices
-from .manifest import LEGACY_MANIFESTS, MANIFEST, NATIVE_SECTION_INPUT, native_section_sha256
+from .manifest import MANIFEST, NATIVE_SECTION_INPUT, native_section_sha256
 
 DARWIN_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc"
@@ -39,7 +39,7 @@ class FfiProduct:
         symbol_prefix,
         notice_packages=None,
         notice_directory="ThirdParty",
-        specification=LEGACY_MANIFESTS["native"],
+        specification=MANIFEST,
     ):
         self.root = Path(root).resolve()
         self.ffi = self.root / ffi

@@ -20,14 +20,11 @@ class PublicDistributionTests(unittest.TestCase):
         work = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(work) / "Independent Example"
         self.root.mkdir()
-        self.manifest = self.root / "release.toml"
+        self.manifest = self.root / "sdk-tooling.toml"
         self.host = distribution.HOSTS[sys.platform]
         self.cli = CLI
 
-    def invoke(self, *arguments, use_default_manifest=False, env=None):
-        override = (
-            [] if use_default_manifest else ["--manifest", self.manifest.relative_to(self.root)]
-        )
+    def invoke(self, *arguments, env=None):
         return subprocess.run(
             [
                 sys.executable,
@@ -38,28 +35,12 @@ class PublicDistributionTests(unittest.TestCase):
                 *arguments,
                 "--root",
                 self.root,
-                *override,
             ],
             cwd=self.root.parent,
             env=env,
             capture_output=True,
             text=True,
         )
-
-    def test_distribution_reads_default_and_explicit_checkout_manifests(self):
-        commands = [["make", "check-distribution"]]
-        for name, section in (
-            ("sdk-distribution.toml", self.host),
-            ("sdk-tooling.toml", f"distribution.{self.host}"),
-        ):
-            self.manifest = self.root / name
-            self.manifest.write_text(f"[{section}]\ncommands = {json.dumps(commands)}\n")
-            for use_default_manifest in (True, False):
-                with self.subTest(name=name, use_default_manifest=use_default_manifest):
-                    plan = self.invoke("plan", use_default_manifest=use_default_manifest)
-                    self.assertEqual(plan.returncode, 0, plan.stderr)
-                    self.assertEqual(json.loads(plan.stdout), {self.host: commands})
-            self.manifest.unlink()
 
     def test_external_check_preserves_literal_argument_and_disposable_output(self):
         commands = [
@@ -72,8 +53,6 @@ class PublicDistributionTests(unittest.TestCase):
                 "{tooling}/sdk_tooling/adapters.py",
             ]
         ]
-        self.manifest = self.root / "settings" / "release.toml"
-        self.manifest.parent.mkdir()
         self.manifest.write_text(
             f"[distribution.{self.host}]\ncommands = {json.dumps(commands)}\n",
             encoding="utf-8",
@@ -111,7 +90,6 @@ class PublicDistributionTests(unittest.TestCase):
         self.cli = tooling / "ci" / CLI.name
         self.cli.parent.mkdir()
         shutil.copyfile(CLI, self.cli)
-        self.manifest = self.root / "sdk-tooling.toml"
         (self.root / "Makefile").write_text(
             "SDK_TOOLING ?= false\ncheck:\n\t@$(SDK_TOOLING) distribution plan\n",
             encoding="utf-8",
@@ -135,12 +113,11 @@ class PublicDistributionTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 child_env = env if override is None else dict(env, SDK_TOOLING=override)
-                check = self.invoke("check", use_default_manifest=True, env=child_env)
+                check = self.invoke("check", env=child_env)
                 self.assertEqual(check.returncode, 0, check.stderr)
                 self.assertIn(expected, check.stdout)
 
     def test_external_packer_runs_without_a_platform_check(self):
-        self.manifest = self.root / "sdk-tooling.toml"
         self.manifest.write_text('[distribution.nuget]\npack = "pack.py"\n', encoding="utf-8")
         (self.root / "pack.py").write_text(
             "import argparse\nfrom pathlib import Path\nfrom zipfile import ZipFile\n"
@@ -155,13 +132,12 @@ class PublicDistributionTests(unittest.TestCase):
             "args.result.write_text('Example.1.0.0.nupkg', encoding='utf-8')\n",
             encoding="utf-8",
         )
-        plan = self.invoke("plan", use_default_manifest=True)
+        plan = self.invoke("plan")
         self.assertEqual(plan.returncode, 0, plan.stderr)
         self.assertEqual(json.loads(plan.stdout), {"nuget": {"pack": "pack.py"}})
-        checked = self.invoke("check", use_default_manifest=True)
+        checked = self.invoke("check")
         self.assertNotEqual(checked.returncode, 0)
         self.assertIn(f"No distribution commands declared for {self.host}", checked.stderr)
-        self.manifest = self.manifest.rename(self.root / "packaging.toml")
         packed = self.invoke(
             "pack-nuget",
             "--runtime",
@@ -178,7 +154,7 @@ class PublicDistributionTests(unittest.TestCase):
             self.assertEqual(archive.read("sources.txt"), "feed α with spaces".encode("utf-8"))
 
     def test_external_packer_requires_a_nonempty_requested_result(self):
-        self.manifest.write_text('[nuget]\npack = "pack.py"\n', encoding="utf-8")
+        self.manifest.write_text('[distribution.nuget]\npack = "pack.py"\n', encoding="utf-8")
         for index, content in enumerate((None, " \n\t")):
             with self.subTest(content=content):
                 (self.root / "pack.py").write_text(
@@ -194,10 +170,10 @@ class PublicDistributionTests(unittest.TestCase):
                 self.assertIn("nonempty package result file", invocation.stderr)
 
     def test_native_packer_uses_the_declared_package_id(self):
-        self.manifest.write_text("[nuget]\nnative = true\n", encoding="utf-8")
         (self.root / "mise.toml").touch()
-        (self.root / "sdk-tooling.toml").write_text(
-            '[checks.nuget]\npackage_id = "Example.Core"\n', encoding="utf-8"
+        self.manifest.write_text(
+            '[distribution.nuget]\nnative = true\n[checks.nuget]\npackage_id = "Example.Core"\n',
+            encoding="utf-8",
         )
         plan = self.invoke("plan")
         self.assertEqual(plan.returncode, 0, plan.stderr)
@@ -208,10 +184,11 @@ class PublicDistributionTests(unittest.TestCase):
         self.assertFalse((self.root / ".native-build").exists())
 
     def test_combined_native_packer_preserves_an_accepted_package_on_partial_request(self):
-        self.manifest.write_text("[nuget]\nnative = true\nrequire_all = true\n", encoding="utf-8")
         (self.root / "mise.toml").touch()
-        (self.root / "sdk-tooling.toml").write_text(
-            '[checks.nuget]\npackage_id = "Example.Core"\n', encoding="utf-8"
+        self.manifest.write_text(
+            "[distribution.nuget]\nnative = true\nrequire_all = true\n"
+            '[checks.nuget]\npackage_id = "Example.Core"\n',
+            encoding="utf-8",
         )
         archive = self.root / ".native-build/packages/Example.Core.1.0.0.nupkg"
         archive.parent.mkdir(parents=True)
@@ -223,7 +200,7 @@ class PublicDistributionTests(unittest.TestCase):
         self.assertFalse((self.root.parent / "failure.txt").exists())
 
     def test_packer_does_not_start_without_a_new_result_destination(self):
-        self.manifest.write_text('[nuget]\npack = "pack.py"\n', encoding="utf-8")
+        self.manifest.write_text('[distribution.nuget]\npack = "pack.py"\n', encoding="utf-8")
         marker = self.root / "started"
         (self.root / "pack.py").write_text(
             "from pathlib import Path\nPath('started').touch()\n", encoding="utf-8"
@@ -239,7 +216,7 @@ class PublicDistributionTests(unittest.TestCase):
         self.assertEqual(parent_file.read_text(encoding="utf-8"), "existing data")
 
     def test_local_result_rejects_a_nonportable_package_name(self):
-        self.manifest.write_text('[nuget]\npack = "pack.py"\n', encoding="utf-8")
+        self.manifest.write_text('[distribution.nuget]\npack = "pack.py"\n', encoding="utf-8")
         (self.root / "pack.py").write_text(
             "import sys\nfrom pathlib import Path\n"
             "Path(sys.argv[-1]).write_text('NUL.1.0.nupkg', encoding='utf-8')\n",
@@ -251,7 +228,10 @@ class PublicDistributionTests(unittest.TestCase):
         self.assertIn("ordinary NuGet package names", invocation.stderr)
 
     def test_fully_empty_and_unknown_platform_plans_are_rejected(self):
-        for declaration in ("", '[nonesuch]\ncommands = [["check"]]\n'):
+        for declaration in (
+            "[distribution]\n",
+            '[distribution.nonesuch]\ncommands = [["check"]]\n',
+        ):
             with self.subTest(declaration=declaration):
                 self.manifest.write_text(declaration, encoding="utf-8")
                 plan = self.invoke("plan")
@@ -260,22 +240,12 @@ class PublicDistributionTests(unittest.TestCase):
                     "Declare distribution commands under macos or windows or linux", plan.stderr
                 )
 
-    def test_alternate_unified_manifest_rejects_a_non_table_or_mixed_declarations(self):
-        for declaration, message in (
-            ('distribution = "invalid"\n', "Declare [distribution] in release.toml"),
-            ("[distribution]\n[windows]\n", "Unknown release.toml section: windows"),
-        ):
-            with self.subTest(declaration=declaration):
-                self.manifest.write_text(declaration, encoding="utf-8")
-                plan = self.invoke("plan")
-                self.assertNotEqual(plan.returncode, 0)
-                self.assertIn(message, plan.stderr)
-
     def test_outside_packer_fails_before_any_command_runs(self):
         outside = self.root.parent / "pack.py"
         outside.write_text("raise AssertionError('must not run')\n")
         self.manifest.write_text(
-            f'[{self.host}]\ncommands = [["python", "../pack.py"]]\n[nuget]\npack = "../pack.py"\n'
+            f'[distribution.{self.host}]\ncommands = [["python", "../pack.py"]]\n'
+            '[distribution.nuget]\npack = "../pack.py"\n'
         )
         checked = self.invoke("check")
         self.assertNotEqual(checked.returncode, 0)

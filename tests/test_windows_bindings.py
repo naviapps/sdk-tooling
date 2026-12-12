@@ -76,8 +76,8 @@ class WindowsBindingTests(unittest.TestCase):
             self.build([first, second, second])
 
     def test_each_declared_project_runs_with_both_reported_dlls_and_arguments(self):
-        (self.root / "sdk-checks.toml").write_text(
-            '[windows_bindings]\npackages = ["recognition", "rendering"]\n'
+        (self.root / "sdk-tooling.toml").write_text(
+            '[checks.windows_bindings]\npackages = ["recognition", "rendering"]\n'
             'projects = ["recognition.Tests.csproj", "rendering.Tests.csproj"]\n'
             'arguments = ["--native"]\n'
         )
@@ -117,9 +117,9 @@ class WindowsBindingTests(unittest.TestCase):
         )
 
     def test_uses_existing_binding_project_and_runs_through_dotnet_without_apphost(self):
-        (self.root / "sdk-checks.toml").write_text(
-            '[bindings]\ndotnet_project = "recognition.Tests.csproj"\n'
-            '[windows_bindings]\npackages = ["recognition"]\n'
+        (self.root / "sdk-tooling.toml").write_text(
+            '[checks.bindings]\ndotnet_project = "recognition.Tests.csproj"\n'
+            '[checks.windows_bindings]\npackages = ["recognition"]\n'
         )
         with (
             patch.object(

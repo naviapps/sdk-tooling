@@ -6,12 +6,11 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from functools import partial
 from pathlib import Path
 
 from .adapters import make_tooling_command, python_command, tooling_command
-from .manifest import LEGACY_MANIFESTS, MANIFEST, read_section
+from .manifest import read_section
 from .workspaces import temporary_workspace
 
 PLATFORMS = ("macos", "windows", "linux")
@@ -67,18 +66,8 @@ def _platform_commands(data):
     return plan
 
 
-def load_plan(root, manifest=None):
-    path = ordinary_file(root, manifest) if manifest is not None else None
-    if path is None or path == root / MANIFEST:
-        data = read_section(root, "distribution")
-    else:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        if "distribution" in data:
-            if unknown := data.keys() - LEGACY_MANIFESTS.keys():
-                raise ValueError(f"Unknown {path.name} section: {', '.join(sorted(unknown))}")
-            data = data["distribution"]
-            if not isinstance(data, dict):
-                raise ValueError(f"Declare [distribution] in {path.name}")
+def load_plan(root):
+    data = read_section(root, "distribution")
     packaging = data.pop("nuget", None)
     plan = _platform_commands(data) if data or packaging is None else {}
     if packaging is not None:
@@ -213,9 +202,6 @@ def add_command(commands):
     pack.add_argument("--result", type=Path, help="New file recording the resulting package names")
     for operation in (plan, check, pack):
         operation.add_argument("--root", type=Path, help="SDK checkout directory; defaults to cwd")
-        operation.add_argument(
-            "--manifest", help=f"Path within the checkout; defaults to {MANIFEST}"
-        )
         operation.set_defaults(handler=run_operation)
 
 
@@ -223,7 +209,7 @@ def run_operation(args, *, root):
     try:
         result = args.result.absolute() if getattr(args, "result", None) else None
         root = (args.root or root).resolve(strict=True)
-        plan = load_plan(root, args.manifest)
+        plan = load_plan(root)
         if args.operation == "plan":
             print(json.dumps(plan, indent=2, sort_keys=True))
         elif args.operation == "check":
@@ -242,9 +228,7 @@ def run_operation(args, *, root):
                 from .nuget import pack_declared
 
                 canonical = validate_nuget_request(args.runtime, result)
-                package = pack_declared(
-                    root, args.runtime, manifest=args.manifest, sources=args.package_source
-                )
+                package = pack_declared(root, args.runtime, sources=args.package_source)
                 write_nuget_results((package,), result, canonical)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from None

@@ -31,9 +31,9 @@ class CHeaderTests(unittest.TestCase):
             )
         )
         self.write(
-            "native.toml",
-            b'[[artifacts]]\nid = "alpha"\nsymbol_prefix = "alpha_"\nminimum_macos = "26.0"\n'
-            b'[[artifacts]]\nid = "beta"\nsymbol_prefix = "beta_"\nffi = "crates/beta"\n',
+            "sdk-tooling.toml",
+            b'[[native.artifacts]]\nid = "alpha"\nsymbol_prefix = "alpha_"\nminimum_macos = "26.0"\n'
+            b'[[native.artifacts]]\nid = "beta"\nsymbol_prefix = "beta_"\nffi = "crates/beta"\n',
         )
         for directory, module in (("crates/ffi", "CAlpha"), ("crates/beta", "CBeta")):
             umbrella = "umbrella = false\n" if module == "CBeta" else ""
@@ -151,7 +151,7 @@ class CHeaderTests(unittest.TestCase):
         self.assertFalse((crate / "include/alpha.h").exists())
         self.assertEqual((crate / "module.modulemap").read_bytes(), module_map)
 
-    def test_automatic_generation_skips_legacy_native_products(self):
+    def test_automatic_generation_skips_handwritten_headers(self):
         self.assertFalse(c_headers.has_generated_products(self.root))
         c_headers.prepare_generated(self.root)
         c_headers.prepare_generated(self.root, verify=True)

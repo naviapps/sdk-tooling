@@ -14,6 +14,10 @@ from sdk_tooling.consumers import c_framework
 from sdk_tooling.xcframework import DEP_INFO_PARSER, XcframeworkBuilder, dep_info_sources
 from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
 
+NATIVE_SPECIFICATION = (
+    '[[native.artifacts]]\nid = "fixture"\nsymbol_prefix = "fixture_"\nminimum_macos = "26.0"\n'
+)
+
 
 class NativeInputsTests(unittest.TestCase):
     def setUp(self):
@@ -32,7 +36,7 @@ class NativeInputsTests(unittest.TestCase):
             "crates/core/src/lib.rs": "pub fn runtime() {}\n",
             "crates/core/src/tests.rs": "#[test] fn test_only() {}\n",
             "ThirdParty/fixture/LICENSE": "retained notice",
-            "native.toml": "# SDK-owned native specification\n",
+            "sdk-tooling.toml": NATIVE_SPECIFICATION,
         }
         for path, content in sources.items():
             self.write(path, content)
@@ -140,18 +144,13 @@ class NativeInputsTests(unittest.TestCase):
         self.write("crates/core/src/tests.rs", "#[test] fn a_different_test() {}\n")
         self.assertEqual(self.builder.inputs(), before)
 
-    def test_unified_manifest_fingerprints_only_native_settings(self):
-        first = (
-            '[[native.artifacts]]\nid = "fixture"\n'
-            'symbol_prefix = "fixture_"\nminimum_macos = "26.0"\n'
-        )
+    def test_manifest_fingerprints_only_native_settings(self):
         revised = (
             '[checks]\ncommands = ["test"]\n'
             '[[native.artifacts]]\nsymbol_prefix = "fixture_"\n'
             'id = "fixture"\nminimum_macos = "26.0"\n'
             '[distribution]\nplatforms = ["macos"]\n'
         )
-        self.write("sdk-tooling.toml", first)
         self.builder = xcframework.xcframework(self.root)
         receipt = self.accept([])
         windows_inputs = self.builder.build_sources()
@@ -160,7 +159,6 @@ class NativeInputsTests(unittest.TestCase):
             receipt["inputs"]["sdk-tooling.toml#native"], windows_inputs["sdk-tooling.toml#native"]
         )
         self.assertNotIn("sdk-tooling.toml", receipt["inputs"])
-        self.assertNotIn("native.toml", windows_inputs)
         self.write("sdk-tooling.toml", revised)
         self.verify_without_tools()
         self.assertEqual(windows_inputs, self.builder.build_sources())
@@ -181,28 +179,18 @@ class NativeInputsTests(unittest.TestCase):
                     self.root, Path(work).resolve(), framework, self.builder.receipt
                 )
 
-        self.accept([])
-        stage()
-        legacy = self.write("native.toml", "# Edited legacy manifest bytes\n")
-        with self.assertRaisesRegex(ValueError, "differ from their receipt"):
-            stage()
-
-        specification = (
-            '[[native.artifacts]]\nid = "fixture"\n'
-            'symbol_prefix = "fixture_"\nminimum_macos = "26.0"\n'
-        )
-        unified = self.write("sdk-tooling.toml", specification)
         self.builder = xcframework.xcframework(self.root)
         self.accept([])
         stage()
-        self.write("sdk-tooling.toml", "[checks]\ncommands = []\n" + specification)
+        manifest = self.write(
+            "sdk-tooling.toml", "[checks]\ncommands = []\n" + NATIVE_SPECIFICATION
+        )
         stage()
-        self.write("sdk-tooling.toml", specification.replace('"26.0"', '"27.0"'))
+        manifest.write_text(NATIVE_SPECIFICATION.replace('"26.0"', '"27.0"'))
         with self.assertRaisesRegex(ValueError, "differ from their receipt"):
             stage()
-        unified.unlink()
-        legacy.write_text(specification.replace("native.artifacts", "artifacts"))
-        with self.assertRaisesRegex(ValueError, r"requires \[native\] in sdk-tooling.toml"):
+        manifest.unlink()
+        with self.assertRaisesRegex(ValueError, r"ordinary sdk-tooling\.toml"):
             stage()
 
     def test_verify_symbols_checks_each_slice_from_one_inspection(self):

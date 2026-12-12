@@ -144,12 +144,12 @@ windows_x64 = true
     def test_framework_bundle_is_selected_from_the_installed_consumer_contract(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            (root / "sdk-checks.toml").write_text(
-                """[bindings]
+            (root / "sdk-tooling.toml").write_text(
+                """[checks.bindings]
 abi_fixture = "ffi/tests/ownership.c"
 ffi = "ffi"
 
-[rust_c.c]
+[checks.rust_c.c]
 framework = "Artifacts/CExample.framework"
 """,
                 encoding="utf-8",

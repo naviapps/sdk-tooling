@@ -197,10 +197,10 @@ headers and runs the `--native-aot` acceptance.
 
 The examples below call `sdk-tooling` directly. See how to
 [install a reviewed revision or run it with `uvx`](../README.md#use-a-pinned-revision).
-The CLI accepts a checkout and an optional checkout-relative manifest path.
-Use the sections the SDK needs in `sdk-tooling.toml`: `[native]`, `[checks]`
-and `[distribution]`. Historical checkouts can use `native.toml`,
-`sdk-checks.toml` and `sdk-distribution.toml` with their pinned producer revision.
+The CLI reads `sdk-tooling.toml` from the SDK checkout. Declare the sections
+the SDK needs under `[native]`, `[checks]` and `[distribution]`. Move separate
+declarations and alternate distribution plans into those sections before
+upgrading the producer pin.
 
 ```toml
 [distribution.macos]
@@ -235,11 +235,8 @@ sdk-tooling distribution check --root /path/to/sdk
 sdk-tooling distribution pack-nuget --root /path/to/sdk --runtime osx-arm64 --result package-names.txt
 ```
 
-Use `--manifest release.toml` to read the plan from a different file in the checkout.
-It accepts the unified `[distribution.*]` tables above or the historical
-distribution-only format, with `[macos]`, `[windows]`, `[linux]` and `[nuget]`
-at the top level. `plan` reads the configuration and prints JSON. `check`
-executes the current host's commands.
+`plan` prints the distribution configuration as JSON. `check` executes the
+current host's commands.
 Review the checkout before executing commands from it and provision its native
 toolchains on the host. These commands can run from a local checkout with any
 remote or without a Git remote.

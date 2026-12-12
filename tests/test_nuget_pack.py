@@ -750,10 +750,12 @@ class NativePackageTests(unittest.TestCase):
             self.invoke(runtimes=["osx-arm64", "osx-x64"])
         self.assert_previous()
 
-    def test_declarative_pack_binds_the_selected_project_files_and_manifests(self):
-        checks = self.file("sdk-tooling.toml", b'[checks.nuget]\npackage_id = "Example"\n')
-        declaration = b'[nuget]\nnative = true\nnotice_prefix = "ThirdParty"\n'
-        plan = self.file("settings/release.toml", declaration)
+    def test_declarative_pack_binds_the_selected_project_files_and_manifest(self):
+        declaration = (
+            b'[checks.nuget]\npackage_id = "Example"\n'
+            b'[distribution.nuget]\nnative = true\nnotice_prefix = "ThirdParty"\n'
+        )
+        manifest = self.file("sdk-tooling.toml", declaration)
         mise = self.file("mise.toml")
         self.file("bindings/dotnet/NuGet.Config", self.config.read_bytes())
         project = self.file("bindings/dotnet/src/Example/Example.csproj", self.project.read_bytes())
@@ -769,13 +771,12 @@ class NativePackageTests(unittest.TestCase):
                 ["osx-arm64"],
                 native=native,
                 environment={"DOTNET_BIN": "owned-dotnet"},
-                manifest=plan.relative_to(self.root),
             )
 
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(pack(), self.output)
         receipt = json.loads(self.previous_record.read_text())
-        for path in (checks, plan, mise, project, *self.selected.values()):
+        for path in (manifest, mise, project, *self.selected.values()):
             self.assertEqual(
                 receipt["managedInputs"][path.relative_to(self.root).as_posix()],
                 hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -785,16 +786,16 @@ class NativePackageTests(unittest.TestCase):
             self.assertEqual(archive.read("ThirdParty/Upstream/NOTICE"), b"verbatim\r\nnotice\x00")
 
         accepted = (self.output.read_bytes(), self.previous_record.read_bytes())
-        self.mutate = lambda: plan.write_bytes(b"[nuget]\npack = 'other.py'\n")
+        self.mutate = lambda: manifest.write_bytes(b"[distribution.nuget]\npack = 'other.py'\n")
         with self.assertRaisesRegex(ValueError, "packaging inputs changed"):
             pack()
         self.assertEqual((self.output.read_bytes(), self.previous_record.read_bytes()), accepted)
 
-        plan.write_bytes(declaration)
+        manifest.write_bytes(declaration)
         self.build.reset_mock()
 
         def prepare(*_args, **_kwargs):
-            checks.write_bytes(b'[checks.nuget]\npackage_id = "NewPackage"\n')
+            manifest.write_bytes(declaration.replace(b'"Example"', b'"NewPackage"'))
             return self.native
 
         with (
@@ -805,7 +806,7 @@ class NativePackageTests(unittest.TestCase):
         self.build.assert_not_called()
         self.assertEqual((self.output.read_bytes(), self.previous_record.read_bytes()), accepted)
 
-        checks.write_bytes(b'[checks.nuget]\npackage_id = "Example"\n')
+        manifest.write_bytes(declaration)
         self.mutate = None
         original_build = self.build.side_effect
 

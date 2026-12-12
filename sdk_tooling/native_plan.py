@@ -5,9 +5,8 @@ from pathlib import Path
 
 from .artifacts import canonical_relative
 from .ffi import FfiProduct
-from .manifest import LEGACY_MANIFESTS, MANIFEST, manifest_path, read_section
+from .manifest import MANIFEST, read_section
 
-SPECIFICATION = LEGACY_MANIFESTS["native"]
 _FFI_OPTIONS = {
     "ffi",
     "symbol_prefix",
@@ -30,9 +29,7 @@ def product_options(root=None, *, required=True):
     if config is None:
         return root, {}
     if set(config) != {"artifacts"} or not isinstance(config["artifacts"], list):
-        specification = manifest_path(root, "native").name
-        table = "native.artifacts" if specification == MANIFEST else "artifacts"
-        raise ValueError(f"Declare [[{table}]] in {specification}")
+        raise ValueError(f"Declare [[native.artifacts]] in {MANIFEST}")
     products = {}
     for artifact in config["artifacts"]:
         if not isinstance(artifact, dict) or set(artifact) - (
@@ -80,8 +77,4 @@ def select_product(products, kind):
 def ffi_product(root=None, kind=None, *, factory=FfiProduct):
     root, products = product_options(root)
     options = select_product(products, kind)
-    return factory(
-        root,
-        specification=manifest_path(root, "native").name,
-        **{key: value for key, value in options.items() if key in _FFI_OPTIONS},
-    )
+    return factory(root, **{key: value for key, value in options.items() if key in _FFI_OPTIONS})

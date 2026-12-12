@@ -25,15 +25,15 @@ class NativePlanTests(unittest.TestCase):
             )
 
     def write_specs(self, receipt):
-        (self.root / "native.toml").write_text(
-            f"""[[artifacts]]
+        (self.root / "sdk-tooling.toml").write_text(
+            f"""[[native.artifacts]]
 id = "alpha"
 ffi = "crates/alpha"
 symbol_prefix = "alpha_"
 minimum_macos = "26.0"
 receipt = "alpha.json"
 
-[[artifacts]]
+[[native.artifacts]]
 id = "beta"
 ffi = "crates/beta"
 symbol_prefix = "beta_"
@@ -50,8 +50,7 @@ receipt = "{receipt}"
         selected = xcframework(self.root, "beta")
         self.assertEqual(selected.artifact.name, "Cbeta.xcframework")
         self.assertEqual(selected.receipt.name, "beta.json")
-        self.assertEqual(selected.configuration["specification"], "native.toml")
-        self.assertIn(self.root / "native.toml", selected._mandatory_sources())
+        self.assertEqual(selected.configuration["specification"], "sdk-tooling.toml")
         with self.assertRaisesRegex(ValueError, "Select one"):
             xcframework(self.root)
 
@@ -75,7 +74,7 @@ receipt = "{receipt}"
         with self.assertRaisesRegex(ValueError, "distinct bundle identifiers"):
             xcframeworks(self.root)
 
-    def test_unified_manifest_can_omit_native(self):
+    def test_manifest_can_omit_native(self):
         (self.root / "sdk-tooling.toml").write_text("[checks]\n", encoding="utf-8")
         self.assertFalse(c_headers.has_generated_products(self.root))
         with self.assertRaisesRegex(ValueError, r"Declare \[native\]"):
@@ -83,11 +82,11 @@ receipt = "{receipt}"
 
     def test_ffi_product_selection_does_not_depend_on_macos_options(self):
         self.write_specs("alpha.json")
-        recipe = self.root / "native.toml"
+        recipe = self.root / "sdk-tooling.toml"
         recipe.write_text(recipe.read_text().replace('minimum_macos = "26.0"\n', ""))
         beta = native_plan.ffi_product(self.root, "beta")
         self.assertEqual(beta.package, "beta")
         self.assertEqual(beta.headers, [self.root / "crates/beta/include/example.h"])
-        self.assertIn(recipe, beta._mandatory_sources())
+        self.assertIn("sdk-tooling.toml#native", beta._source_hashes([]))
         with self.assertRaisesRegex(ValueError, "minimum macOS"):
             xcframeworks(self.root)

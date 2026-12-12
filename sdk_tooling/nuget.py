@@ -18,7 +18,7 @@ from . import artifacts, distribution, windows
 from . import dotnet as dotnet_tools
 from .artifacts import build_lock, canonical_relative, file_sha256, hashes, stage_file, write_json
 from .c_headers import prepare_generated
-from .manifest import manifest_path, read_section
+from .manifest import MANIFEST, read_section
 from .native_plan import ffi_product
 from .workspaces import temporary_workspace
 from .xcframework import xcframework
@@ -574,7 +574,7 @@ def native_package_files(root, *, notice_prefix="licenses"):
     }
 
 
-def pack_declared(root, runtimes, *, environment=None, native=None, manifest=None, sources=()):
+def pack_declared(root, runtimes, *, environment=None, native=None, sources=()):
     """Pack the SDK's declared single-product managed and native assets."""
     root = Path(root).resolve(strict=True)
     runtimes = tuple(runtimes)
@@ -582,16 +582,9 @@ def pack_declared(root, runtimes, *, environment=None, native=None, manifest=Non
     if set(runtimes) - set(distribution.DEFAULT_NUGET_RUNTIMES):
         raise ValueError("Select osx-arm64, osx-x64 or win-x64 for native NuGet packaging")
 
-    if manifest is None:
-        manifest = manifest_path(root, "distribution").relative_to(root)
-    plan_file = distribution.ordinary_file(root, manifest)
-    checks_file = manifest_path(root, "checks")
-    inputs = {
-        distribution.ordinary_file(root, path)
-        for path in (Path("mise.toml"), checks_file.relative_to(root), plan_file.relative_to(root))
-    }
+    inputs = [distribution.ordinary_file(root, path) for path in ("mise.toml", MANIFEST)]
     selected_inputs = hashes(inputs, root)
-    packaging = distribution.load_plan(root, manifest).get("nuget", {})
+    packaging = distribution.load_plan(root).get("nuget", {})
     if "native" not in packaging:
         raise ValueError("Declare nuget.native = true to pack a single native product")
     supported = distribution.DEFAULT_NUGET_RUNTIMES

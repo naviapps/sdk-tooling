@@ -23,69 +23,60 @@ DISPATCH = runpy.run_path(str(SCRIPT))
 
 
 class DistributionTests(unittest.TestCase):
-    def distribution_plan(self, content, *, filename="sdk-distribution.toml"):
+    def distribution_plan(self, content):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable)
-            (root / filename).write_text(dedent(content), encoding="utf-8")
+            (root / "sdk-tooling.toml").write_text(dedent(content), encoding="utf-8")
             return DISPATCH["distribution_plan"](root)
 
     def test_distribution_plan_uses_the_projects_commands(self):
-        plan = self.distribution_plan(
-            """
-            [macos]
-            commands = [
-              ["cargo", "fetch", "--locked"],
-              ["python", "checks/consumer.py", "--artifacts", "{temp}/sdk artifacts"],
-            ]
-
-            [windows]
-            commands = [["dotnet", "run", "--project", "Windows Fixture.csproj"]]
-            """
-        )
-        self.assertEqual(
-            plan["macos"],
-            [
-                ["cargo", "fetch", "--locked"],
-                ["python", "checks/consumer.py", "--artifacts", "{temp}/sdk artifacts"],
-            ],
-        )
-        self.assertEqual(
-            plan["windows"],
-            [["dotnet", "run", "--project", "Windows Fixture.csproj"]],
-        )
-
-    def test_distribution_plan_uses_the_distribution_table_from_the_unified_manifest(self):
         plan = self.distribution_plan(
             """
             [checks.swift]
             inputs = ["Package.swift"]
 
             [distribution.macos]
-            commands = [["make", "check-distribution"]]
-            """,
-            filename="sdk-tooling.toml",
+            commands = [
+              ["cargo", "fetch", "--locked"],
+              ["python", "checks/consumer.py", "--artifacts", "{temp}/sdk artifacts"],
+            ]
+
+            [distribution.windows]
+            commands = [["dotnet", "run", "--project", "Windows Fixture.csproj"]]
+            """
         )
-        self.assertEqual(plan, {"macos": [["make", "check-distribution"]]})
+        self.assertEqual(
+            plan,
+            {
+                "macos": [
+                    ["cargo", "fetch", "--locked"],
+                    ["python", "checks/consumer.py", "--artifacts", "{temp}/sdk artifacts"],
+                ],
+                "windows": [["dotnet", "run", "--project", "Windows Fixture.csproj"]],
+            },
+        )
 
     def test_distribution_plan_accepts_a_project_with_only_one_platform(self):
         for platform in ("macos", "windows"):
             with self.subTest(platform=platform):
-                plan = self.distribution_plan(f'[{platform}]\ncommands = [["make", "check"]]')
+                plan = self.distribution_plan(
+                    f'[distribution.{platform}]\ncommands = [["make", "check"]]'
+                )
                 self.assertEqual(set(plan), {platform})
 
     def test_distribution_plan_rejects_unknown_settings_and_invalid_commands(self):
         plans = (
-            "",
-            '[linux]\ncommands = [["make", "check"]]',
-            '[macos]\ncommands = [["make", "check"]]\nrunner = "custom"',
-            "[macos]",
-            '[macos]\ncommands = "make check"',
-            '[macos]\ncommands = ["make", "check"]',
-            "[macos]\ncommands = []",
-            "[macos]\ncommands = [[]]",
-            '[macos]\ncommands = [["", "check"]]',
-            '[macos]\ncommands = [["make", 1]]',
-            '[macos]\ncommands = [["make", "first\\nsecond"]]',
+            "[distribution]",
+            '[distribution.linux]\ncommands = [["make", "check"]]',
+            '[distribution.macos]\ncommands = [["make", "check"]]\nrunner = "custom"',
+            "[distribution.macos]",
+            '[distribution.macos]\ncommands = "make check"',
+            '[distribution.macos]\ncommands = ["make", "check"]',
+            "[distribution.macos]\ncommands = []",
+            "[distribution.macos]\ncommands = [[]]",
+            '[distribution.macos]\ncommands = [["", "check"]]',
+            '[distribution.macos]\ncommands = [["make", 1]]',
+            '[distribution.macos]\ncommands = [["make", "first\\nsecond"]]',
         )
         for content in plans:
             with self.subTest(content=content), self.assertRaises(ValueError):
@@ -108,14 +99,14 @@ class DistributionTests(unittest.TestCase):
     def test_combined_nuget_plan_requires_both_producers_and_checkout_owned_files(self):
         with tempfile.TemporaryDirectory() as disposable:
             source = Path(disposable).resolve()
-            config = source / "sdk-distribution.toml"
+            config = source / "sdk-tooling.toml"
             plan = dedent(
                 """
-                [macos]
+                [distribution.macos]
                 commands = [["make", "check-distribution"]]
-                [windows]
+                [distribution.windows]
                 commands = [["sdk-tooling", "windows", "distribution/check.py"]]
-                [nuget]
+                [distribution.nuget]
                 pack = "distribution/pack.py"
                 """
             )
@@ -127,7 +118,8 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "require both platforms"):
                 parse(source)
             (source / "global.json").touch()
-            (source / "native.toml").touch()
+            plan += "\n[native]\n"
+            config.write_text(plan, encoding="utf-8")
             self.assertEqual(parse(source)["nuget"], {"pack": "distribution/pack.py"})
             config.write_text(
                 plan.replace("distribution/pack.py", "distribution/../pack.py"), encoding="utf-8"
@@ -143,7 +135,7 @@ class DistributionTests(unittest.TestCase):
             config.write_text(plan.replace("distribution/pack.py", "pack.py"), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "nuget.pack"):
                 parse(source)
-            config.write_text('[nuget]\npack = "pack.py"\n', encoding="utf-8")
+            config.write_text('[distribution.nuget]\npack = "pack.py"\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Declare distribution commands"):
                 parse(source)
             config.write_text(plan.replace('pack = "distribution/pack.py"', "native = true"))
@@ -153,7 +145,7 @@ class DistributionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as disposable:
             source = Path(disposable).resolve()
             (source / "global.json").touch()
-            (source / "native.toml").touch()
+            (source / "sdk-tooling.toml").write_text("[native]\n", encoding="utf-8")
             pin = "b" * 40
             normal = {"macos": [["make", "check-distribution"]], "windows": [["dotnet", "test"]]}
             workflow_plan = DISPATCH["workflow_plan"]
@@ -203,7 +195,7 @@ class DistributionTests(unittest.TestCase):
             root = Path(disposable).resolve()
             source, tooling = root / "sdk", root / "tooling"
             source.mkdir()
-            (source / "native.toml").touch()
+            (source / "sdk-tooling.toml").write_text("[native]\n", encoding="utf-8")
             launcher = tooling / "ci" / "run_sdk_tooling.py"
             launcher.parent.mkdir(parents=True)
             launcher.touch()
@@ -691,31 +683,22 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must provide ci/run_sdk_tooling.py"):
                 DISPATCH["execute"](root, "windows", [], {}, root, tooling)
 
-    def test_native_generation_runs_only_for_macos_with_a_regular_declaration(self):
-        with tempfile.TemporaryDirectory() as disposable:
-            root = Path(disposable).resolve()
-            select = DISPATCH["builds_xcframeworks"]
-            self.assertFalse(select(root, "macos"))
-            specification = root / "native.toml"
-            specification.touch()
-            self.assertTrue(select(root, "macos"))
-            self.assertFalse(select(root, "windows"))
-            specification.unlink()
-            specification.mkdir()
-            with self.assertRaisesRegex(ValueError, "ordinary native.toml"):
-                select(root, "macos")
-
-    def test_native_generation_requires_a_native_table_in_the_unified_manifest(self):
+    def test_native_generation_runs_only_for_macos_with_a_regular_native_declaration(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable).resolve()
             select = DISPATCH["builds_xcframeworks"]
             manifest = root / "sdk-tooling.toml"
+            self.assertFalse(select(root, "macos"))
             manifest.write_text('[distribution.macos]\ncommands = [["make", "check"]]\n')
             self.assertFalse(select(root, "macos"))
             with manifest.open("a") as output:
                 output.write("\n[native]\n")
             self.assertTrue(select(root, "macos"))
             self.assertFalse(select(root, "windows"))
+            manifest.unlink()
+            manifest.mkdir()
+            with self.assertRaisesRegex(ValueError, r"ordinary sdk-tooling\.toml"):
+                select(root, "macos")
 
     def test_native_generation_follows_pristine_checks_and_archives_the_verified_build(self):
         with tempfile.TemporaryDirectory() as disposable:

@@ -23,7 +23,7 @@ from .artifacts import (
 from .cargo import build_script_targets
 from .cargo_build import compile_units, verify_units
 from .ffi import DARWIN_TARGETS, FfiProduct, tool_input_hashes
-from .manifest import LEGACY_MANIFESTS, manifest_path
+from .manifest import MANIFEST
 from .native_plan import product_options, sdk_relative_path, select_product
 
 DEP_INFO_PARSER = Path("crates/rustc-dep-info/src/main.rs")
@@ -89,7 +89,7 @@ class XcframeworkBuilder(FfiProduct):
         target_directory="target/native",
         notice_packages=None,
         notice_directory="ThirdParty",
-        specification=LEGACY_MANIFESTS["native"],
+        specification=MANIFEST,
     ):
         super().__init__(
             root,
@@ -591,11 +591,7 @@ def xcframeworks(root=None, *, product=None):
         products = {product: select_product(products, product)}
     if any("minimum_macos" not in options for options in products.values()):
         raise ValueError("XCFramework artifacts require a minimum macOS version")
-    specification = manifest_path(root, "native").name
-    builders = {
-        name: XcframeworkBuilder(root, specification=specification, **options)
-        for name, options in products.items()
-    }
+    builders = {name: XcframeworkBuilder(root, **options) for name, options in products.items()}
     for key in ("module", "receipt"):
         if len({getattr(product, key) for product in builders.values()}) != len(builders):
             raise ValueError(f"Native artifacts must have distinct {key} values")
