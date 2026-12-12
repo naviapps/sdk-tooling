@@ -369,19 +369,16 @@ def _consume_accepted_package(
     return checksum
 
 
-def pack_combined_nuget(source, env, sdk_cli, packaging, output, *, macos_x64_env=None):
+def pack_combined_nuget(source, env, sdk_cli, output, *, macos_x64_env=None):
     if output.exists() or output.is_symlink() or output.is_relative_to(source):
         raise ValueError("NuGet artifact output must be a new directory outside the SDK checkout")
     prefix = ("mise", "exec", "--") if (source / "mise.toml").is_file() else ()
-    command = (
-        ("python", packaging["pack"]) if "pack" in packaging else ("distribution", "pack-nuget")
-    )
     with temporary_workspace(output.parent, prefix="nuget-candidate-") as directory:
         stage = directory.resolve() / "package"
         stage.mkdir()
         result = stage / "package-name"
         names = distribution.run_nuget_packer(
-            partial(run, source, env, *prefix, *sdk_cli, *command),
+            partial(run, source, env, *prefix, *sdk_cli, "distribution", "pack-nuget"),
             distribution.DEFAULT_NUGET_RUNTIMES,
             result,
         )
@@ -526,9 +523,7 @@ def main(argv=None):
             xcframework_output=args.xcframework_output,
         )
     if artifact is not None:
-        checksum = pack_combined_nuget(
-            source, env, sdk_cli, plan["nuget"], artifact, macos_x64_env=macos_x64_env
-        )
+        checksum = pack_combined_nuget(source, env, sdk_cli, artifact, macos_x64_env=macos_x64_env)
         if os.environ.get("GITHUB_OUTPUT"):
             write_output(sha256=checksum)
 

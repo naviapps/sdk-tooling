@@ -223,8 +223,9 @@ class DistributionTests(unittest.TestCase):
                 log.append(macos_rid)
                 return dict(env, DOTNET_BIN=str(native_dotnet))
 
-            def pack(source, env, cli, packaging, output, *, macos_x64_env):
-                self.assertEqual(packaging, {"pack": "distribution/pack.py"})
+            def pack(checkout, env, cli, output, *, macos_x64_env):
+                self.assertEqual(checkout, source)
+                self.assertEqual(cli[-1], str(launcher))
                 self.assertEqual(output, package)
                 self.assertEqual(env["DOTNET_BIN"], str(native_dotnet))
                 self.assertEqual(env["MISE_DISABLE_TOOLS"], "python,rust,dotnet")
@@ -284,23 +285,14 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(log, ["verify", "verify", "osx-arm64"])
 
     def test_combined_nuget_keeps_packages_identical_across_hosts(self):
-        script = "distribution/pack.py"
-        for packaging, command, dependencies in (
-            ({"native": True}, ("distribution", "pack-nuget"), ()),
-            ({"pack": script}, ("python", script), ()),
-            (
-                {"pack": script},
-                ("python", script),
-                ("A.First.0.1.0.nupkg", "B.Second.0.1.0.nupkg"),
-            ),
-        ):
+        for dependencies in ((), ("A.First.0.1.0.nupkg", "B.Second.0.1.0.nupkg")):
             with (
-                self.subTest(packaging=packaging, dependencies=dependencies),
+                self.subTest(dependencies=dependencies),
                 tempfile.TemporaryDirectory() as work,
             ):
-                self.verify_combined_feed(Path(work).resolve(), packaging, command, dependencies)
+                self.verify_combined_feed(Path(work).resolve(), dependencies)
 
-    def verify_combined_feed(self, work, packaging, command, dependencies):
+    def verify_combined_feed(self, work, dependencies):
         source = work / "checkout"
         builds = source / ".native-build/packages"
         builds.mkdir(parents=True)
@@ -343,7 +335,8 @@ class DistributionTests(unittest.TestCase):
                     argv[3:-1],
                     (
                         *cli,
-                        *command,
+                        "distribution",
+                        "pack-nuget",
                         "--runtime",
                         "osx-arm64",
                         "--runtime",
@@ -376,7 +369,7 @@ class DistributionTests(unittest.TestCase):
             patch.object(io, "open", observe(io.open)),
             patch.object(builtins, "open", observe(builtins.open)),
         ):
-            checksum = pack(source, {}, cli, packaging, output, macos_x64_env=x64_env)
+            checksum = pack(source, {}, cli, output, macos_x64_env=x64_env)
             self.assertEqual(producer_reads, [primary, *dependencies])
             if not dependencies:
                 self.assertEqual(checksum, hashlib.sha256(primary.encode("ascii")).hexdigest())
