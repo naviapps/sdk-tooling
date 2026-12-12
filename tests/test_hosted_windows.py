@@ -19,6 +19,7 @@ class HostedWindowsTests(unittest.TestCase):
         root = self.root
         sdk = root / "sdk checkout"
         sdk.mkdir()
+        (sdk / "global.json").touch()
         command = ["-m", "tools.native_host", "--architecture", "x86_64"]
         dotnet = str(root / "dotnet installation" / "dotnet.exe")
         env = {"RUNNER_TEMP": str(root)}
@@ -47,6 +48,7 @@ class HostedWindowsTests(unittest.TestCase):
         )
 
     def test_rejects_a_relative_dotnet_path(self):
+        (self.root / "global.json").touch()
         with (
             patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}, clear=True),
             patch.object(hosted_windows.shutil, "which", return_value="dotnet.exe"),
@@ -59,6 +61,7 @@ class HostedWindowsTests(unittest.TestCase):
 
     def test_local_acceptance_uses_explicit_dotnet_and_disposes_its_own_output(self):
         root = self.root
+        (root / "global.json").touch()
         dotnet = root / "x64 dotnet.exe"
         dotnet.touch()
         retained = root / "runner artifacts"
@@ -96,6 +99,7 @@ class HostedWindowsTests(unittest.TestCase):
         root = self.root
         sdk = root / "SDK"
         sdk.mkdir()
+        (sdk / "global.json").touch()
         (sdk / "mise.toml").write_text(
             '[tools]\n"cargo:cbindgen" = { version = "0.29.4", os = ["macos"] }\n',
             encoding="utf-8",
@@ -219,7 +223,7 @@ class HostedWindowsTests(unittest.TestCase):
         with (
             patch.object(Path, "cwd", return_value=sdk),
             patch.dict(os.environ, flags, clear=True),
-            patch.object(hosted_windows.shutil, "which", return_value=str(root / "dotnet.exe")),
+            patch.object(hosted_windows.shutil, "which") as resolve_dotnet,
             patch.object(hosted_windows.c_headers, "has_generated_products", return_value=True),
             patch.object(hosted_windows.c_headers, "prepare_generated") as generated,
             patch.object(hosted_windows.subprocess, "run") as run,
@@ -227,7 +231,9 @@ class HostedWindowsTests(unittest.TestCase):
             command = ["-m", "distribution.verify_windows"]
             main(["windows", *command])
         generated.assert_not_called()
+        resolve_dotnet.assert_not_called()
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], adapters.python_command(sdk, *command))
         self.assertEqual(run.call_args.kwargs["env"]["PATH"], str(binary.parent))
         self.assertNotIn("SDK_TOOLING_HOSTED_CBINDGEN_CACHE", run.call_args.kwargs["env"])
+        self.assertNotIn("DOTNET_BIN", run.call_args.kwargs["env"])
