@@ -497,9 +497,11 @@ sdk-tooling xcframework-archive --output /absolute/path/to/archives
 
 The native builder stores the original license/notice bodies verbatim in each
 framework's `Resources/ThirdPartyNotices.txt`. Original `ThirdParty/` files remain
-in the SDK and supply managed packages. Registry retention verifies locked archives
-and the selected normal/build dependency graph. It only prunes generated registry
-notice directories whose files match the hashes in `registry-notices.json`.
+in the SDK and supply managed packages. For the selected normal/build graph,
+registry verification streams member digests from each locked archive and matches
+them against Cargo's unpacked sources. Retention copies selected notice bytes
+after matching those digests. It prunes generated registry notice directories
+whose files match the hashes in `registry-notices.json`.
 The default graph includes both macOS targets and Windows x64. Explicit Windows
 builds select the Windows target from the build, including on ARM64 hosts.
 Use the tooling pinned by an older SDK revision to verify its historical index.

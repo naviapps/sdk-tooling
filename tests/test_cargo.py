@@ -789,6 +789,24 @@ class CargoTests(unittest.TestCase):
         self.assertEqual((output / "legal/LICENSE").read_bytes(), files["legal/LICENSE"])
         self.assertIn(b"disclaims copyright", (output / "sqlite3/NOTICE.txt").read_bytes())
 
+    def test_notice_reread_rejects_bytes_changed_after_registry_verification(self):
+        crate = Path(self.registry["manifest_path"]).parent
+        tree_hashes = cargo_module._tree_hashes
+
+        def replace_notice(root, **options):
+            digests = tree_hashes(root, **options)
+            if root == crate:
+                (crate / "LICENSE-MIT").write_bytes(b"Unverified notice")
+            return digests
+
+        dependencies = self.dependencies()
+        with (
+            patch.object(cargo_module, "_tree_hashes", side_effect=replace_notice),
+            self.assertRaisesRegex(RuntimeError, "verified locked archive"),
+        ):
+            dependencies.retain_notices()
+        self.assertFalse((self.root / "ThirdParty").exists())
+
     def test_failed_notice_publication_restores_owned_directories_and_manifest(self):
         self.dependencies().retain_notices()
         self.select(self.registry_package("additional-dep"))
