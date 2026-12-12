@@ -34,7 +34,7 @@ def temporary_workspace(parent, *, prefix):
     """Own and remove one fresh workspace, allowing Windows file locks to clear."""
     cleanup_parent = parent
     if os.name == "nt":
-        parent = os.path.abspath(tempfile.gettempdir() if parent is None else parent)
+        parent = str(Path(tempfile.gettempdir() if parent is None else parent).resolve(strict=True))
         cleanup_parent = _extended_windows_path(parent)
     directory = tempfile.TemporaryDirectory(dir=cleanup_parent, prefix=prefix)
     work = Path(directory.name)

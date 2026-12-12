@@ -5,9 +5,11 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sdk_tooling import workspaces
+from sdk_tooling.distribution import ordinary_file
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -22,13 +24,40 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(workspaces._extended_windows_path(path), extended)
 
+    def test_windows_workspace_canonicalizes_aliased_parent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve(strict=True)
+            alias = parent / "alias"
+            target = parent / "target"
+            target.mkdir()
+            try:
+                alias.symlink_to(target, target_is_directory=True)
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Windows denied symlink creation")
+                raise
+            with (
+                patch.object(workspaces, "os", SimpleNamespace(name="nt", path=os.path)),
+                patch.object(workspaces, "_extended_windows_path", side_effect=str) as extended,
+                workspaces.temporary_workspace(alias, prefix="owned-") as work,
+            ):
+                extended.assert_called_once_with(str(target))
+                self.assertEqual(work.parent, target)
+                fixture = work / "cbindgen.exe"
+                fixture.touch()
+                self.assertEqual(ordinary_file(work, fixture.name), fixture)
+                (work / "linked.exe").symlink_to(fixture.name)
+                with self.assertRaisesRegex(ValueError, "Expected an ordinary file"):
+                    ordinary_file(work, "linked.exe")
+            self.assertFalse(work.exists())
+
     @unittest.skipUnless(os.name == "nt", "requires Windows filesystem semantics")
     def test_workspace_removes_long_windows_paths(self):
         remove_tree = tempfile.TemporaryDirectory._rmtree
         with tempfile.TemporaryDirectory() as parent:
             with patch.object(tempfile.TemporaryDirectory, "_rmtree", wraps=remove_tree) as cleanup:
                 with workspaces.temporary_workspace(parent, prefix="consumer-") as work:
-                    self.assertEqual(work.parent, Path(parent))
+                    self.assertEqual(work.parent, Path(parent).resolve(strict=True))
                     file = work / ("a" * 120) / ("b" * 120) / "Runtime.dll"
                     self.assertGreater(len(str(file)), 260)
                     extended = Path(workspaces._extended_windows_path(str(file)))
