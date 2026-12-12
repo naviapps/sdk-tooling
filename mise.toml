@@ -1,0 +1,40 @@
+[settings]
+activate_aggressive = true
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+python = "3.15.2"
+jactionlint = "2.6.0"
+shellcheck = { version = "0.11.0", os = ["macos", "linux"] }
+ruff = "0.17.6"
+dprint = "0.65.0"
+
+[tasks.check]
+description = "Verify shared SDK mechanisms and contributor tooling"
+depends = ["lint"]
+run = [
+  "python -B -m unittest discover -s tests",
+  "cargo clippy --locked --workspace --all-targets -- -D warnings",
+  "cargo test --locked --workspace",
+]
+
+[tasks."test:dotnet"]
+description = "Run the Python suite with managed formatter and NuGet integration tests"
+env = { MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS = "rust,dotnet", SDK_TOOLING_TEST_DOTNET = "1" }
+run = "mise exec -- python -B -m unittest tests.test_dotnet"
+
+[tasks.lint]
+run = [
+  "python -B -m sdk_tooling quality check --language python --language data",
+  "cargo fmt --all -- --check",
+]
+
+[tasks.format]
+run = [
+  "python -B -m sdk_tooling quality format --language python --language data",
+  "cargo fmt --all",
+]
+
+[tasks.clean]
+description = "Remove local Rust build and Python bytecode outputs"
+run = "python -B -m sdk_tooling clean target ci/__pycache__ sdk_tooling/__pycache__ sdk_tooling/consumers/__pycache__ tests/__pycache__"

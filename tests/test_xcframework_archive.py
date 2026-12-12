@@ -1,0 +1,148 @@
+import hashlib
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+from sdk_tooling.artifacts import files, hashes
+from sdk_tooling.xcframework_archive import archive_xcframeworks
+from tests.git_fixtures import fixture_git
+
+
+@unittest.skipIf(os.name == "nt", "XCFramework archive fixtures require Unix symlinks")
+class XcframeworkArchiveTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.workspace = Path(temporary.name).resolve()
+        self.sdk = self.workspace / "sdk"
+        self.sdk.mkdir()
+        fixture_git(self.sdk, "init", "--quiet")
+        (self.sdk / ".gitignore").write_text("/.native-build/\n", encoding="utf-8")
+        self.source = self.sdk / "Cargo.toml"
+        self.source.write_text("[workspace]\n", encoding="utf-8")
+        self.artifact = self.sdk / "Artifacts/CFixture.xcframework"
+        self.library = self.artifact / "CFixture.framework/Versions/A/CFixture"
+        self.library.parent.mkdir(parents=True)
+        self.library.write_bytes(b"binary from committed checkout")
+        self.library.chmod(0o755)
+        self.alias = self.library.parent.parent.parent / "CFixture"
+        self.alias.symlink_to("Versions/A/CFixture")
+        self.receipt = self.artifact.parent / "native-build.json"
+        self.record()
+        fixture_git(self.sdk, "add", "--all")
+        fixture_git(self.sdk, "commit", "--quiet", "-m", "Fixture")
+        self.revision = fixture_git(self.sdk, "rev-parse", "HEAD")
+        self.product = SimpleNamespace(
+            root=self.sdk,
+            module="CFixture",
+            artifact=self.artifact,
+            receipt=self.receipt,
+            _verify_receipt=Mock(),
+        )
+        self.products = {"fixture": self.product}
+        patcher = patch("sdk_tooling.xcframework_archive.xcframeworks", return_value=self.products)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def record(self):
+        self.receipt.write_text(
+            json.dumps({"outputs": hashes(files(self.artifact), self.sdk)}), encoding="utf-8"
+        )
+
+    def test_archives_ignore_timestamps_and_preserve_links_and_modes(self):
+        fixture_git(self.sdk, "checkout", "--quiet", "--detach", self.revision)
+        self.library.write_bytes(b"regenerated binary and tracked framework receipt")
+        self.record()
+        first = archive_xcframeworks(self.sdk, self.workspace / "first", revision=self.revision)
+        os.utime(self.library, (1, 1))
+        second = archive_xcframeworks(self.sdk, self.workspace / "second")
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        record = json.loads(first.read_bytes())
+        self.assertEqual((record["schema"], record["revision"]), (1, self.revision))
+        module = record["artifacts"]["CFixture"]
+        for output in (module, module["receipt"]):
+            payload = (first.parent / output["file"]).read_bytes()
+            self.assertEqual(output["bytes"], len(payload))
+            self.assertEqual(output["sha256"], hashlib.sha256(payload).hexdigest())
+        archive_path = first.parent / module["file"]
+        self.assertEqual(archive_path.read_bytes(), (second.parent / module["file"]).read_bytes())
+        with ZipFile(archive_path) as archive:
+            self.assertIsNone(archive.testzip())
+            link = archive.getinfo(self.alias.relative_to(self.artifact.parent).as_posix())
+            executable = archive.getinfo(self.library.relative_to(self.artifact.parent).as_posix())
+            self.assertEqual(archive.namelist()[0], "CFixture.xcframework/")
+            self.assertTrue(stat.S_ISLNK(link.external_attr >> 16))
+            self.assertEqual(archive.read(link), b"Versions/A/CFixture")
+            self.assertEqual(stat.S_IMODE(executable.external_attr >> 16), 0o755)
+        self.assertEqual(self.product._verify_receipt.call_count, 2)
+        for call in self.product._verify_receipt.call_args_list:
+            self.assertEqual(call.args, (json.loads(self.receipt.read_bytes()),))
+            self.assertEqual(call.kwargs, {"inspect_native": True})
+
+    def test_rejects_source_edits_and_unowned_artifacts(self):
+        destination = self.workspace / "archive"
+        self.source.write_text("dirty source", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must be clean"):
+            archive_xcframeworks(self.sdk, destination)
+        fixture_git(self.sdk, "restore", self.source)
+        (self.artifact.parent / "unowned\n# branch.oid fake.zip").write_bytes(
+            b"private SDK metadata"
+        )
+        with self.assertRaisesRegex(ValueError, "must be clean"):
+            archive_xcframeworks(self.sdk, destination)
+        self.product._verify_receipt.assert_not_called()
+        self.assertFalse(destination.exists())
+
+    def test_pinned_verifier_owns_header_generation_after_the_clean_source_check(self):
+        producer = self.workspace / "exact producer"
+        launcher = producer / "ci/run_sdk_tooling.py"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "assert sys.argv[1:3] == ['xcframework', '--verify']\n"
+            "assert Path(sys.argv[3]) == Path.cwd()\n"
+            "Path('.native-build/verified').touch(exist_ok=False)\n",
+            encoding="utf-8",
+        )
+        marker = self.sdk / ".native-build/verified"
+        self.source.write_text("dirty source", encoding="utf-8")
+        destination = self.workspace / "archive"
+        with (
+            patch("sdk_tooling.xcframework_archive.prepare_generated") as headers,
+            self.assertRaisesRegex(ValueError, "must be clean"),
+        ):
+            archive_xcframeworks(self.sdk, destination, producer=producer)
+        headers.assert_not_called()
+        self.assertFalse(marker.exists())
+        fixture_git(self.sdk, "restore", self.source)
+        with patch("sdk_tooling.xcframework_archive.prepare_generated") as headers:
+            index = archive_xcframeworks(self.sdk, destination, producer=producer)
+        headers.assert_not_called()
+        self.product._verify_receipt.assert_not_called()
+        self.assertTrue(marker.is_file())
+        self.assertTrue(index.is_file())
+
+    def test_rejects_an_escaping_symlink_and_drift_from_verified_receipt(self):
+        destination = self.workspace / "archive"
+        self.alias.unlink()
+        self.alias.symlink_to(self.source)
+        self.record()
+        with self.assertRaisesRegex(ValueError, "link escapes"):
+            archive_xcframeworks(self.sdk, destination)
+        self.assertFalse(destination.exists())
+        self.alias.unlink()
+        self.alias.symlink_to("Versions/A/CFixture")
+        self.record()
+        self.product._verify_receipt.side_effect = lambda *_, **__: self.library.write_bytes(
+            b"drift"
+        )
+        with self.assertRaisesRegex(ValueError, "changed during archive"):
+            archive_xcframeworks(self.sdk, destination)
+        self.assertFalse(destination.exists())

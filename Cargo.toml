@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/cargo-consumer-identity", "crates/rustc-dep-info", "crates/template-sync"]
+resolver = "3"

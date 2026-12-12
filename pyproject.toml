@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sdk-tooling"
+version = "0.1.0"
+description = "Build and validation tools for native SDKs"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.scripts]
+sdk-tooling = "sdk_tooling.__main__:main"
+
+[tool.ruff]
+extend = "crates/template-sync/templates/ruff.toml"
+target-version = "py311"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/sdk_tooling",
+  "/ci/run_sdk_tooling.py",
+  "/crates/template-sync/templates/ruff.toml",
+]
+
+[tool.hatch.build.force-include]
+"crates/cargo-consumer-identity/src/main.rs" = "crates/cargo-consumer-identity/src/main.rs"
+"crates/rustc-dep-info/src/main.rs" = "crates/rustc-dep-info/src/main.rs"

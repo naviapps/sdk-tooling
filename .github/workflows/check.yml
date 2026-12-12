@@ -1,0 +1,97 @@
+name: SDK tooling checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sdk-tooling-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: true
+jobs:
+  plan:
+    if: github.event_name != 'workflow_dispatch'
+    uses: ./.github/workflows/plan-checks.yml
+    with:
+      package-documentation: README.md
+  check:
+    needs: plan
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
+      (needs.plan.result == 'success' && needs.plan.outputs.documentation-only != 'true'))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            architecture: arm64
+            target: aarch64-apple-darwin
+          - runner: windows-2025
+            architecture: x64
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_CLI_USE_MSBUILD_SERVER: "0"
+      MSBUILDDISABLENODEREUSE: "1"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.15.2"
+          architecture: ${{ matrix.architecture }}
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          global-json-file: global.json
+          architecture: ${{ matrix.architecture }}
+          check-latest: false
+          skip-lts-prepass: true
+      - name: Verify the selected .NET toolchain
+        env:
+          DOTNET_CLI_UI_LANGUAGE: en
+          EXPECTED_DOTNET_ARCHITECTURE: ${{ matrix.architecture }}
+        shell: bash
+        run: |
+          expected=$(python -B -c 'from sdk_tooling.dotnet import pinned_sdk_version; print(pinned_sdk_version("."))')
+          version=$(dotnet --version | tr -d '\r')
+          printf '.NET SDK %s\n' "$version"
+          test "$version" = "$expected"
+          dotnet --info | grep -Ex " +Architecture: +${EXPECTED_DOTNET_ARCHITECTURE}[[:space:]]*"
+      - uses: jdx/mise-action@v5.3.0
+        if: runner.os == 'macOS'
+        env:
+          MISE_DISABLE_TOOLS: python,rust
+        with:
+          version: "2026.11.14"
+          cache: false
+          install_args: ruff dprint jactionlint shellcheck
+          add_shims_to_path: false
+          export_path: false
+          env: false
+      - name: Select pinned Rust toolchain
+        shell: bash
+        run: rustup show
+      - name: Check formatting, lint and workflows
+        if: runner.os == 'macOS'
+        env:
+          MISE_DISABLE_TOOLS: python,rust
+          MISE_AUTO_INSTALL: "0"
+        shell: bash
+        run: mise run lint
+      - name: Verify SDK mechanisms and clean NuGet consumers
+        env:
+          SDK_TOOLING_TEST_DOTNET: "1"
+        shell: bash
+        run: python -B -m unittest discover -s tests -v
+      - name: Check Rust tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          target='${{ matrix.target }}'
+          cargo fetch --locked --target "$target"
+          cargo clippy --locked --offline --workspace --target "$target" --all-targets -- -D warnings
+          cargo test --locked --offline --workspace --target "$target"

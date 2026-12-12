@@ -1,0 +1,47 @@
+name: Test SDK on Windows x64
+description: Test the locked Rust workspace and optionally set up or test its .NET bindings.
+inputs:
+  dotnet:
+    description: Install the .NET SDK pinned in global.json for separate binding checks.
+    default: "false"
+  test-bindings:
+    description: Run the .NET fixtures declared in sdk-tooling.toml.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Configure Windows x64 checks
+      shell: pwsh
+      run: |
+        'CARGO_BUILD_TARGET=x86_64-pc-windows-msvc' >> $env:GITHUB_ENV
+        'GIT_TERMINAL_PROMPT=0' >> $env:GITHUB_ENV
+        'DOTNET_CLI_TELEMETRY_OPTOUT=1' >> $env:GITHUB_ENV
+        'DOTNET_CLI_USE_MSBUILD_SERVER=0' >> $env:GITHUB_ENV
+        'MSBUILDDISABLENODEREUSE=1' >> $env:GITHUB_ENV
+    - name: Install pinned Rust
+      shell: pwsh
+      run: rustup install --no-self-update
+    - name: Test x64 Rust workspace
+      shell: pwsh
+      run: cargo test --workspace --locked --target $env:CARGO_BUILD_TARGET
+    - name: Install pinned x64 .NET SDK
+      if: inputs.dotnet == 'true' || inputs.test-bindings == 'true'
+      uses: actions/setup-dotnet@v6.1.0
+      env:
+        DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+      with:
+        global-json-file: global.json
+        architecture: x64
+        skip-lts-prepass: true
+    - name: Install SDK Tooling Python
+      if: inputs.test-bindings == 'true'
+      uses: actions/setup-python@v7.1.0
+      with:
+        python-version: "3.15.2"
+        architecture: x64
+    - name: Test .NET bindings
+      if: inputs.test-bindings == 'true'
+      shell: pwsh
+      run: |
+        $launcher = Join-Path $env:GITHUB_ACTION_PATH '../../../ci/run_sdk_tooling.py'
+        python -I -B $launcher test-windows-bindings

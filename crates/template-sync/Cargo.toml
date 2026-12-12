@@ -1,0 +1,12 @@
+[package]
+name = "sdk-template-sync"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+
+[dev-dependencies]
+tempfile = "3"
