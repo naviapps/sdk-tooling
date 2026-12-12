@@ -29,8 +29,8 @@ Source CI runs the same checks for source and documentation changes.
 ### Source selection
 
 Direct CI workspaces without Git metadata can supply `VM_RUNNER_SOURCE_FILES` and
-`VM_RUNNER_SOURCE_FILES_SHA256` together. The normalized absolute path must name the ordinary
-workspace-root `.navi-ci-source-files.json`; its SHA-256 binds the exact UTF-8 JSON bytes, bounded
+`VM_RUNNER_SOURCE_FILES_SHA256` together. Set the path to an ordinary manifest
+file at the workspace root. The SHA-256 binds the exact UTF-8 JSON bytes, bounded
 to 16 MiB, with shape `{"version":1,"files":["sorted/relative/name.py"]}`.
 Parent directory aliases resolving to that same workspace are accepted, including
 macOS `/tmp` and `/private/tmp`; the manifest itself must not be a symlink.
@@ -180,12 +180,11 @@ native = true
 
 Keep only the platforms and operations the SDK supports. The host tables are
 `macos`, `windows`, and `linux`. Each command is an argument array executed
-from the SDK root. `sdk-tooling` uses the already selected CLI. `python` runs
-a checkout-owned fixture with that CLI's interpreter in the local runner.
+from the SDK root. `sdk-tooling` uses the selected CLI. `python` runs a checkout-owned
+script or `-m` module with that CLI's interpreter and SDK Tooling available for import.
 On macOS and Linux, the plan passes the selected CLI in `SDK_TOOLING` when the
 environment leaves it unset. Make receives it directly or through wrapper tasks
 such as `mise run`. An explicit Make argument can override it.
-Use `sdk-tooling python` for hosted Windows fixtures that import `sdk_tooling`.
 `{temp}` expands to a fresh directory shared by the commands in one check.
 `{tooling}` expands to the selected CLI's package root.
 Accepted arguments retain leading and trailing spaces.
@@ -237,11 +236,13 @@ The dispatcher checks out the requested commit from `main`, reads the SDK's immu
 `[tasks.sdk-tooling]` pin in `mise.toml`, and runs the SDK's
 [distribution commands](#distribution-cli).
 
-The macOS dispatcher uses the SDK's mise environment and passes `SDK_TOOLING`
-to Make. An explicit Make argument can override it. The `sdk-tooling` command
-uses the dispatcher's Python interpreter with the pinned checkout. On Windows,
-`python` also uses that interpreter, and `global.json` selects the x64 .NET SDK
-when present. Use task-scoped dependencies and pin checksums for downloaded assets.
+After host setup, the dispatcher compares the pinned CLI's plan with the plan
+it approved, then runs `distribution check --platform` for that host. macOS uses
+the SDK's mise environment and passes the pinned CLI to Make in `SDK_TOOLING`.
+Windows uses the x64 .NET SDK selected by `global.json` when present.
+
+When updating the SDK Tooling pin, remove `--driver-prepares-headers` from
+Windows commands. The selected SDK driver owns any header preparation.
 
 The SDK receives its own commit in `GITHUB_SHA`. The dispatcher clears inherited
 checkout credentials and VM Runner source settings. The Windows fixture launcher

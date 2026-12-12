@@ -185,9 +185,9 @@ def workflow_plan(source, plan, pin, *, windows_on_arm=False):
     }
 
 
-def execute(source, platform, commands, env, temp, tooling, *, xcframework_output=None):
-    if platform == "windows" and env.get("RUNNER_TEMP"):
-        # Cargo clones can contain macOS framework paths even on Windows.
+def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
+    if env.get("RUNNER_TEMP"):
+        # Keep the producer's disposable workspace on the runner's temporary volume.
         env = dict(env, TMPDIR=env["RUNNER_TEMP"])
     prefix = ()
     try:
@@ -201,12 +201,12 @@ def execute(source, platform, commands, env, temp, tooling, *, xcframework_outpu
         # Set it for the run environment so Make still sees it inside mise tasks.
         env = dict(env, SDK_TOOLING=adapters.make_tooling_command(sdk_cli))
 
-    launchers = {"sdk-tooling": lambda *arguments: [*sdk_cli, *arguments]}
-    if platform == "windows":
-        launchers["python"] = lambda *arguments: [sys.executable, *arguments]
-    for argv in commands:
-        command = distribution.expand_command(argv, temp=temp, tooling=tooling)
-        run(source, env, *prefix, *distribution.resolve_command(command, launchers))
+    # Host setup may have changed the manifest. Check the producer's interpretation
+    # against the admitted plan before it executes any SDK command.
+    producer_plan = run(source, env, *sdk_cli, "distribution", "plan", stdout=subprocess.PIPE)
+    if json.loads(producer_plan) != plan:
+        raise ValueError("Pinned SDK Tooling read a different distribution plan")
+    run(source, env, *prefix, *sdk_cli, "distribution", "check", "--platform", platform)
 
     if xcframework_output is None:
         return
@@ -223,7 +223,7 @@ def execute(source, platform, commands, env, temp, tooling, *, xcframework_outpu
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
     )
-    if ["cargo", "fetch", "--locked"] not in commands:
+    if ["cargo", "fetch", "--locked"] not in plan[platform]:
         run(source, env, *prefix, "cargo", "fetch", "--locked")
     run(source, env, *prefix, *sdk_cli, "xcframework")
     if (source / "Package.swift").is_file():
@@ -508,16 +508,7 @@ def main(argv=None):
             windows_host=args.windows_host,
         )
         return
-    with temporary_workspace(env.get("RUNNER_TEMP"), prefix="sdk-distribution-") as work:
-        execute(
-            source,
-            args.mode,
-            plan[args.mode],
-            env,
-            work.resolve(),
-            tooling,
-            xcframework_output=args.xcframework_output,
-        )
+    execute(source, args.mode, plan, env, tooling, xcframework_output=args.xcframework_output)
     if artifact is not None:
         checksum = pack_combined_nuget(source, env, sdk_cli, artifact, macos_x64_env=macos_x64_env)
         if os.environ.get("GITHUB_OUTPUT"):

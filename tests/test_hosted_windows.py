@@ -225,7 +225,7 @@ class HostedWindowsTests(unittest.TestCase):
             patch.object(hosted_windows.subprocess, "run") as run,
         ):
             command = ["-m", "distribution.verify_windows"]
-            main(["windows", "--driver-prepares-headers", *command])
+            main(["windows", *command])
         generated.assert_not_called()
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], adapters.python_command(sdk, *command))

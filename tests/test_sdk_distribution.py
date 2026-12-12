@@ -205,8 +205,7 @@ class DistributionTests(unittest.TestCase):
             environment = {"MISE_DISABLE_TOOLS": "python,rust"}
             log = []
 
-            def execute(source, platform, commands, env, temp, tooling, *, xcframework_output):
-                self.assertTrue(temp.is_dir())
+            def execute(source, platform, plan, env, tooling, *, xcframework_output):
                 self.assertEqual(xcframework_output, framework)
                 self.assertEqual(platform, "macos")
                 self.assertEqual(env["DOTNET_BIN"], str(native_dotnet))
@@ -532,117 +531,78 @@ class DistributionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"Windows {other} worker"):
                     require(other)
 
-    def test_windows_commands_use_literal_arguments_and_share_one_scratch_directory(self):
-        revision = "a" * 40
-        with tempfile.TemporaryDirectory(prefix="distribution test ") as directory:
-            root = Path(directory).resolve()
-            temp = root / "scratch files {tooling}"
-            temp.mkdir()
-            tooling = root / "shared tools"
-            script = tooling / "ci/run_sdk_tooling.py"
-            script.parent.mkdir(parents=True)
-            script.write_text(
+    def test_windows_producer_gets_the_runner_temp_and_sanitized_environment(self):
+        with tempfile.TemporaryDirectory(prefix="distribution test ") as disposable:
+            root = Path(disposable).resolve()
+            tooling = root / "pinned tooling"
+            launcher = tooling / "ci/run_sdk_tooling.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text(
                 dedent(
                     """
-                    import json
-                    import os
-                    import sys
-                    import tempfile
+                    import os, sys, tempfile
                     from pathlib import Path
 
-                    mode, output, tooling, argument = sys.argv[1:]
-                    path = Path(output)
-                    details = {
-                        "tooling": tooling,
-                        "arg": argument,
-                        "source": os.environ["GITHUB_SHA"],
-                        "temp": str(path.parent),
-                        "child_temp_root": str(Path(tempfile.gettempdir()).resolve()),
-                        "credential": "GH_TOKEN" in os.environ,
-                    }
-                    if mode == "write":
-                        path.write_text(json.dumps(details), encoding="utf-8")
+                    if sys.argv[1:] == ["distribution", "plan"]:
+                        print('{"windows": [["make", "check"]]}')
                     else:
-                        assert json.loads(path.read_text(encoding="utf-8")) == details
+                        assert sys.argv[1:] == ["distribution", "check", "--platform", "windows"]
+                        assert Path(tempfile.gettempdir()).resolve() == Path(os.environ["RUNNER_TEMP"])
+                        assert os.environ["GITHUB_SHA"] == "a" * 40
+                        assert "GH_TOKEN" not in os.environ
+                        Path("executed").touch()
                     """
                 ),
                 encoding="utf-8",
             )
-            arguments = ["{temp}/result.json", "{tooling}", "one argument with spaces & $HOME"]
-            commands = [
-                ["sdk-tooling", "write", *arguments],
-                ["python", "-B", "{tooling}/ci/run_sdk_tooling.py", "verify", *arguments],
-            ]
-            with patch.dict(
-                os.environ,
-                {"GH_TOKEN": "unrelated token", "RUNNER_TEMP": str(root), "TMPDIR": str(temp)},
-            ):
-                env = DISPATCH["child_environment"](revision)
-                DISPATCH["execute"](root, "windows", commands, env, temp, tooling)
-            self.assertEqual(
-                json.loads((temp / "result.json").read_text(encoding="utf-8")),
-                {
-                    "tooling": str(tooling),
-                    "arg": arguments[-1],
-                    "source": revision,
-                    "temp": str(temp),
-                    "child_temp_root": str(root),
-                    "credential": False,
-                },
-            )
+            plan = {"windows": [["make", "check"]]}
+            with patch.dict(os.environ, GH_TOKEN="test", RUNNER_TEMP=str(root)):
+                env = DISPATCH["child_environment"]("a" * 40)
+            DISPATCH["execute"](root, "windows", plan, env, tooling)
+            self.assertTrue((root / "executed").is_file())
 
-    def test_macos_commands_use_the_pinned_cli_and_leave_explicit_make_arguments_intact(self):
+    def test_macos_checks_the_producer_plan_after_mise_setup(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable)
             (root / "mise.toml").touch()
             launcher = root / "shared $tooling's path" / "ci/run_sdk_tooling.py"
             launcher.parent.mkdir(parents=True)
             launcher.touch()
-            commands = [
-                ["sdk-tooling", "docs"],
-                ["make", "check-distribution"],
-                ["mise", "run", "check-web-distribution", "--", "SDK_TOOLING=explicit command"],
-            ]
-            env = {"PATH": "fixture path"}
+            plan = {"macos": [["make", "check-distribution"]]}
+            cli = DISPATCH["pinned_cli"](launcher.parents[1])
             execute = DISPATCH["execute"]
-            with patch.dict(execute.__globals__) as globals_:
-                invocations = []
-
-                def run(source, environment, *command):
-                    self.assertEqual(source, root)
-                    invocations.append((environment, command))
-
-                globals_["run"] = run
-                execute(root, "macos", commands, env, root, launcher.parents[1])
-
-            prefix = ("mise", "exec", "--")
-            self.assertEqual(
-                [command for _, command in invocations],
-                [
-                    ("mise", "trust", "mise.toml"),
-                    ("mise", "install"),
-                    (
-                        *prefix,
-                        sys.executable,
-                        "-I",
-                        "-B",
-                        str(launcher),
-                        "docs",
-                    ),
-                    (*prefix, "make", "check-distribution"),
-                    (
-                        *prefix,
-                        "mise",
-                        "run",
-                        "check-web-distribution",
-                        "--",
-                        "SDK_TOOLING=explicit command",
-                    ),
-                ],
-            )
-            self.assertEqual([environment for environment, _ in invocations[:2]], [env] * 2)
-            for environment, _ in invocations[2:]:
-                self.assertIn("shared $$tooling", environment["SDK_TOOLING"])
+            for matching in (True, False):
+                producer = plan if matching else {"macos": [["make", "changed"]]}
+                with self.subTest(matching=matching), patch.dict(execute.__globals__) as globals_:
+                    run = globals_["run"] = Mock(
+                        side_effect=[None, None, json.dumps(producer), None]
+                    )
+                    if matching:
+                        execute(root, "macos", plan, {}, launcher.parents[1])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "different distribution plan"):
+                            execute(root, "macos", plan, {}, launcher.parents[1])
+                    commands = [call.args[2:] for call in run.call_args_list]
+                    expected = [
+                        ("mise", "trust", "mise.toml"),
+                        ("mise", "install"),
+                        (*cli, "distribution", "plan"),
+                    ]
+                    if matching:
+                        expected.append(
+                            (
+                                "mise",
+                                "exec",
+                                "--",
+                                *cli,
+                                "distribution",
+                                "check",
+                                "--platform",
+                                "macos",
+                            )
+                        )
+                    self.assertEqual(commands, expected)
+                    self.assertIn("shared $$tooling", run.call_args.args[1]["SDK_TOOLING"])
 
     def test_missing_distribution_launchers_fail_before_running_commands(self):
         with tempfile.TemporaryDirectory() as disposable, patch.object(subprocess, "run") as run:
@@ -656,9 +616,8 @@ class DistributionTests(unittest.TestCase):
                     execute(
                         root,
                         platform,
-                        [["make"]],
+                        {platform: [["make"]]},
                         {},
-                        root,
                         root / "tooling",
                         xcframework_output=output,
                     )
@@ -679,7 +638,7 @@ class DistributionTests(unittest.TestCase):
                     self.skipTest("Windows denied symlink creation (WinError 1314)")
                 raise
             with self.assertRaisesRegex(ValueError, "must provide ci/run_sdk_tooling.py"):
-                DISPATCH["execute"](root, "windows", [], {}, root, tooling)
+                DISPATCH["execute"](root, "windows", {}, {}, tooling)
 
     def test_native_generation_runs_only_for_macos_with_a_regular_native_declaration(self):
         with tempfile.TemporaryDirectory() as disposable:
@@ -718,13 +677,15 @@ class DistributionTests(unittest.TestCase):
                     patch.dict(execute.__globals__) as globals_,
                 ):
                     installed = ["make", "test-installed-consumers"]
-                    plan = ([fetch] if fetch_in_plan else []) + [installed]
+                    plan = {"macos": ([fetch] if fetch_in_plan else []) + [installed]}
                     invocations = []
 
-                    def run(checkout, environment, *command):
+                    def run(checkout, environment, *command, stdout=None):
                         self.assertEqual(checkout, source)
                         self.assertEqual(environment["GITHUB_SHA"], env["GITHUB_SHA"])
                         invocations.append(command)
+                        if stdout == subprocess.PIPE:
+                            return json.dumps(plan)
 
                     globals_["run"] = run
                     execute(
@@ -732,18 +693,16 @@ class DistributionTests(unittest.TestCase):
                         "macos",
                         plan,
                         env,
-                        root,
                         tooling,
                         xcframework_output=output,
                     )
                     pinned_cli = (sys.executable, "-I", "-B", str(runner))
                     expected = [
-                        tuple(installed),
+                        (*pinned_cli, "distribution", "plan"),
+                        (*pinned_cli, "distribution", "check", "--platform", "macos"),
                         ("rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"),
                     ]
-                    if fetch_in_plan:
-                        expected.insert(0, tuple(fetch))
-                    else:
+                    if not fetch_in_plan:
                         expected.append(tuple(fetch))
                     self.assertEqual(
                         invocations,

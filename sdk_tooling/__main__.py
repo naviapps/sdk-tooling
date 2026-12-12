@@ -37,9 +37,7 @@ def main(argv=None):
     if argv[:1] == ["windows"] and argv[1:] not in (["-h"], ["--help"]):
         from .hosted_windows import run
 
-        # Published SDK plans can still include this flag before the driver.
-        command = argv[2:] if argv[1:2] == ["--driver-prepares-headers"] else argv[1:]
-        return run(Path.cwd(), command)
+        return run(Path.cwd(), argv[1:])
 
     if len(argv) > 1 and argv[0] == "python" and argv[1:] not in (["-h"], ["--help"]):
         from .adapters import python_command

@@ -431,11 +431,11 @@ class QualityTests(QualityFixture):
 
 
 class ManifestQualityTests(QualityFixture):
-    def manifest(self, files=None, *, data=None, document=None):
+    def manifest(self, files=None, *, data=None, document=None, name=".navi-ci-source-files.json"):
         if data is None:
             document = document if document is not None else {"version": 1, "files": files}
             data = (json.dumps(document, separators=(",", ":")) + "\n").encode()
-        path = self.root / ".navi-ci-source-files.json"
+        path = self.root / name
         path.write_bytes(data)
         os.environ.update(
             VM_RUNNER_SOURCE_FILES=str(path),
@@ -561,6 +561,14 @@ class ManifestQualityTests(QualityFixture):
             )
         with patch.object(quality._DevelopmentTools, "require", return_value=sys.executable):
             self.assertEqual(quality.check(self.root, languages=["python"]), 0)
+
+    def test_manifest_uses_the_supplied_filename(self):
+        self.write("source.py")
+        self.manifest(["source.py"], name="selected source.json")
+        self.assertEqual(quality.source_files(self.root), ["source.py"])
+        self.manifest(["SELECTED SOURCE.JSON"], name="selected source.json")
+        with self.assertRaisesRegex(ValueError, "Unsafe source selection name"):
+            quality.source_files(self.root)
 
     def test_manifest_environment_and_hash_fail_without_git_fallback(self):
         self.write("source.py")

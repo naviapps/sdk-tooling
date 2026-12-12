@@ -17,7 +17,6 @@ from . import vm_environment
 from .artifacts import canonical_relative
 from .git_context import repository_environment
 
-SOURCE_MANIFEST = ".navi-ci-source-files.json"
 SOURCE_MANIFEST_LIMIT = 16 * 1024 * 1024
 _DPRINT_CONFIGS = (
     "dprint.json",
@@ -52,12 +51,7 @@ def _manifest_files(root):
     if selected is None:
         return None
     path, digest = selected
-    if (
-        path.name != SOURCE_MANIFEST
-        or path.parent.resolve(strict=True) != root
-        or path.is_symlink()
-        or not path.is_file()
-    ):
+    if path.parent.resolve(strict=True) != root or path.is_symlink() or not path.is_file():
         raise ValueError("Source selection requires the ordinary workspace manifest")
     with path.open("rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -84,7 +78,7 @@ def _manifest_files(root):
         if (
             canonical_relative(name) is None
             or any(ord(char) < 32 or ord(char) == 127 for char in name)
-            or name.casefold() == SOURCE_MANIFEST
+            or name.casefold() == path.name.casefold()
         ):
             raise ValueError("Unsafe source selection name: " + name)
     return names
