@@ -384,22 +384,30 @@ class XcframeworkBuilder(FfiProduct):
         if info.get("CFBundleIdentifier") != self.bundle_identifier:
             raise ValueError("Framework metadata differs from the SDK bundle identifier")
         if inspect_native:
-            self.verify_platform(framework / self.module, env)
-            self.verify_symbols(framework / self.module, env)
+            library = framework / self.module
+            binary = library.resolve(strict=True)
+            if not binary.is_relative_to(framework.resolve()):
+                raise ValueError("Native framework library escapes its bundle")
+            digest = receipt["outputs"].get(binary.relative_to(self.root).as_posix())
+            if digest is None:
+                raise ValueError("Native framework library is missing from its receipt")
+            self.verify_platform(library, env)
+            self.verify_symbols(library, env)
             subprocess.run(
                 ["codesign", "--verify", "--strict", str(framework)], env=env, check=True
             )
-            self.probe_abi(framework / self.module, env)
+            self.probe_abi(library, env, expected_sha256=digest)
         print(
             "Native artifact matches production sources, toolchain, ABI and retained notices: "
             + self.module
         )
 
-    def probe_abi(self, library, env):
+    def probe_abi(self, library, env, *, expected_sha256=None):
         architecture = abi_probe_architecture()
         framework_directory = library.parent.parent
         probe_env = {name: value for name, value in env.items() if not name.startswith("DYLD_")}
-        digest = file_sha256(library)
+        if expected_sha256 is None:
+            expected_sha256 = file_sha256(library)
         with tempfile.TemporaryDirectory(prefix="sdk-abi-") as temporary:
             probe = self.compile_abi_probe(
                 Path(temporary) / "probe",
@@ -417,7 +425,7 @@ class XcframeworkBuilder(FfiProduct):
                 ],
             )
             self.run_abi_probe(probe, probe_env)
-        if file_sha256(library) != digest:
+        if file_sha256(library) != expected_sha256:
             raise ValueError("Native framework changed during the ABI probe")
 
     def build(self, env=None):

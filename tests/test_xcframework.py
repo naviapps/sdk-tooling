@@ -13,6 +13,7 @@ from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
 from sdk_tooling.xcframework import DEP_INFO_PARSER, XcframeworkBuilder, dep_info_sources
 from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
+from tests.filesystem_fixtures import symlink_or_skip
 
 NATIVE_SPECIFICATION = (
     '[[native.artifacts]]\nid = "fixture"\nsymbol_prefix = "fixture_"\nminimum_macos = "26.0"\n'
@@ -756,6 +757,33 @@ class NativeInputsTests(unittest.TestCase):
             self.builder.abi_versions(windows=True),
             {"fixture_abi_version": 1, "fixture_windows_abi_version": 3},
         )
+
+    def test_verification_binds_the_abi_probe_to_the_receipted_binary(self):
+        receipt = self.accept([])
+        framework = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework"
+        library = framework / "CFixture"
+        binary = framework / "Versions/A/CFixture"
+        binary.parent.mkdir(parents=True)
+        library.replace(binary)
+        symlink_or_skip(self, library, binary.relative_to(framework))
+        receipt["outputs"] = hashes(files(self.builder.artifact), self.root)
+        self.builder.receipt.write_text(json.dumps(receipt))
+
+        with (
+            patch.object(self.builder, "verify_platform"),
+            patch.object(self.builder, "verify_symbols") as verify_symbols,
+            patch.object(self.builder, "compile_abi_probe"),
+            patch.object(self.builder, "run_abi_probe"),
+            patch.object(xcframework.subprocess, "run"),
+            patch.object(xcframework, "file_sha256", wraps=xcframework.file_sha256) as digest,
+        ):
+            self.builder.verify()
+            digest.assert_called_once_with(library)
+
+            # Symbol inspection is between the receipt comparison and the ABI probe.
+            verify_symbols.side_effect = lambda *_: binary.write_bytes(b"changed binary")
+            with self.assertRaisesRegex(ValueError, "changed during the ABI probe"):
+                self.builder.verify()
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires native Clang and a dylib loader")
     def test_native_abi_probe_rejects_the_wrong_runtime_version(self):
