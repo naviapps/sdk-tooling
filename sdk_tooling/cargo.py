@@ -98,11 +98,10 @@ def notice_root(root, relative="ThirdParty"):
     return current
 
 
-def _files(root, *, exclude=()):
-    """Reject links, including directory links, before reading a tree."""
+def _file_paths(root, *, exclude=()):
+    """Enumerate a source or notice tree without following directory links."""
     if root.is_symlink() or not root.is_dir():
         raise RuntimeError("Source or notice directory must not be a link")
-    result = {}
     for directory, names, files in os.walk(root, followlinks=False):
         base = Path(directory)
         for name in list(names):
@@ -112,9 +111,16 @@ def _files(root, *, exclude=()):
                 names.remove(name)
         for name in files:
             if name not in exclude:
-                path = base / name
-                result[path.relative_to(root).as_posix()] = _read(path)
-    return dict(sorted(result.items()))
+                yield base / name
+
+
+def _files(root, *, exclude=()):
+    return dict(
+        sorted(
+            (path.relative_to(root).as_posix(), _read(path))
+            for path in _file_paths(root, exclude=exclude)
+        )
+    )
 
 
 def _hashes(files):
@@ -389,16 +395,26 @@ class CargoDependencies:
         # The selected crate's source inventory and inherited manifests belong
         # to this dependency. Sibling SDKs, tests outside the crate and prebuilt
         # Artifacts are not compiler inputs of this dependency.
-        actual = {
-            (crate / name).relative_to(repository).as_posix(): data
-            for name, data in _files(
+        worktree_paths = {
+            path.relative_to(repository).as_posix()
+            for path in _file_paths(
                 crate, exclude=_SKIP | ({".cargo-ok"} if crate == repository else set())
-            ).items()
+            )
         }
-        actual.update(metadata)
+        worktree_paths.update(metadata)
         prefix = PurePosixPath(crate.relative_to(repository).as_posix())
-        tree = {}
-        for entry in run("Git source tree", "ls-tree", "-rz", "--full-tree", revision).split(b"\0"):
+        scope = ("--", prefix.as_posix(), *metadata) if crate != repository else ()
+        verified = {}
+        git_tree = run(
+            "Git source tree",
+            "--literal-pathspecs",
+            "ls-tree",
+            "-rz",
+            "--full-tree",
+            revision,
+            *scope,
+        )
+        for entry in git_tree.split(b"\0"):
             if not entry:
                 continue
             header, name = entry.split(b"\t", 1)
@@ -412,17 +428,19 @@ class CargoDependencies:
                 continue
             if kind != "blob" or mode not in ("100644", "100755"):
                 raise RuntimeError("Selected Git source contains unsupported links or submodules")
-            data = _source_file(repository / relative, repository)
-            if (
-                hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-                != digest
-            ):
+            data = (
+                metadata[relative]
+                if relative in metadata
+                else _source_file(repository / relative, repository)
+            )
+            blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0")
+            blob.update(data)
+            if blob.hexdigest() != digest:
                 raise RuntimeError("Git source bytes differ from the pinned commit")
-            tree[relative] = data
-        for relative, data in actual.items():
-            if relative not in tree or tree[relative] != data:
-                raise RuntimeError("Git source includes uncommitted build inputs")
-        return repository, tree
+            verified[relative] = data
+        if worktree_paths - verified.keys():
+            raise RuntimeError("Git source includes uncommitted build inputs")
+        return repository, verified
 
     def provenance(self):
         """Return {roots, targets, workspaceInputs, packages}; no local absolute paths."""

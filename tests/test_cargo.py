@@ -244,8 +244,8 @@ class CargoTests(unittest.TestCase):
                 return f"{self.git_root}\n{self.git_sha}\n".encode()
             if arguments[1] == "status":
                 return self.git_dirty
-            if arguments[1] == "ls-tree":
-                self.assertEqual(arguments[-1], self.git_sha)
+            if arguments[1:3] == ["--literal-pathspecs", "ls-tree"]:
+                self.assertEqual(arguments[3:6], ["-rz", "--full-tree", self.git_sha])
                 return self.git_tree
         self.fail("Unexpected native command in fixture: " + repr(arguments))
 
@@ -553,6 +553,12 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "regular file"):
             dependencies.provenance()
 
+    def test_git_inventory_rejects_ignored_build_inputs_outside_the_commit(self):
+        self.add_git()
+        (self.git_root / "crates/private/src/ignored.rs").write_text("not committed")
+        with self.assertRaisesRegex(RuntimeError, "uncommitted build inputs"):
+            self.dependencies().provenance()
+
     def test_postbuild_provenance_rechecks_the_same_git_dependency_instance(self):
         self.add_git()
         dependencies = self.dependencies()
@@ -602,10 +608,11 @@ class CargoTests(unittest.TestCase):
         self.assertEqual(
             sum(call.args[0] == self.root / "Cargo.lock" for call in read.call_args_list), 1
         )
-        self.assertEqual(
-            [args[1] for args, _ in self.calls if args[0] == "git"],
-            ["rev-parse", "status", "ls-tree"],
-        )
+        git_commands = [args for args, _ in self.calls if args[0] == "git"]
+        self.assertEqual(len(git_commands), 3)
+        self.assertEqual(git_commands[0][1], "rev-parse")
+        self.assertEqual(git_commands[1][1], "status")
+        self.assertEqual(git_commands[2][2], "ls-tree")
         flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
         self.assertEqual(flags[:3], ["-C", "debuginfo=1", "--cfg"])
         self.assertIn('feature="example"', flags)
