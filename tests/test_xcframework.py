@@ -774,6 +774,7 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(self.builder, "verify_symbols") as verify_symbols,
             patch.object(self.builder, "compile_abi_probe"),
             patch.object(self.builder, "run_abi_probe"),
+            patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
             patch.object(xcframework.subprocess, "run"),
             patch.object(xcframework, "file_sha256", wraps=xcframework.file_sha256) as digest,
         ):

@@ -182,7 +182,7 @@ class WindowsDeliveryTests(unittest.TestCase):
                 self.subTest(failure=failure, had_local=had_local),
                 tempfile.TemporaryDirectory() as temporary,
             ):
-                root = Path(temporary)
+                root = Path(temporary).resolve()
                 package, receipt, output, artifact_root, local, external = x64_evidence(root)
                 if had_local:
                     write_previous_evidence(local, package.name)
