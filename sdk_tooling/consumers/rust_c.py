@@ -74,7 +74,7 @@ def check_installed(
             raise ValueError("This SDK check does not declare an installed C framework and header")
         framework = c_framework._relative(framework)
         if framework.parts[0] != "Artifacts" or framework.suffix != ".framework":
-            raise ValueError("Select a tracked framework under Artifacts")
+            raise ValueError("Select a framework under Artifacts")
         if c_framework._relative(header).name != header:
             raise ValueError(
                 "Select a public header filename under the framework Headers directory"

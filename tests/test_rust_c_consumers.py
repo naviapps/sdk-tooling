@@ -12,7 +12,7 @@ import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sdk_tooling import windows
 from sdk_tooling.artifacts import files, hashes
@@ -1038,6 +1038,36 @@ class InstalledConsumersTests(unittest.TestCase):
             evidence = json.loads(report.read_bytes())
             self.assertEqual(evidence["state"], "failed")
             self.assertIn(message, evidence["failure"])
+
+    def test_c_uses_only_the_declared_and_verified_generated_framework(self):
+        root = self.c_sdk(self.repository())
+        (root / ".gitignore").write_text("/Artifacts/\n", encoding="utf-8")
+        (root / "sdk-tooling.toml").write_text("[native]\n", encoding="utf-8")
+        self.commit(root)
+        build = SimpleNamespace(
+            artifact=root / FRAMEWORK.parent.parent,
+            module=FRAMEWORK.stem,
+            receipt=root / "Artifacts/native-build.json",
+            verify=Mock(side_effect=[ValueError("stale native inputs"), None]),
+        )
+        task = self.directory("generated consumer")
+
+        def run(command, *, cwd, env):
+            if "clang" in command:
+                self.depfile(cwd, task / "install" / FRAMEWORK.name / "Headers" / HEADER)
+            return SimpleNamespace(stdout="fixture passed")
+
+        with (
+            patch.object(c_framework, "xcframeworks", return_value={"fixture": build}),
+            patch.object(c_framework, "prepare_generated") as prepare,
+        ):
+            with self.assertRaisesRegex(ValueError, "stale native inputs"):
+                c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
+            self.assertFalse((task / "install").exists())
+            evidence = c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
+            prepare.assert_called_with(root, product="fixture", verify=True)
+        self.assertEqual(build.verify.call_count, 2)
+        self.assertEqual(evidence["runtimeOutput"], "fixture passed")
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")
     def test_c_rejects_selected_symlinks_outside_their_declared_roots(self):

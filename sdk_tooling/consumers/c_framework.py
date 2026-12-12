@@ -6,10 +6,11 @@ import re
 import shutil
 from pathlib import Path
 
-from ..artifacts import files, hashes
+from ..artifacts import build_lock, files, hashes
 from ..c_compiler import compile_c
 from ..c_headers import bundled_macos_declarations, prepare_generated
-from ..manifest import NATIVE_SECTION_INPUT, native_section_sha256
+from ..manifest import NATIVE_SECTION_INPUT, native_section_sha256, read_section
+from ..xcframework import xcframeworks
 from .workspace import _environment, _git, _run, escaping_symlink
 
 _C_FIXTURE = "fixtures/consumers/c/main.c"
@@ -129,6 +130,18 @@ def _clang_dependencies(text, client):
     ]
 
 
+def _stage_generated_c(root, work, framework, receipt):
+    if read_section(root, "native", required=False) is not None:
+        for name, product in xcframeworks(root).items():
+            bundle = product.artifact / "macos-arm64_x86_64" / (product.module + ".framework")
+            if receipt == product.receipt and root / framework == bundle:
+                with build_lock(root / ".native-build"):
+                    prepare_generated(root, product=name, verify=True)
+                    product.verify()
+                    return _stage_c(root, work, framework, receipt)
+    raise ValueError("The C receipt must be tracked or match a generated SDK product")
+
+
 def _run_c(
     root,
     work,
@@ -142,20 +155,20 @@ def _run_c(
 ):
     receipt = _c_file(root, c_receipt, ".json", directory="Artifacts")
     fixture = _c_file(root, c_fixture, ".c")
-    paths = sorted(
-        {
-            Path(c_receipt).as_posix(),
-            Path(c_fixture).as_posix(),
-            receipt.relative_to(root).as_posix(),
-            fixture.relative_to(root).as_posix(),
-        }
-    )
-    tracked = _git(root, "--literal-pathspecs", "ls-files", "-z", "--", *paths)
-    if sorted(tracked.split("\0")) != ["", *paths]:
-        raise ValueError("The C fixture and receipt must be tracked in the SDK")
+    fixture_paths = {Path(c_fixture).as_posix(), fixture.relative_to(root).as_posix()}
+    receipt_paths = {Path(c_receipt).as_posix(), receipt.relative_to(root).as_posix()}
+    paths = sorted(fixture_paths | receipt_paths)
+    tracked = set(_git(root, "--literal-pathspecs", "ls-files", "-z", "--", *paths).split("\0"))
+    if not fixture_paths <= tracked:
+        raise ValueError("The C fixture must be tracked in the SDK")
+    if receipt_paths <= tracked:
+        install, installed, minimum_macos = _stage_c(root, work, framework, receipt)
+    elif len(receipt_paths) == 1:
+        install, installed, minimum_macos = _stage_generated_c(root, work, framework, receipt)
+    else:
+        raise ValueError("The C receipt and its alias must be tracked in the SDK")
     run = runner or _run
     env = _environment(work)
-    install, installed, minimum_macos = _stage_c(root, work, framework, receipt)
     client = work / "client"
     client.mkdir()
     shutil.copy2(fixture, client / "main.c")
