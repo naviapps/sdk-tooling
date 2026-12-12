@@ -727,6 +727,36 @@ class DistributionTests(unittest.TestCase):
                         ],
                     )
 
+    def test_distributor_reuses_the_framework_prepared_by_the_source_plan(self):
+        with tempfile.TemporaryDirectory() as disposable:
+            root = Path(disposable).resolve()
+            runner = root / "tooling/ci/run_sdk_tooling.py"
+            runner.parent.mkdir(parents=True)
+            runner.touch()
+            plan = {"macos": [["sdk-tooling", "xcframework", "--ensure"]]}
+            execute = DISPATCH["execute"]
+            cli = (sys.executable, "-I", "-B", str(runner))
+            output = root / "archive"
+            revision = "a" * 40
+            with patch.dict(execute.__globals__) as globals_:
+                run = globals_["run"] = Mock(side_effect=[json.dumps(plan), None, None])
+                execute(
+                    root,
+                    "macos",
+                    plan,
+                    {"GITHUB_SHA": revision},
+                    runner.parent.parent,
+                    xcframework_output=output,
+                )
+            self.assertEqual(
+                [call.args[2:] for call in run.call_args_list],
+                [
+                    (*cli, "distribution", "plan"),
+                    (*cli, "distribution", "check", "--platform", "macos"),
+                    (*cli, "xcframework-archive", "--output", str(output), "--revision", revision),
+                ],
+            )
+
     def test_sdk_child_identity_replaces_workflow_sha_without_credentials(self):
         environment = {
             "NAVI_CI_SOURCE_COMMIT": "a" * 40,

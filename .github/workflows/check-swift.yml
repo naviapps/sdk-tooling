@@ -10,6 +10,10 @@ on:
         description: Make target for the SDK's source checks and any additional preparation.
         type: string
         default: check-source
+      prepare-native:
+        description: Build the SDK's local framework before Swift checks.
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -26,7 +30,7 @@ jobs:
             runner: xcode-27
             xcode: /Applications/Xcode_27.2.app/Contents/Developer
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.macos == inputs.source-macos && 65 || 20 }}
+    timeout-minutes: ${{ (matrix.macos == inputs.source-macos || inputs.prepare-native) && 65 || 20 }}
     env:
       DEVELOPER_DIR: ${{ matrix.xcode }}
       GIT_TERMINAL_PROMPT: "0"
@@ -45,10 +49,7 @@ jobs:
           esac
           sw_vers
           xcrun swift --version
-      - name: Test Swift SDK
-        run: make test
       - name: Install SDK tools
-        if: ${{ !cancelled() && steps.swift-toolchain.outcome == 'success' && (success() || matrix.macos == inputs.source-macos) }}
         id: tools
         uses: jdx/mise-action@v5.3.0
         with:
@@ -56,19 +57,29 @@ jobs:
           cache: ${{ matrix.macos == inputs.source-macos }}
           cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           cache_key: "{{default}}-${{ matrix.macos }}-${{ matrix.xcode }}-${{ hashFiles('rust-toolchain.toml', 'global.json') }}"
-          install_args: ${{ matrix.macos != inputs.source-macos && 'uv python' || '' }}
+          install_args: ${{ !inputs.prepare-native && matrix.macos != inputs.source-macos && 'uv python' || '' }}
           add_shims_to_path: false
+      - name: Prepare local native framework
+        if: inputs.prepare-native
+        id: native
+        run: |
+          mise exec -- rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          mise exec -- cargo fetch --locked
+          mise exec -- make prepare-native
+      - name: Test Swift SDK
+        run: make test
       - name: Test standalone Swift consumer
         env:
           MISE_AUTO_INSTALL: "false"
         run: mise exec -- make test-consumer
       - name: Check SDK source and bindings
-        if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.macos == inputs.source-macos }}
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && (!inputs.prepare-native || steps.native.outcome == 'success') && matrix.macos == inputs.source-macos }}
         env:
           DOTNET_CLI_TELEMETRY_OPTOUT: "1"
           SOURCE_TARGET: ${{ inputs.source-target }}
+          PREPARE_NATIVE: ${{ inputs.prepare-native }}
         run: |
-          if [ -f Cargo.toml ]; then
+          if [ "$PREPARE_NATIVE" = false ] && [ -f Cargo.toml ]; then
             mise exec -- cargo fetch --locked
           fi
           mise exec -- make -- "$SOURCE_TARGET"

@@ -14,6 +14,10 @@ on:
         description: Make target for source and binding checks.
         type: string
         default: check-source
+      prepare-native:
+        description: Build the SDK's local framework before Swift checks.
+        type: boolean
+        default: false
       windows:
         description: Windows x64 check mode (off, rust, bindings, or managed).
         type: string
@@ -42,6 +46,7 @@ jobs:
     with:
       source-macos: ${{ inputs.source-macos }}
       source-target: ${{ inputs.source-target }}
+      prepare-native: ${{ inputs.prepare-native }}
 
   windows:
     name: ${{ inputs.windows == 'rust' && 'Test Rust' || 'Test Rust and .NET' }}

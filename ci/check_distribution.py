@@ -206,21 +206,22 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
     if xcframework_output is None:
         return
 
-    # Installed Rust and C fixture checks above require the exact committed
-    # source tree. Rebuild only after those checks finish in the CI checkout.
-    run(
-        source,
-        env,
-        *prefix,
-        "rustup",
-        "target",
-        "add",
-        "aarch64-apple-darwin",
-        "x86_64-apple-darwin",
-    )
-    if ["cargo", "fetch", "--locked"] not in plan[platform]:
-        run(source, env, *prefix, "cargo", "fetch", "--locked")
-    run(source, env, *prefix, *sdk_cli, "xcframework")
+    if ["sdk-tooling", "xcframework", "--ensure"] not in plan[platform]:
+        # With tracked artifacts, installed consumers require the pristine
+        # source tree. Rebuild after those checks.
+        run(
+            source,
+            env,
+            *prefix,
+            "rustup",
+            "target",
+            "add",
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+        )
+        if ["cargo", "fetch", "--locked"] not in plan[platform]:
+            run(source, env, *prefix, "cargo", "fetch", "--locked")
+        run(source, env, *prefix, *sdk_cli, "xcframework")
     if (source / "Package.swift").is_file():
         run(source, env, *prefix, "make", "test")
         run(source, env, *prefix, *sdk_cli, "swift-consumer", "--distribution")

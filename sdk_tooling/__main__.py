@@ -16,8 +16,27 @@ def _xcframework(args, *, root):
     for product in products:
         if args.verify:
             product.verify()
-        else:
-            product.build()
+            continue
+        if args.ensure:
+            if any(
+                path.is_symlink()
+                for path in (product.artifact.parent, product.artifact, product.receipt)
+            ):
+                raise ValueError("XCFramework and receipt must use ordinary local paths")
+            try:
+                product.verify()
+            except (
+                AttributeError,
+                FileNotFoundError,
+                KeyError,
+                TypeError,
+                ValueError,
+                subprocess.CalledProcessError,
+            ) as error:
+                print(f"Rebuilding {product.module}: {error}", file=sys.stderr)
+            else:
+                continue
+        product.build()
     return 0
 
 
@@ -79,7 +98,9 @@ def main(argv=None):
     )
     command.add_argument("root", nargs="?", type=Path)
     command.add_argument("--product", help="Select a declared native product")
-    command.add_argument("--verify", action="store_true")
+    mode = command.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true")
+    mode.add_argument("--ensure", action="store_true", help="Reuse verified local frameworks")
     command.set_defaults(handler=_xcframework)
     command = commands.add_parser(
         "xcframework-archive", help="Archive verified XCFrameworks and native build receipts"

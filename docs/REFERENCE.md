@@ -216,8 +216,10 @@ package filename first, followed by any dependency filenames on separate lines.
 Local and hosted checks require distinct `.nupkg` filenames usable on every
 supported platform. Use `sdk-tooling nuget-consumer PACKAGE.nupkg` from the SDK
 root to exercise its configured consumer.
-For native frameworks, use `sdk-tooling xcframework` to build or `sdk-tooling
-xcframework-archive --output PATH` to archive verified results.
+For native frameworks, use `sdk-tooling xcframework` to build,
+`sdk-tooling xcframework --ensure` to reuse verified local frameworks or build
+them when needed, and `sdk-tooling xcframework-archive --output PATH` to archive
+the results.
 
 For example, after checkout and toolchain setup, a GitHub Actions job can invoke
 the same host check. Set `SDK_TOOLING_REVISION` to a reviewed full commit SHA:
@@ -277,6 +279,14 @@ regenerates the XCFrameworks, and runs the Swift tests and standalone SwiftPM
 consumer against the regenerated binaries. It uploads
 [framework ZIPs and receipts](#archive-regenerated-xcframeworks). SwiftPM path
 targets still load their artifacts from the SDK checkout.
+
+For a source-only SDK, include `["sdk-tooling", "xcframework", "--ensure"]`
+in the macOS plan after installing both Darwin Rust targets and fetching locked
+dependencies. Later binding checks use that build. The hosted workflow reuses it
+for the standalone Swift check and verifies it again when archiving.
+Set `prepare-native: true` in the SDK source workflow and provide a
+`make prepare-native` target so both Swift toolchains build the local framework
+before resolving the package.
 
 When a plan builds separate Windows NuGet packages, it can export the accepted
 packages and receipts. Download them from the successful run with

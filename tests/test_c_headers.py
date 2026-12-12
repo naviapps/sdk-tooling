@@ -208,6 +208,30 @@ class CHeaderTests(unittest.TestCase):
         self.assertEqual((crate / "include/windows/alpha_windows.h").read_bytes(), windows)
         self.assertEqual(installed.read_bytes(), portable)
 
+    def test_xcframework_ensure_reuses_only_verified_outputs(self):
+        with patch("sdk_tooling.xcframework.xcframework") as select:
+            product = select.return_value
+            product.module = "CAlpha"
+            product.artifact = self.root / "Artifacts/CAlpha.xcframework"
+            product.receipt = self.root / "Artifacts/native-build.json"
+            with (
+                patch.object(
+                    product, "verify", side_effect=[FileNotFoundError(), None, ValueError("stale")]
+                ) as verify,
+                patch.object(product, "build") as build,
+            ):
+                command = ["xcframework", "--ensure", "--product", "alpha"]
+                self.assertEqual(main(command), 0)
+                self.assertEqual(main(command), 0)
+                self.assertEqual(main(command), 0)
+            self.assertEqual(verify.call_count, 3)
+            self.assertEqual(build.call_count, 2)
+
+            product.artifact.parent.mkdir()
+            product.receipt.symlink_to(self.root / "outside.json")
+            with self.assertRaisesRegex(ValueError, "ordinary local paths"):
+                main(command)
+
     def test_late_generator_failure_preserves_all_existing_outputs(self):
         self.write("crates/ffi/cbindgen.toml", b'language = "C"\n[parse]\nparse_deps = true\n')
         header = self.write("crates/ffi/include/alpha.h", b"old header\n")
