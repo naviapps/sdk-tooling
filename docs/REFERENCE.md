@@ -596,10 +596,9 @@ Set `DOTNET_BIN` to the absolute path of the x64 .NET executable when it is
 outside `PATH`. The launcher disposes of its temporary outputs after the check.
 An existing VM Runner job can retain evidence in its `VM_RUNNER_ARTIFACTS_DIR`.
 
-The launcher provisions the pinned cbindgen and generates opted-in headers
-before starting the driver. If the driver already generates them, write
-`sdk-tooling windows --driver-prepares-headers` before the script or `-m` module.
-The launcher still provisions cbindgen.
+The launcher makes the pinned cbindgen available on `PATH` for SDKs that
+generate C headers. The acceptance driver prepares its headers with its chosen
+target environment before building or checking the native artifacts.
 
 ### NuGet package publication
 

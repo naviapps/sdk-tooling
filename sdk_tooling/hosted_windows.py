@@ -99,7 +99,7 @@ def prepare_cbindgen_cache(temp, version, rust, *, warm):
         raise ValueError("Cached cbindgen version differs from the SDK pin")
 
 
-def run(sdk_root, command, *, prepare_headers=True):
+def run(sdk_root, command):
     if sys.platform != "win32":
         raise SystemExit("Windows SDK acceptance requires Windows.")
     if not command:
@@ -127,17 +127,10 @@ def run(sdk_root, command, *, prepare_headers=True):
         vm_environment.set_value(
             env, vm_environment.Variable.ARTIFACTS_DIR, artifacts or work / "sdk-acceptance"
         )
-        _run_acceptance(
-            sdk_root,
-            invocation,
-            env,
-            work,
-            prepare_headers=prepare_headers,
-            use_cache=hosted and cache_requested,
-        )
+        _run_acceptance(sdk_root, invocation, env, work, use_cache=hosted and cache_requested)
 
 
-def _run_acceptance(sdk_root, invocation, env, temp, *, prepare_headers, use_cache):
+def _run_acceptance(sdk_root, invocation, env, temp, *, use_cache):
     if not c_headers.has_generated_products(sdk_root):
         subprocess.run(invocation, cwd=sdk_root, env=env, check=True)
         return
@@ -155,6 +148,4 @@ def _run_acceptance(sdk_root, invocation, env, temp, *, prepare_headers, use_cac
         if not cbindgen.is_file() or cbindgen.resolve() != cbindgen:
             raise ValueError("Expected the pinned cbindgen executable")
         env = dict(env, PATH=os.pathsep.join(filter(None, (str(cbindgen.parent), env.get("PATH")))))
-        if prepare_headers:
-            c_headers.prepare_generated(sdk_root, env=env)
         subprocess.run(invocation, cwd=sdk_root, env=env, check=True)

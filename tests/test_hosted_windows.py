@@ -92,7 +92,7 @@ class HostedWindowsTests(unittest.TestCase):
         self.assertEqual(paths[1], retained)
         self.assertTrue(retained.is_dir())
 
-    def test_generated_headers_use_the_sdk_pin_before_windows_acceptance(self):
+    def test_installs_the_pinned_generator_for_the_driver(self):
         root = self.root
         sdk = root / "SDK"
         sdk.mkdir()
@@ -129,27 +129,22 @@ class HostedWindowsTests(unittest.TestCase):
                 events.append(("install", installation))
             else:
                 self.assertEqual(argv, adapters.python_command(sdk, *command))
+                self.assertEqual(env["DOTNET_BIN"], dotnet)
                 events.append(("acceptance", env["PATH"]))
-
-        def prepare(checkout, *, env):
-            self.assertEqual(checkout, sdk)
-            self.assertEqual(env["DOTNET_BIN"], dotnet)
-            events.append(("prepare", env["PATH"]))
 
         with (
             patch.dict(os.environ, environment, clear=True),
             patch.object(hosted_windows.shutil, "which", return_value=dotnet),
             patch.object(hosted_windows.c_headers, "has_generated_products", return_value=True),
-            patch.object(hosted_windows.c_headers, "prepare_generated", side_effect=prepare),
+            patch.object(hosted_windows.c_headers, "prepare_generated") as generated,
             patch.object(hosted_windows.subprocess, "run", side_effect=run),
         ):
             hosted_windows.run(sdk, command)
 
         installation = events[0][1]
         path = os.pathsep.join((str(installation / "bin"), environment["PATH"]))
-        self.assertEqual(
-            events, [("install", installation), ("prepare", path), ("acceptance", path)]
-        )
+        self.assertEqual(events, [("install", installation), ("acceptance", path)])
+        generated.assert_not_called()
         self.assertFalse(installation.exists())
 
     def test_generated_headers_require_an_exact_cbindgen_pin(self):
@@ -212,7 +207,7 @@ class HostedWindowsTests(unittest.TestCase):
                     self.assertEqual(version.call_args.args[0], [binary, "--version"])
                     self.assertEqual(command.call_count, 0 if warm else 2)
 
-    def test_driver_gets_the_cached_generator_without_preparing_headers_twice(self):
+    def test_existing_sdk_plans_can_pass_the_old_flag(self):
         root = self.root
         sdk = root / "SDK"
         sdk.mkdir()

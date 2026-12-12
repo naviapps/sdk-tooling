@@ -110,5 +110,5 @@ jobs:
         run: rustup install --no-self-update
       - name: Verify the x64 packages and publish the Native AOT consumer
         run: >-
-          python -I -B ../tooling/ci/run_sdk_tooling.py windows --driver-prepares-headers
+          python -I -B ../tooling/ci/run_sdk_tooling.py windows
           -m distribution.verify_windows --native-aot
