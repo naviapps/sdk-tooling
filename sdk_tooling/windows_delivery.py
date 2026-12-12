@@ -69,9 +69,7 @@ class X64Acceptance:
         verified, receipt = windows.verify_artifact(native, "x64", environment=self.env)
         if verified != built or receipt.get("toolchain") != self.toolchain:
             raise ValueError("Windows x64 library differs from the selected host build")
-        library, import_library = stage_verified_library(
-            native, built, candidate, receipt, artifacts
-        )
+        library, import_library = stage_verified_library(native, built, candidate, receipt)
         return library, import_library, receipt
 
     def run_c(self, source, *, include_directory, import_library):
@@ -98,13 +96,10 @@ def stage_verified_library(native, built, candidate, receipt, tooling=artifacts)
     expected = {name: receipt["outputs"][name] for name in (dll, dll + ".lib")}
     if any(not isinstance(digest, str) for digest in expected.values()):
         raise ValueError("Staged DLL or import library differs from its verified receipt")
-    staged = tuple(
+    return tuple(
         tooling.stage_native(built / name, candidate / name, expected_sha256=digest)
         for name, digest in expected.items()
     )
-    if tooling.hashes(staged, candidate) != expected:
-        raise ValueError("Staged DLL or import library differs from its verified receipt")
-    return staged
 
 
 def acceptance_source(root, *, match_actions=False, environment=None):
