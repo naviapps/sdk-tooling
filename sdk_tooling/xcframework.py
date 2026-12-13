@@ -322,7 +322,7 @@ class XcframeworkBuilder(FfiProduct):
 
     def _verify_receipt(self, receipt, *, env=None, inspect_native):
         env = env or os.environ.copy()
-        if receipt.get("schema") != 3 or receipt.get("configuration") != self.configuration:
+        if macos_framework.framework_receipt_configuration(receipt) != self.configuration:
             raise ValueError("Native build contract changed; rebuild with the pinned tooling")
         if receipt.get("toolInputs") != self.tool_inputs() or (
             receipt["inputs"],
@@ -340,8 +340,8 @@ class XcframeworkBuilder(FfiProduct):
             self.package,
             self.library,
         )
-        if receipt["outputs"] != macos_framework.framework_inventory(
-            self.artifact, relative_to=self.root
+        if not macos_framework.framework_outputs_match(
+            receipt, self.artifact, relative_to=self.root
         ):
             raise ValueError("Native artifact differs from its receipt")
         if (
@@ -477,7 +477,7 @@ class XcframeworkBuilder(FfiProduct):
                 env=env,
             )
             record = dict(
-                schema=3,
+                schema=macos_framework.FRAMEWORK_RECEIPT_SCHEMA,
                 configuration=self.configuration,
                 compiler=compiler,
                 deploymentTarget=self.minimum_macos,

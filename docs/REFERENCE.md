@@ -352,6 +352,14 @@ SHA-256 digests of regular files and literal in-bundle symlinks. It checks the
 same member paths and modes as the ZIP writer. The caller owns its input
 provenance, receipt and final publication.
 
+For an SDK producer's receipt, use `verify_framework_snapshot` from the same
+role to check the declared product, required input digests and full bundle
+inventory. It returns the decoded record for `verify_framework_source_snapshot`,
+which hashes the record's tracked inputs and checks that the required source
+paths are present. Supply the paths from the intended revision and pass its
+unpacked checkout as the source root. These checks require no compiler or
+producer execution.
+
 Use `macos_artifacts(root)` from the `manifest` role
 to locate frameworks and receipts in a captured checkout with explicit Cargo
 module declarations. It reads the committed SDK and Cargo manifests without

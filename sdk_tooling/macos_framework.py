@@ -1,6 +1,7 @@
 """Assemble and inspect macOS frameworks from caller-supplied build products."""
 
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -10,6 +11,7 @@ import unicodedata
 from pathlib import Path, PurePosixPath
 
 ARCHITECTURES = {"arm64", "x86_64"}
+FRAMEWORK_RECEIPT_SCHEMA = 3
 
 
 def framework_members(bundle):
@@ -68,6 +70,59 @@ def framework_inventory(bundle, *, relative_to):
             with path.open("rb") as stream:
                 inventory[name] = hashlib.file_digest(stream, "sha256").hexdigest()
     return inventory
+
+
+def framework_receipt_configuration(record):
+    """Return the build configuration from a current producer receipt."""
+    configuration = record.get("configuration") if isinstance(record, dict) else None
+    if isinstance(configuration, dict) and record.get("schema") == FRAMEWORK_RECEIPT_SCHEMA:
+        return configuration
+    return None
+
+
+def framework_outputs_match(record, bundle, *, relative_to):
+    """Compare every file and symlink in the bundle to its recorded digest."""
+    return record.get("outputs") == framework_inventory(bundle, relative_to=relative_to)
+
+
+def verify_framework_snapshot(receipt, bundle, *, relative_to, module, ffi, expected_inputs):
+    """Verify a prepared SDK framework against its receipt and declared source inputs."""
+    record = json.loads(Path(receipt).read_bytes())
+    configuration = framework_receipt_configuration(record)
+    if (
+        configuration is None
+        or configuration.get("module") != module
+        or configuration.get("ffi") != ffi
+        or not framework_outputs_match(record, bundle, relative_to=relative_to)
+    ):
+        raise ValueError("Framework bytes differ from the producer receipt")
+    inputs = record.get("inputs")
+    if not isinstance(inputs, dict) or any(
+        inputs.get(path) != digest for path, digest in expected_inputs.items()
+    ):
+        raise ValueError("Framework source inputs differ from the declared build inputs")
+    return record
+
+
+def verify_framework_source_snapshot(record, *, root, source_paths, tracked_paths):
+    """Check a receipt against the tracked source tree selected by its caller."""
+    root = Path(root)
+    inputs = record.get("inputs")
+    production = record.get("productionSources", [])
+    if (
+        not isinstance(inputs, dict)
+        or not isinstance(production, list)
+        or not all(isinstance(name, str) for name in production)
+    ):
+        raise ValueError("Invalid framework source inputs in the producer receipt")
+    tracked_inputs = inputs.keys() & tracked_paths
+    required = {"Cargo.lock", "Cargo.toml", "rust-toolchain.toml", *source_paths, *production}
+    # Generated inputs and the native manifest projection have no tracked path.
+    if not required <= tracked_inputs or any(
+        hashlib.sha256((root / name).read_bytes()).hexdigest() != inputs[name]
+        for name in tracked_inputs
+    ):
+        raise ValueError("Framework source inputs differ from the tracked source tree")
 
 
 def _run(*arguments, env):

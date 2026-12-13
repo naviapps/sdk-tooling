@@ -130,6 +130,53 @@ class NativeInputsTests(unittest.TestCase):
         ):
             self.builder.verify(inspect_native=False)
 
+    def test_offline_snapshot_binds_bundle_declarations_and_tracked_sources(self):
+        accepted = self.accept([])
+        manifest = "crates/ffi/Cargo.toml"
+        generated_header = "crates/ffi/include/fixture.h"
+        tracked = accepted["inputs"].keys() - {"sdk-tooling.toml#native", generated_header}
+        (self.root / generated_header).unlink()
+
+        def read_snapshot():
+            return macos_framework.verify_framework_snapshot(
+                self.builder.receipt,
+                self.builder.artifact,
+                relative_to=self.root,
+                module=self.builder.module,
+                ffi="crates/ffi",
+                expected_inputs={manifest: accepted["inputs"][manifest]},
+            )
+
+        def verify_sources(record):
+            macos_framework.verify_framework_source_snapshot(
+                record,
+                root=self.root,
+                source_paths=("crates/ffi/src/lib.rs",),
+                tracked_paths=tracked,
+            )
+
+        with patch.object(subprocess, "run", side_effect=AssertionError("Unexpected tool call")):
+            self.assertEqual(read_snapshot(), accepted)
+            verify_sources(accepted)
+            for modification, diagnostic in (
+                ({"schema": 2}, "Framework bytes differ"),
+                (
+                    {"configuration": {"module": "CFixture", "ffi": "other"}},
+                    "Framework bytes differ",
+                ),
+                ({"outputs": {}}, "Framework bytes differ"),
+                ({"inputs": {}}, "Framework source inputs differ"),
+            ):
+                with self.subTest(modification=modification):
+                    self.builder.receipt.write_text(json.dumps(accepted | modification))
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        read_snapshot()
+            with self.assertRaisesRegex(ValueError, "Framework source inputs differ"):
+                verify_sources(accepted | {"productionSources": ["crates/missing.rs"]})
+            self.write("crates/core/src/lib.rs", "pub fn changed() {}")
+            with self.assertRaisesRegex(ValueError, "Framework source inputs differ"):
+                verify_sources(accepted)
+
     def verify_without_tools(self, builder=None):
         with (
             patch("sdk_tooling.ffi.CargoDependencies") as cargo,
