@@ -720,10 +720,6 @@ an optional `fixture` path that defaults to `fixtures/consumers/swift`. Include
 every required target path, native artifact, resource and retained notice in
 `inputs`. The fixture's `Package.swift` selects products from the staged SDK at
 `../sdk`. The fixture owns its platform requirements and API assertions.
-When `inputs` includes `Artifacts`, the check sets
-`SDK_TOOLING_LOCAL_FRAMEWORKS=1` in its isolated environment. SDK manifests can
-read this setting via `Context.environment` to select the staged XCFrameworks.
-Omit `Artifacts` to exercise the manifest's default binary URLs.
 
 ```toml
 [checks.swift]
