@@ -21,7 +21,7 @@ from sdk_tooling.cargo import (
     CargoDependencies,
     registry_notice_files,
     retain_runtime_notices,
-    runtime_notices,
+    runtime_notice_files,
 )
 from sdk_tooling.ffi import FfiProduct
 from tests.filesystem_fixtures import symlink_or_skip
@@ -319,10 +319,9 @@ class CargoTests(unittest.TestCase):
         product = FfiProduct(
             self.root, symbol_prefix="sample_", notice_packages=("sample-ffi", "other-ffi")
         )
-        with patch("sdk_tooling.ffi.runtime_notices"):
-            dependencies, notices = product.prepare_dependencies(
-                self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
-            )
+        dependencies, notices = product.prepare_dependencies(
+            self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
+        )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
         self.assertIn("other-only-1.2.3", notices.registry_notices())
         self.assertFalse((self.root / "ThirdParty").exists())
@@ -875,23 +874,9 @@ class CargoTests(unittest.TestCase):
             dependencies.registry_notices()
         self.assertFalse((self.root / "ThirdParty").exists())
 
-    def test_runtime_notice_validation_is_explicit_and_does_not_invent_missing_copies(self):
+    def test_runtime_notice_requires_retained_upstream_provenance(self):
         with self.assertRaisesRegex(RuntimeError, "Missing retained Rust provenance"):
-            runtime_notices(self.root, self.env)
-        rust = self.root / "ThirdParty/Rust"
-        rust.mkdir(parents=True)
-        files = {}
-        for name in ("LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT", "COPYRIGHT-library.html"):
-            data = ("Pinned installed compiler notice " + name).encode()
-            (rust / name).write_bytes(data)
-            files[name] = {"bytes": len(data), "sha256": sha(data)}
-        (rust / "provenance.json").write_text(json.dumps({"version": "1.99.1", "files": files}))
-        self.assertEqual(
-            runtime_notices(self.root, self.env), {"version": "1.99.1", "files": files}
-        )
-        (rust / "LICENSE-MIT").write_text("changed")
-        with self.assertRaisesRegex(RuntimeError, "differs from retained provenance"):
-            runtime_notices(self.root, self.env)
+            runtime_notice_files(self.root, self.env)
         self.assertEqual(self.calls, [])
 
     def test_command_failures_report_only_the_operation_and_safe_classification(self):
@@ -972,6 +957,10 @@ class RuntimeRetentionTests(unittest.TestCase):
         (self.source / "git-commit-hash").write_text(self.revision + "\n")
         for name, data in self.files.items():
             (self.source / name).write_bytes(data)
+        self.sysroot = self.base / "compiler-sysroot"
+        self.compiler_notice = self.sysroot / "share/doc/rust/COPYRIGHT-library.html"
+        self.compiler_notice.parent.mkdir(parents=True)
+        self.compiler_notice.write_bytes(self.files["COPYRIGHT-library.html"])
         self.commands = patch(
             "sdk_tooling.cargo.subprocess.check_output",
             side_effect=AssertionError("Unexpected native command"),
@@ -984,21 +973,42 @@ class RuntimeRetentionTests(unittest.TestCase):
             self.root, self.env, self.source if source is None else source
         )
 
+    def install_compiler_fixture(self, *, release="1.99.1", revision=None, sysroot=None):
+        compiler = str(self.base / "selected-rustc")
+        revision = revision if revision is not None else self.revision
+        sysroot = sysroot if sysroot is not None else self.sysroot
+        self.env["RUSTC"] = compiler
+
+        def command(arguments, *, cwd, env, **options):
+            self.assertEqual(cwd, self.root)
+            self.assertEqual(arguments[0], compiler)
+            self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            self.assertIn("timeout", options)
+            if arguments[1:] == ["--version", "--verbose"]:
+                return (
+                    f"rustc {release} fixture\r\nrelease: {release}\r\ncommit-hash: {revision}\r\n"
+                ).encode()
+            self.assertEqual(arguments[1:], ["--print", "sysroot"])
+            return (str(sysroot) + "\r\n").encode()
+
+        self.command.side_effect = command
+
     def test_scoped_runtime_retention_and_verification_preserve_other_owners(self):
         self.retain()
         original = self.tree()
         relative = "ThirdParty/HostCore"
-        retained = retain_runtime_notices(
-            self.root, self.env, self.source, notice_directory=relative
-        )
+        retain_runtime_notices(self.root, self.env, self.source, notice_directory=relative)
+        self.install_compiler_fixture()
+        manifest = self.root / relative / "Rust/provenance.json"
         self.assertEqual(
-            runtime_notices(self.root, {}, notice_directory=relative),
-            {"version": "1.99.1", "files": retained["files"]},
+            runtime_notice_files(self.root, self.env, notice_directory=relative),
+            self.files | {"provenance.json": manifest.read_bytes()},
         )
         self.assertEqual(self.tree(), original)
         (self.root / relative / "Rust/LICENSE-MIT").write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "differs"):
-            runtime_notices(self.root, {}, notice_directory=relative)
+            runtime_notice_files(self.root, self.env, notice_directory=relative)
 
     def test_cli_retains_rust_notices_for_the_selected_product(self):
         (self.root / "sdk-tooling.toml").write_text(
@@ -1021,9 +1031,13 @@ class RuntimeRetentionTests(unittest.TestCase):
             cwd=self.root,
             check=True,
         )
-        result = runtime_notices(self.root, {}, notice_directory="legal/External")
+        retained = self.root / "legal/External/Rust"
+        result = json.loads((retained / "provenance.json").read_bytes())
         self.assertEqual(result["version"], "1.99.1")
-        self.assertEqual(result["files"]["LICENSE-MIT"]["sha256"], sha(self.files["LICENSE-MIT"]))
+        self.assertEqual(
+            sorted(path.name for path in retained.iterdir()),
+            ["COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT", "provenance.json"],
+        )
         self.assertFalse(self.destination.exists())
 
     def tree(self):
@@ -1049,15 +1063,18 @@ class RuntimeRetentionTests(unittest.TestCase):
         (self.source / "provenance.json").write_text(json.dumps(manifest))
         return manifest
 
-    def test_explicit_public_tree_retains_four_exact_files_and_portable_provenance(self):
+    def test_explicit_public_tree_retains_three_originals_and_pins_four_exact_files(self):
         result = self.retain()
         self.assertEqual(result["version"], "1.99.1")
         self.assertEqual(result["provenance"]["kind"], "public-release-tree")
         self.assertEqual(result["provenance"]["revision"], self.revision)
         self.assertEqual(result["provenance"]["sourceFiles"], {name: name for name in self.files})
         self.assertEqual(json.loads((self.destination / "provenance.json").read_text()), result)
-        for name, data in self.files.items():
-            self.assertEqual((self.destination / name).read_bytes(), data)
+        for name in ("COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT"):
+            self.assertEqual((self.destination / name).read_bytes(), self.files[name])
+        html = "COPYRIGHT-library.html"
+        self.assertFalse((self.destination / html).exists())
+        self.assertEqual(result["files"][html]["sha256"], sha(self.files[html]))
         self.assertNotIn(str(self.base), json.dumps(result))
         self.command.assert_not_called()
 
@@ -1110,15 +1127,64 @@ class RuntimeRetentionTests(unittest.TestCase):
         self.command.assert_not_called()
 
     def test_valid_retained_notices_need_no_rust_source_docs_or_working_compiler(self):
-        self.retain()
+        manifest = self.retain()
         before = self.tree()
         result = retain_runtime_notices(self.root, {"RUSTC": "/missing/rustc"})
         self.assertEqual(result["provenance"]["kind"], "retained-manifest")
-        self.assertEqual(
-            runtime_notices(self.root, {}), {"version": result["version"], "files": result["files"]}
-        )
+        self.assertEqual(result["version"], manifest["version"])
+        self.assertEqual(result["files"], manifest["files"])
         self.assertEqual(before, self.tree())
         self.command.assert_not_called()
+
+    def test_runtime_notice_files_read_the_exact_compiler_original_without_source_writes(self):
+        self.retain()
+        before = self.tree()
+        self.install_compiler_fixture()
+        original_env = self.env.copy()
+        self.assertEqual(
+            runtime_notice_files(self.root, self.env),
+            self.files | {"provenance.json": before["provenance.json"]},
+        )
+        self.assertNotIn("COPYRIGHT-library.html", before)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.env, original_env)
+        self.assertEqual(self.command.call_count, 2)
+
+    def test_runtime_notice_files_require_exact_release_commit_and_installed_sysroot(self):
+        self.retain()
+        for options, message in (
+            ({"release": "1.99.0"}, "release and commit"),
+            ({"revision": "b" * 40}, "release and commit"),
+            ({"sysroot": Path("relative")}, "installed absolute sysroot"),
+        ):
+            with self.subTest(options=options):
+                self.install_compiler_fixture(**options)
+                with self.assertRaisesRegex(RuntimeError, message):
+                    runtime_notice_files(self.root, self.env)
+
+    def test_runtime_notice_files_never_use_a_checkout_html_fallback(self):
+        self.retain()
+        html = "COPYRIGHT-library.html"
+        (self.destination / html).write_bytes(self.files[html])
+        self.install_compiler_fixture()
+        for data in (b"corrupt compiler HTML", None):
+            with self.subTest(data=data):
+                if data is None:
+                    self.compiler_notice.unlink()
+                    message = "regular file"
+                else:
+                    self.compiler_notice.write_bytes(data)
+                    message = "differs from retained provenance"
+                with self.assertRaisesRegex(RuntimeError, message):
+                    runtime_notice_files(self.root, self.env)
+
+    def test_runtime_notice_files_reject_sysroot_links_with_matching_bytes(self):
+        self.retain()
+        self.install_compiler_fixture()
+        self.compiler_notice.unlink()
+        symlink_or_skip(self, self.compiler_notice, self.source / "COPYRIGHT-library.html")
+        with self.assertRaisesRegex(RuntimeError, "escapes its installed sysroot"):
+            runtime_notice_files(self.root, self.env)
 
     def test_explicit_mismatching_source_cannot_silently_upgrade_existing_copy(self):
         self.retain()

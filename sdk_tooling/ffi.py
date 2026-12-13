@@ -13,7 +13,7 @@ from .cargo import (
     CargoDependencies,
     notice_root,
     registry_notice_files,
-    runtime_notices,
+    runtime_notice_files,
 )
 from .manifest import MANIFEST, NATIVE_SECTION_INPUT, native_section_sha256
 
@@ -195,21 +195,29 @@ class FfiProduct:
             inputs[NATIVE_SECTION_INPUT] = native_section_sha256(self.root)
         return inputs
 
-    def capture_notices(self, graph):
+    def capture_notices(self, graph, env):
         """Freeze source originals and the selected registry notices for distribution."""
         relative = self.notice_root.relative_to(self.root).as_posix()
         generated = registry_notice_files(graph.registry_notices(notice_directory=relative))
         reserved = {PurePosixPath(name).parts[0].casefold() for name in generated}
-        originals = {}
+        originals = {
+            f"{relative}/Rust/{name}": data
+            for name, data in runtime_notice_files(
+                self.root, env, notice_directory=relative
+            ).items()
+        }
         for path in files(self.notice_root):
             if path.name == ".DS_Store":
                 continue
             name = path.relative_to(self.notice_root)
+            label = f"{relative}/{name.as_posix()}"
+            if label in originals:
+                continue
             if name.parts[0].casefold() in reserved:
                 raise ValueError("Move generated Cargo notices out of the source notice directory")
             if path.is_symlink() or not path.is_file():
                 raise ValueError(f"Expected an ordinary notice file: {path}")
-            originals[f"{relative}/{name.as_posix()}"] = path.read_bytes()
+            originals[label] = path.read_bytes()
         license_path = self.root / "LICENSE"
         if license_path.is_symlink():
             raise ValueError("Expected an ordinary SDK LICENSE")
@@ -239,8 +247,6 @@ class FfiProduct:
         )
 
     def prepare_dependencies(self, env, *, targets, windows_target=WINDOWS_X64_TARGET):
-        relative = self.notice_root.relative_to(self.root).as_posix()
-        runtime_notices(self.root, env, notice_directory=relative)
         select = CargoDependencies.resolver(self.root, env)
         return (
             select([self.package], targets),

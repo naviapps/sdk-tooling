@@ -469,7 +469,7 @@ def build_library(
             env, targets=[target], windows_target=target
         )
         dependencies = graph.configure_remaps(env)
-        notices = builder.capture_notices(notice_graph)
+        notices = builder.capture_notices(notice_graph, env)
         library = Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
         units = compile_units(
             graph=graph,
@@ -545,7 +545,7 @@ def build_library(
             if (
                 inputs_for() != inputs
                 or builder.dependency_provenance(env, targets=[target]) != dependencies
-                or builder.capture_notices(notice_graph) != notices
+                or builder.capture_notices(notice_graph, env) != notices
             ):
                 raise ValueError(
                     "Native sources, dependencies or notices changed during Windows staging"

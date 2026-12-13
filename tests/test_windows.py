@@ -600,7 +600,8 @@ class WindowsPublicationTests(unittest.TestCase):
 
         self.assertEqual(builder.capture_notices.call_count, 2)
         for call in builder.capture_notices.call_args_list:
-            self.assertEqual(call.args, (notice_graph,))
+            self.assertIs(call.args[0], notice_graph)
+            self.assertEqual(call.args[1]["CARGO_TARGET_DIR"], str(result.parent / "target"))
         self.assertEqual(hashes([root / "LICENSE", *files(root / "ThirdParty")], root), sources)
         notices = builder.capture_notices.return_value
         installed = {

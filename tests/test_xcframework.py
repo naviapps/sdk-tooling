@@ -25,6 +25,12 @@ class NativeInputsTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        self.runtime_notices = self.enterContext(
+            patch(
+                "sdk_tooling.ffi.runtime_notice_files",
+                return_value={"COPYRIGHT-library.html": b"Original compiler notice\r\n"},
+            )
+        )
         self.root = Path(self.temporary.name).resolve()
         sources = {
             "Cargo.toml": '[workspace]\nmembers=["crates/core","crates/ffi"]\n',
@@ -323,7 +329,9 @@ class NativeInputsTests(unittest.TestCase):
         self.assertIn("tools/core-native.py", before)
         self.assertNotIn("ThirdParty/Product/LICENSE", before)
         graph = Mock(registry_notices=lambda **_: {})
-        self.assertNotIn(b"product-only notice", builder.notices(builder.capture_notices(graph)))
+        self.assertNotIn(
+            b"product-only notice", builder.notices(builder.capture_notices(graph, {}))
+        )
         self.write("ThirdParty/Product/LICENSE", "changed product notice")
         self.assertEqual(builder.inputs(self.production, build_script_roots=[]), before)
         self.write("tools/core-native.py", "# changed build policy\n")
@@ -355,12 +363,21 @@ class NativeInputsTests(unittest.TestCase):
         )
 
         graph = Mock(registry_notices=lambda **_: {})
-        notices = product.notices(product.capture_notices(graph))
+        self.runtime_notices.return_value.update(
+            {"provenance.json": b'{"version": "1.99.1"}\n', "LICENSE-MIT": license_bytes}
+        )
+        notices = product.notices(product.capture_notices(graph, {}))
         self.assertNotIn(provenance.encode(), notices)
         self.assertIn(license_bytes, notices)
+        self.assertIn(
+            b"ThirdParty/Core/Rust/COPYRIGHT-library.html =====\nOriginal compiler notice\r\n",
+            notices,
+        )
         self.assertIn(b"ThirdParty/Core/vendor/provenance.json =====\nupstream notice", notices)
         before = product.build_sources()
         self.assertIn(provenance, before)
+        self.assertNotIn("ThirdParty/Core/Rust/COPYRIGHT-library.html", before)
+        self.assertFalse((self.root / "ThirdParty/Core/Rust/COPYRIGHT-library.html").exists())
         self.write(provenance, '{"version": "1.99.2"}\n')
         self.assertNotEqual(product.build_sources(), before)
 

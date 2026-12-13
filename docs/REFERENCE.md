@@ -486,8 +486,12 @@ For a Rust compiler distribution archive, verify the archive checksum first.
 Place its `version`, `git-commit-hash`, `COPYRIGHT`, `LICENSE-APACHE`,
 `LICENSE-MIT` and `COPYRIGHT-library.html` in the selected source directory.
 The library notice is in the archive's `rustc/share/doc/rust` directory.
-Normal native builds validate the retained `ThirdParty/Rust/provenance.json` and
-four notice files without installed Rust documentation or downloading Rust source.
+Keep the three small originals and `ThirdParty/Rust/provenance.json` in the SDK
+checkout. During packaging, the builder reads `COPYRIGHT-library.html` from the
+selected compiler's `share/doc/rust` directory and verifies its version, commit,
+size and SHA-256 against the retained provenance. The `rustc` component provides
+this file in a minimal toolchain. Artifact verification uses the receipt without
+running the compiler or downloading Rust source.
 
 ### Windows builds and inspection
 

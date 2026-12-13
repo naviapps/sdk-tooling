@@ -420,7 +420,7 @@ class XcframeworkBuilder(FfiProduct):
         tool_inputs = self.tool_inputs()
         before = self.build_sources()
         graph, notice_graph = self.prepare_dependencies(env, targets=self.targets)
-        notice_files = self.capture_notices(notice_graph)
+        notice_files = self.capture_notices(notice_graph, env)
         dependencies = graph.configure_remaps(env)
         script_roots = self._build_script_roots(graph.workspace_packages)
         env["CARGO_TARGET_DIR"] = str(self.target_directory)
@@ -505,7 +505,7 @@ class XcframeworkBuilder(FfiProduct):
             )
             receipt = stage / self.receipt.name
             write_json(receipt, record)
-            if self.capture_notices(notice_graph) != notice_files:
+            if self.capture_notices(notice_graph, env) != notice_files:
                 raise ValueError(
                     "Third-party notices changed during build; staged output was not installed"
                 )
