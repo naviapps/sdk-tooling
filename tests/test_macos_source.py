@@ -1,0 +1,163 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from sdk_tooling.macos_source import MacOSSourceCheckout
+
+COMPILER = "1.100.0"
+SELECT = ("rustup", "which", "--toolchain", COMPILER, "rustc")
+PRODUCER = ("mise", "run", "sdk-tooling", "--", "xcframework")
+
+
+class MacOSSourceCheckoutTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / "mise.toml").touch()
+        (self.root / "sdk-tooling.toml").write_text(
+            '[tooling]\nrevision = "' + "a" * 40 + '"\n', encoding="utf-8"
+        )
+        (self.root / "rust-toolchain.toml").write_text(
+            f'[toolchain]\nchannel = "{COMPILER}"\n', encoding="utf-8"
+        )
+        self.compiler = self.root / "toolchain" / "bin" / "rustc"
+        self.compiler.parent.mkdir(parents=True)
+        self.compiler.touch()
+        self.environment = {
+            "PATH": "/tools",
+            "MISE_DISABLE_TOOLS": "node",
+            "MISE_TRUSTED_CONFIG_PATHS": "/trusted",
+            "RUSTUP_TOOLCHAIN": "ambient",
+        }
+        self.commands = []
+        self.command_environment = {}
+        self.return_codes = {}
+
+        def run(command, *, cwd, env, check, **options):
+            self.assertEqual(cwd, self.root)
+            self.commands.append(command)
+            self.command_environment[command] = env.copy()
+            code = self.return_codes.get(command, 0)
+            if check and code:
+                raise subprocess.CalledProcessError(code, command)
+            output = str(self.compiler) + "\n" if command == SELECT and not code else ""
+            return subprocess.CompletedProcess(command, code, stdout=output)
+
+        self.enterContext(patch("sdk_tooling.macos_source.subprocess.run", side_effect=run))
+
+    def checkout(self, **settings):
+        return MacOSSourceCheckout(self.root, environment=self.environment | settings)
+
+    def test_warm_verification_uses_selected_producer_without_installing(self):
+        self.assertTrue(self.checkout().verify())
+        verify = (*PRODUCER, "--verify")
+        self.assertEqual(self.commands, [SELECT, verify])
+        environment = self.command_environment[verify]
+        self.assertEqual(
+            environment["PATH"], os.pathsep.join((str(self.compiler.parent), "/tools"))
+        )
+        self.assertEqual(environment["RUSTUP_TOOLCHAIN"], COMPILER)
+        self.assertEqual(environment["RUSTUP_AUTO_INSTALL"], "0")
+        self.assertEqual(environment["MISE_AUTO_INSTALL"], "0")
+        self.assertEqual(environment["MISE_SKILLS_AUTO_SYNC"], "false")
+        self.assertEqual(environment["MISE_DISABLE_TOOLS"], "node,rust")
+        self.assertEqual(
+            environment["MISE_TRUSTED_CONFIG_PATHS"],
+            os.pathsep.join(("/trusted", str(self.root / "mise.toml"))),
+        )
+
+    def test_producer_failure_is_only_tolerated_when_requested(self):
+        checkout = self.checkout()
+        verify = (*PRODUCER, "--verify")
+        self.return_codes[verify] = 2
+        self.assertFalse(checkout.verify(check=False))
+        with self.assertRaises(subprocess.CalledProcessError):
+            checkout.verify()
+
+    def test_compiler_unavailable_skips_the_producer(self):
+        checkout = self.checkout()
+        self.return_codes[SELECT] = 1
+        self.assertFalse(checkout.verify(check=False))
+        with self.assertRaisesRegex(ValueError, "Rust .* is unavailable"):
+            checkout.verify()
+        self.assertEqual(self.commands, [SELECT, SELECT])
+
+    def test_online_preparation_installs_only_the_needed_tools_and_fetches_the_lock(self):
+        self.checkout().prepare()
+        self.assertEqual(
+            self.commands,
+            [
+                (
+                    "rustup",
+                    "toolchain",
+                    "install",
+                    COMPILER,
+                    "--profile",
+                    "minimal",
+                    "--no-self-update",
+                    "--target",
+                    "aarch64-apple-darwin",
+                    "--target",
+                    "x86_64-apple-darwin",
+                ),
+                SELECT,
+                ("mise", "install", "python", "uv", "cargo:cbindgen"),
+                ("mise", "exec", "--", "cargo", "fetch", "--locked"),
+                (*PRODUCER, "--ensure"),
+            ],
+        )
+
+    def test_offline_preparation_uses_cached_producer_and_dependencies(self):
+        checkout = self.checkout(CARGO_NET_OFFLINE="TRUE", UV_OFFLINE="false")
+        checkout.prepare()
+        ensure = (*PRODUCER, "--ensure")
+        self.assertEqual(self.commands, [SELECT, ensure])
+        self.assertEqual(self.command_environment[ensure]["UV_OFFLINE"], "true")
+        self.return_codes[SELECT] = 1
+        with self.assertRaisesRegex(ValueError, "Rust .* is unavailable"):
+            checkout.prepare()
+        self.assertEqual(self.commands, [SELECT, ensure, SELECT])
+
+    def test_removes_release_credentials_and_python_overrides(self):
+        excluded = {
+            "APP_STORE_CONNECT_API_KEY_PATH",
+            "DEVELOPER_ID_APPLICATION_CERTIFICATE_PATH",
+            "GITHUB_TOKEN",
+            "GIT_ASKPASS",
+            "NOTARY_KEYCHAIN_PROFILE",
+            "PYTHONPATH",
+            "SIGNING_KEYCHAIN_PASSWORD",
+            "SPARKLE_KEYCHAIN_ACCOUNT",
+            "SPARKLE_PRIVATE_KEY_PATH",
+            "SSH_AUTH_SOCK",
+            "UV_PYTHON",
+            "VIRTUAL_ENV",
+        }
+        checkout = self.checkout(CARGO_HOME="/cargo", **dict.fromkeys(excluded, "fixture"))
+        checkout.verify()
+        for environment in self.command_environment.values():
+            self.assertTrue(excluded.isdisjoint(environment))
+            self.assertEqual(environment["CARGO_HOME"], "/cargo")
+
+    def test_requires_unlinked_declarations_and_exact_tool_versions(self):
+        mise = self.root / "mise.toml"
+        mise.unlink()
+        mise.symlink_to("sdk-tooling.toml")
+        with self.assertRaisesRegex(ValueError, "ordinary mise.toml"):
+            self.checkout()
+        mise.unlink()
+        mise.touch()
+        tooling = self.root / "sdk-tooling.toml"
+        good_tooling = tooling.read_text(encoding="utf-8")
+        tooling.write_text('[tooling]\nrevision = "main"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Pin the SDK Tooling revision"):
+            self.checkout()
+        tooling.write_text(good_tooling, encoding="utf-8")
+        (self.root / "rust-toolchain.toml").write_text(
+            '[toolchain]\nchannel = "stable"\n', encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "Pin the exact Rust release"):
+            self.checkout()
+        self.assertEqual(self.commands, [])

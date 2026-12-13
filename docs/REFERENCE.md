@@ -268,6 +268,18 @@ Run `sdk-tooling xcframework` to build or add `--verify` to check the retained
 output. Use `--product <id>` for one declaration. Multi-product SDKs also declare
 their FFI paths, receipt filenames and shared retained notice inputs.
 
+`macos_source.MacOSSourceCheckout` runs the pinned producer of a reviewed SDK
+checkout. A host selects and verifies the checkout before calling it.
+`verify()` uses the installed Rust release and existing tools.
+`prepare()` installs the pinned Rust release with both Darwin targets, installs
+the SDK's Python, uv and cbindgen, fetches locked Cargo dependencies and asks the
+producer to ensure the frameworks. With `CARGO_NET_OFFLINE=true`, it attempts
+the same producer from the existing tools and caches, with uv offline and
+toolchain and tool installation disabled. The host supplies the subprocess
+environment. The helper excludes publication and signing credentials and
+inherited Python overrides. Trust for the checkout's mise config is scoped to
+the subprocesses.
+
 SDK-owned native specifications describe the shared `ffi.FfiProduct`.
 Cargo manifests supply package and library names. For generated bindings,
 `package.metadata.c-bindings.module` supplies the framework's module name.
