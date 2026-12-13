@@ -19,16 +19,13 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from . import runtime_notices
 from .git_context import inspection_environment, repository_environment, source_url
 from .registry_sources import inspect_registry_source, select_notices, selected_packages
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _GENERATED = re.compile(r"[A-Za-z0-9_-]+-[0-9][A-Za-z0-9.+-]*")
 _SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "__pycache__"}
-_RUST_ORIGINALS = ("LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT")
-_RUST_LIBRARY_NOTICE = "COPYRIGHT-library.html"
-_RUNTIME = (*_RUST_ORIGINALS, _RUST_LIBRARY_NOTICE)
-_RUST_REPOSITORY = "https://github.com/rust-lang/rust"
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
 _REGISTRY_UPSTREAM = "RegistryUpstream"
@@ -682,13 +679,6 @@ class CargoDependencies:
         return dict(sorted(result.items()))
 
 
-def _runtime_pin(root):
-    pinned = tomllib.loads(_read(root / "rust-toolchain.toml").decode())["toolchain"]["channel"]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pinned):
-        raise RuntimeError("Rust runtime retention requires an exact pinned release version")
-    return pinned
-
-
 def _runtime_destination(root, notice_directory):
     destination = notice_root(root, notice_directory) / "Rust"
     if destination.is_symlink():
@@ -696,88 +686,23 @@ def _runtime_destination(root, notice_directory):
     return destination
 
 
-def _retained_runtime(destination, pinned):
-    manifest_path = destination / "provenance.json"
-    if not (manifest_path.exists() or manifest_path.is_symlink()):
-        raise RuntimeError(
-            "Missing retained Rust provenance.json; invoke retain_runtime_notices explicitly"
-        )
-    raw = _read(manifest_path)
-    manifest = json.loads(raw)
-    if (
-        not isinstance(manifest, dict)
-        or manifest.get("version") != pinned
-        or not isinstance(manifest.get("files"), dict)
-        or manifest["files"].keys() != set(_RUNTIME)
-    ):
-        raise RuntimeError("Retained Rust runtime provenance differs from the pinned compiler")
-    origin = manifest.get("provenance")
-    if (
-        not isinstance(origin, dict)
-        or origin.get("repository") != _RUST_REPOSITORY
-        or not isinstance(origin.get("revision"), str)
-        or not re.fullmatch(r"[a-f0-9]{40}", origin["revision"])
-    ):
-        raise RuntimeError("Retained Rust runtime provenance requires the full Rust release commit")
-    records = manifest["files"]
-    for record in records.values():
-        if (
-            not isinstance(record, dict)
-            or record.keys() != {"bytes", "sha256"}
-            or type(record["bytes"]) is not int
-            or record["bytes"] < 1
-            or not isinstance(record["sha256"], str)
-            or not _SHA256.fullmatch(record["sha256"])
-        ):
-            raise RuntimeError("Invalid Rust runtime notice provenance record")
-    files = {name: _read(destination / name) for name in _RUST_ORIGINALS}
-    for name, data in files.items():
-        if records[name] != _notice_record(data):
-            raise RuntimeError("Rust runtime notice differs from retained provenance")
-    return manifest, files | {"provenance.json": raw}
-
-
-def _notice_record(data):
-    return {"bytes": len(data), "sha256": _hash(data)}
-
-
-def _compiler_library_notice(root, env, pinned, revision):
-    env = _offline_environment(env)
-    env["RUSTUP_AUTO_INSTALL"] = "0"
-    compiler = env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC") or "rustc"
-    version = (
-        _command([compiler, "--version", "--verbose"], root, env, operation="Rust compiler release")
-        .decode()
-        .splitlines()
-    )
-    if [line for line in version if line.startswith("release: ")] != [f"release: {pinned}"] or [
-        line for line in version if line.startswith("commit-hash: ")
-    ] != [f"commit-hash: {revision}"]:
-        raise RuntimeError("Rust compiler differs from the retained notice release and commit")
-    sysroot = Path(
-        _command([compiler, "--print", "sysroot"], root, env, operation="Rust compiler sysroot")
-        .decode()
-        .strip()
-    )
-    if not sysroot.is_absolute() or not sysroot.is_dir():
-        raise RuntimeError("Rust compiler did not report an installed absolute sysroot")
-    sysroot = sysroot.resolve(strict=True)
-    notice = sysroot / "share/doc/rust" / _RUST_LIBRARY_NOTICE
-    if not notice.resolve().is_relative_to(sysroot):
-        raise RuntimeError("Rust compiler library notice escapes its installed sysroot")
-    return _source_file(notice, sysroot)
+def _runtime_input(reader, *arguments, **options):
+    try:
+        return reader(*arguments, **options)
+    except ValueError as error:
+        raise RuntimeError(str(error)) from None
 
 
 def runtime_notice_files(root: Path, env: dict, *, notice_directory="ThirdParty"):
     """Read verified runtime notice bytes for their logical paths in an artifact."""
     root = Path(root).resolve()
-    pinned = _runtime_pin(root)
+    pinned = _runtime_input(runtime_notices.rust_pin, root)
     destination = _runtime_destination(root, notice_directory)
-    manifest, files = _retained_runtime(destination, pinned)
-    data = _compiler_library_notice(root, env, pinned, manifest["provenance"]["revision"])
-    if manifest["files"][_RUST_LIBRARY_NOTICE] != _notice_record(data):
-        raise RuntimeError("Rust compiler library notice differs from retained provenance")
-    return files | {_RUST_LIBRARY_NOTICE: data}
+    manifest, files = _runtime_input(runtime_notices.read_retained, destination, pinned)
+    data = _runtime_input(
+        runtime_notices.library_notice, root, manifest, pinned, env=_offline_environment(env)
+    )
+    return files | {runtime_notices.LIBRARY_NOTICE: data}
 
 
 def _runtime_source(source, pinned):
@@ -790,7 +715,7 @@ def _runtime_source(source, pinned):
     manifest_path = base / "provenance.json"
     if manifest_path.exists() or manifest_path.is_symlink():
         raw = _read(manifest_path)
-        manifest = json.loads(raw)
+        manifest = json.loads(raw, object_pairs_hook=_distinct_fields)
         origin = manifest.get("provenance", {})
         if manifest.get("version") != pinned:
             raise RuntimeError("Explicit Rust notice source version differs from the SDK pin")
@@ -798,18 +723,18 @@ def _runtime_source(source, pinned):
             origin.get("repository")
             not in (
                 "rust-lang/rust",
-                _RUST_REPOSITORY,
+                runtime_notices.RUST_REPOSITORY,
                 "https://github.com/rust-lang/rust.git",
             )
             or not re.fullmatch(r"[a-f0-9]{40}", origin.get("revision", ""))
-            or set(manifest.get("files", {})) != set(_RUNTIME)
+            or set(manifest.get("files", {})) != set(runtime_notices.RUNTIME_NOTICES)
         ):
             raise RuntimeError(
                 "Explicit Rust notice source lacks public Rust revision/hash provenance"
             )
         proof = {
             "kind": "public-source-manifest",
-            "repository": _RUST_REPOSITORY,
+            "repository": runtime_notices.RUST_REPOSITORY,
             "revision": origin["revision"],
             "sourceManifestSHA256": _hash(raw),
         }
@@ -830,7 +755,7 @@ def _runtime_source(source, pinned):
                 )
             proof.update(sourceArchiveURL=origin["sourceArchiveURL"], sourceArchiveSHA256=checksum)
         files = {}
-        for name in _RUNTIME:
+        for name in runtime_notices.RUNTIME_NOTICES:
             record = manifest["files"][name]
             relative = _relative(record.get("path", name)).as_posix()
             path = base / relative
@@ -856,7 +781,7 @@ def _runtime_source(source, pinned):
         raise RuntimeError("Rust source tree requires its full release commit stamp")
     proof = {
         "kind": "public-release-tree",
-        "repository": _RUST_REPOSITORY,
+        "repository": runtime_notices.RUST_REPOSITORY,
         "revision": revision,
         "versionFile": stamp.relative_to(base).as_posix(),
         "versionFileSHA256": _hash(stamp_bytes),
@@ -864,7 +789,7 @@ def _runtime_source(source, pinned):
     docs = base / "share/doc/rust"
 
     files, paths = {}, {}
-    for name in _RUNTIME:
+    for name in runtime_notices.RUNTIME_NOTICES:
         path = base / name if (base / name).exists() else docs / name
         if not path.is_file():
             raise RuntimeError(
@@ -896,13 +821,13 @@ def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directo
     notice during native packaging.
     """
     root = Path(root).resolve()
-    pinned = _runtime_pin(root)
+    pinned = _runtime_input(runtime_notices.rust_pin, root)
     destination = _runtime_destination(root, notice_directory)
     manifest_path = destination / "provenance.json"
     supplied = source if source is not None else env.get("SDK_TOOLING_RUST_NOTICE_SOURCE")
     retained = None
     if manifest_path.exists() or manifest_path.is_symlink():
-        previous, originals = _retained_runtime(destination, pinned)
+        previous, originals = _runtime_input(runtime_notices.read_retained, destination, pinned)
         retained = {
             "version": pinned,
             "files": previous["files"],
@@ -916,7 +841,7 @@ def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directo
     if supplied is None:
         raise RuntimeError("Supply a verified public Rust notice source for initial retention")
     files, proof = _runtime_source(supplied, pinned)
-    records = {name: _notice_record(data) for name, data in files.items()}
+    records = {name: runtime_notices.notice_record(data) for name, data in files.items()}
     if retained is not None:
         if records != retained["files"]:
             raise RuntimeError(
@@ -948,7 +873,7 @@ def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directo
     with tempfile.TemporaryDirectory(prefix=".rust-notices-", dir=third_party) as temporary:
         stage, published = Path(temporary), []
         payload = {
-            **{name: files[name] for name in _RUST_ORIGINALS},
+            **{name: files[name] for name in runtime_notices.ORIGINALS},
             "provenance.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
         }
         try:
@@ -977,5 +902,5 @@ def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directo
             if created_directory and not any(destination.iterdir()):
                 destination.rmdir()
             raise
-    _retained_runtime(destination, pinned)
+    _runtime_input(runtime_notices.read_retained, destination, pinned)
     return manifest

@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sdk_tooling import cargo as cargo_module
-from sdk_tooling import registry_sources
+from sdk_tooling import registry_sources, runtime_notices
 from sdk_tooling.cargo import (
     REGISTRY_NOTICE_INDEX,
     CargoDependencies,
@@ -1198,6 +1198,48 @@ class RuntimeRetentionTests(unittest.TestCase):
         self.assertEqual(self.tree(), before)
         self.assertEqual(self.env, original_env)
         self.assertEqual(self.command.call_count, 2)
+
+    def test_legacy_runtime_provenance_is_explicit_and_original_bytes_are_preserved(self):
+        manifest = self.retain()
+        manifest.pop("provenance")
+        manifest["compiler"] = f"release: 1.99.1\ncommit-hash: {self.revision}\n"
+        path = self.destination / "provenance.json"
+        raw = json.dumps(manifest, indent=4).encode() + b"\r\n"
+        path.write_bytes(raw)
+
+        with self.assertRaisesRegex(ValueError, "requires the full Rust release commit"):
+            runtime_notices.read_retained(self.destination, "1.99.1")
+        retained, originals = runtime_notices.read_retained(
+            self.destination, "1.99.1", allow_legacy=True, exact=True
+        )
+        self.assertEqual(retained, manifest)
+        self.assertEqual(originals["provenance.json"], raw)
+        self.command.assert_not_called()
+
+        self.install_compiler_fixture()
+        self.assertEqual(
+            runtime_notices.library_notice(
+                self.root, retained, "1.99.1", env=self.env, allow_legacy=True
+            ),
+            self.files[runtime_notices.LIBRARY_NOTICE],
+        )
+
+        (self.destination / "unowned").write_text("outside the retained Rust files")
+        with self.assertRaisesRegex(ValueError, "unowned path"):
+            runtime_notices.read_retained(self.destination, "1.99.1", allow_legacy=True, exact=True)
+        manifest["compiler"] += "release: 1.99.1\n"
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "release and commit"):
+            runtime_notices.read_retained(self.destination, "1.99.1", allow_legacy=True)
+
+    def test_retained_runtime_rejects_repeated_fields_before_compiler_resolution(self):
+        self.retain()
+        path = self.destination / "provenance.json"
+        raw = path.read_bytes()
+        path.write_bytes(raw.replace(b'"version": ', b'"version": "1.99.2", "version": ', 1))
+        with self.assertRaisesRegex(RuntimeError, "Duplicate Rust notice manifest field"):
+            runtime_notice_files(self.root, self.env)
+        self.command.assert_not_called()
 
     def test_runtime_notice_files_require_exact_release_commit_and_installed_sysroot(self):
         self.retain()

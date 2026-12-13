@@ -493,6 +493,10 @@ size and SHA-256 against the retained provenance. The `rustc` component provides
 this file in a minimal toolchain. Artifact verification uses the receipt without
 running the compiler or downloading Rust source.
 
+Consumers with their own packaging workflow can reuse the standalone
+`sdk_tooling/runtime_notices.py` module at a pinned revision. Its retained-only
+check preserves the original provenance bytes and needs no compiler.
+
 ### Windows builds and inspection
 
 The native Windows verifier and `windows.inspect_pe` use a Rust helper to read

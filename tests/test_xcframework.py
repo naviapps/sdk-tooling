@@ -434,6 +434,7 @@ class NativeInputsTests(unittest.TestCase):
             "native_plan.py",
             "registry_sources.py",
             "rust_tools.py",
+            "runtime_notices.py",
         }
         windows_sources = {"windows.py", "windows_msvc.py", "workspaces.py"}
         for name in expected_shared | windows_sources | {"xcframework.py", "macos_framework.py"}:
@@ -509,10 +510,12 @@ class NativeInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
                 windows.verify_artifact(product, "x64")
             (package / "workspaces.py").write_text("workspaces.py", encoding="utf-8")
-            (package / "registry_sources.py").write_text("new registry helper", encoding="utf-8")
-            self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
-            with self.assertRaisesRegex(ValueError, "sources or build contract"):
-                windows.verify_artifact(product, "x64")
+            for name in ("registry_sources.py", "runtime_notices.py"):
+                (package / name).write_text("new shared helper", encoding="utf-8")
+                self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
+                with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                    windows.verify_artifact(product, "x64")
+                (package / name).write_text(name, encoding="utf-8")
 
     @unittest.skipUnless(sys.platform == "darwin", "Native framework producers require macOS")
     def test_production_sources_filter_the_real_parser_batch(self):
