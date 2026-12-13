@@ -202,7 +202,7 @@ def format_with_dprint(root, paths, *, write, config=None, executable=None):
     )
 
 
-def check(root, *, write=False, languages=None, dotnet=False):
+def check(root, *, write=False, languages=None):
     root = Path(root).resolve(strict=True)
     files = source_files(root)
     tools = _DevelopmentTools(root)
@@ -283,37 +283,6 @@ def check(root, *, write=False, languages=None, dotnet=False):
                 )
         if not write:
             run(root, [tools.require("cargo-machete", "github:bnjbvr/cargo-machete"), root])
-    if dotnet:
-        # dotnet format requires a trailing slash for a recursive directory glob.
-        directories = [
-            directory
-            for directory in (
-                "bindings/dotnet/",
-                "fixtures/consumers/dotnet/",
-                "fixtures/acceptance/windows/",
-            )
-            if any(name.startswith(directory) and name.endswith(".cs") for name in files)
-        ]
-        if directories:
-            run(
-                root,
-                [
-                    os.environ.get("DOTNET_BIN", "dotnet"),
-                    "format",
-                    "whitespace",
-                    ".",
-                    "--folder",
-                    *([] if write else ["--verify-no-changes"]),
-                    "--include",
-                    *directories,
-                    "--exclude",
-                    *(
-                        directory + output
-                        for directory in directories
-                        for output in ("obj/", "bin/")
-                    ),
-                ],
-            )
     if not write and "data" in chosen:
         definitions = [
             "./" + name
@@ -353,11 +322,6 @@ def add_arguments(parser):
     parser.add_argument(
         "--language", action="append", choices=["python", "swift", "rust", "shell", "data"]
     )
-    parser.add_argument(
-        "--dotnet",
-        action="store_true",
-        help="Include managed whitespace; build analyzers run in managed acceptance",
-    )
 
 
 def run_operation(args, *, root):
@@ -365,7 +329,6 @@ def run_operation(args, *, root):
         root,
         write=args.operation == "format",
         languages=args.language,
-        dotnet=args.dotnet,
     )
 
 

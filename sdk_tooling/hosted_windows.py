@@ -2,7 +2,6 @@
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -111,19 +110,6 @@ def run(sdk_root, command):
     temp = Path(runner_temp) if hosted else None
     if hosted and (not temp.is_absolute() or not temp.is_dir()):
         raise SystemExit("Set RUNNER_TEMP to an absolute runner temporary directory.")
-    dotnet_pin = sdk_root / "global.json"
-    if dotnet_pin.exists() or dotnet_pin.is_symlink():
-        explicit = None if hosted else env.get("DOTNET_BIN")
-        dotnet = explicit or shutil.which("dotnet.exe")
-        if (
-            not dotnet
-            or not Path(dotnet).is_absolute()
-            or (explicit and not Path(explicit).is_file())
-        ):
-            raise SystemExit("The pinned x64 .NET SDK was not installed.")
-        env["DOTNET_BIN"] = dotnet
-    else:
-        env.pop("DOTNET_BIN", None)
     cache_requested = env.pop("SDK_TOOLING_HOSTED_CBINDGEN_CACHE", None) == "true"
     # Pinned SDK fixtures can still consult this older artifact path.
     env.pop("NAVI_CI_ARTIFACTS", None)

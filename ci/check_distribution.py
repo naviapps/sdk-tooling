@@ -2,34 +2,25 @@
 """Run distribution commands from a verified SDK checkout."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tomllib
-from functools import partial
 from importlib import import_module
 from pathlib import Path
-from platform import machine
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 adapters = import_module("sdk_tooling.adapters")
 c_headers = import_module("sdk_tooling.c_headers")
-check_options = import_module("sdk_tooling.check_options")
-dotnet_tools = import_module("sdk_tooling.dotnet")
 manifest = import_module("sdk_tooling.manifest")
 producer_tooling = import_module("ci.producer_tooling")
-nuget = import_module("sdk_tooling.nuget")
 distribution = import_module("sdk_tooling.distribution")
 exact_cbindgen_pin = import_module("sdk_tooling.hosted_windows").exact_cbindgen_pin
 git_context = import_module("sdk_tooling.git_context")
-temporary_workspace = import_module("sdk_tooling.workspaces").temporary_workspace
 
 REVISION = re.compile(r"[a-f0-9]{40}")
-SHA256 = re.compile(r"[a-f0-9]{64}")
 GITHUB_REPOSITORY = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 PLATFORMS = distribution.PLATFORMS
 EXCLUDED_CHILD_VARIABLES = {
@@ -110,14 +101,6 @@ def pinned_cli(tooling):
     return (sys.executable, "-I", "-B", str(tooling / launcher))
 
 
-def has_dotnet_pin(source):
-    path = source / "global.json"
-    if not (path.exists() or path.is_symlink()):
-        return False
-    read_regular(source, "global.json")
-    return True
-
-
 def windows_rust_pin(source):
     if not (source / "rust-toolchain.toml").exists():
         return ""
@@ -131,46 +114,14 @@ def windows_rust_pin(source):
     )
 
 
-def distribution_plan(source):
-    selected = distribution.load_plan(source)
-    packaging = selected.pop("nuget", None)
-    if not selected or selected.keys() - set(PLATFORMS):
-        raise ValueError(f"Declare distribution commands under {' or '.join(PLATFORMS)}")
-    if packaging is not None:
-        if (
-            not {"macos", "windows"} <= selected.keys()
-            or not has_dotnet_pin(source)
-            or not builds_xcframeworks(source, "macos")
-        ):
-            raise ValueError(
-                "Combined NuGet checks require both platforms, global.json and a native declaration"
-            )
-        if (script := packaging.get("pack")) is not None and not re.fullmatch(
-            r"distribution/[a-z][a-z0-9_]*\.py", script
-        ):
-            raise ValueError("nuget.pack must select a Python file in distribution/")
-        selected["nuget"] = packaging
-    return selected
-
-
-def workflow_plan(source, plan, pin, *, windows_on_arm=False):
-    combined = "nuget" in plan
-    if windows_on_arm and not combined:
-        raise ValueError("Windows on Arm requires a combined NuGet distribution plan")
+def workflow_plan(source, plan, pin):
     hosted_windows = any(
         command[:2] == ["sdk-tooling", "windows"] for command in plan.get("windows", ())
     )
     return {
         "revision": pin,
-        "platforms": json.dumps(
-            ["windows"]
-            if combined
-            else [platform for platform in ("macos", "windows") if platform in plan]
-        ),
-        "linux": str("linux" in plan).lower(),
-        "dotnet": str("windows" in plan and has_dotnet_pin(source)).lower(),
+        "platforms": json.dumps([platform for platform in PLATFORMS if platform in plan]),
         "xcframeworks": str("macos" in plan and builds_xcframeworks(source, "macos")).lower(),
-        "nuget": str(combined).lower(),
         "windows-cbindgen": (
             exact_cbindgen_pin(adapters.mise_configuration(source).get("tools"))
             if hosted_windows
@@ -242,159 +193,6 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
     )
 
 
-def check_dotnet_version(source, env, *, dotnet=None, macos_rid=None):
-    config = distribution.ordinary_file(source.resolve(), "global.json")
-    version = dotnet_tools.pinned_sdk_version(config.parent)
-    dotnet = dotnet or shutil.which("dotnet", path=env.get("PATH"))
-    if not dotnet:
-        raise ValueError("Install the SDK's exact .NET version before checking its package")
-    selected_rid = None
-    if macos_rid is None:
-        selected_version = run(source, env, dotnet, "--version", stdout=subprocess.PIPE).strip()
-    else:
-        selected_version, selected_rid = check_options.macos_dotnet_sdk(dotnet, cwd=source, env=env)
-    if selected_version != version:
-        raise ValueError("Install the SDK's exact .NET version before checking its package")
-    if selected_rid != macos_rid:
-        raise ValueError(
-            f"The selected .NET executable must report {macos_rid}, found {selected_rid}"
-        )
-    return dict(env, DOTNET_BIN=dotnet)
-
-
-def macos_x64_environment(source, env, dotnet):
-    if sys.platform != "darwin" or not dotnet.is_absolute() or not dotnet.is_file():
-        raise ValueError("Select a separate absolute macOS x64 .NET executable")
-    dotnet = dotnet.resolve(strict=True)
-    env = dict(
-        env,
-        DOTNET_ROOT=str(dotnet.parent),
-        DOTNET_ROOT_X64=str(dotnet.parent),
-        DOTNET_HOST_PATH=str(dotnet),
-    )
-    return check_dotnet_version(source, env, dotnet=str(dotnet), macos_rid="osx-x64")
-
-
-def require_windows_host(expected):
-    machines = {"x64": "amd64", "arm64": "arm64"}
-    if sys.platform != "win32" or machine().casefold() != machines[expected]:
-        raise ValueError(f"NuGet consumer requires a native Windows {expected} worker")
-
-
-def artifact_packages(directory, *, extra=()):
-    if directory.resolve() != directory or not directory.is_dir():
-        raise ValueError("Combined NuGet artifact must use ordinary directories")
-    entries = {entry.name for entry in directory.iterdir()}
-    packages = sorted(name for name in entries if name.endswith(".nupkg"))
-    distribution.validate_package_names(packages)
-    if entries != set(packages) | {name + ".json" for name in packages} | set(extra):
-        raise ValueError("Combined NuGet artifact contains unexpected or missing members")
-    return tuple(directory / name for name in packages)
-
-
-def artifact_snapshot(artifact):
-    dependencies = artifact / "dependencies"
-    has_dependencies = dependencies.exists() or dependencies.is_symlink()
-    primary = artifact_packages(artifact, extra=("dependencies",) if has_dependencies else ())
-    if len(primary) != 1:
-        raise ValueError("Combined NuGet artifact must contain exactly one primary package")
-    packages = primary + (artifact_packages(dependencies) if has_dependencies else ())
-    distribution.validate_package_names([path.name for path in packages])
-    return {
-        package: nuget.package_snapshot(package, runtimes=distribution.DEFAULT_NUGET_RUNTIMES)
-        for package in packages
-    }
-
-
-def artifact_digest(snapshot):
-    # The primary is first; dependencies are sorted by filename on every host.
-    members = [
-        (package.name, checksum, hashlib.sha256(receipt).hexdigest())
-        for package, (checksum, receipt) in snapshot.items()
-    ]
-    return hashlib.sha256(json.dumps(members, separators=(",", ":")).encode("ascii")).hexdigest()
-
-
-def consume_package(
-    source, env, sdk_cli, artifact, *, expected, windows_host=None, macos_x64_env=None
-):
-    snapshot = artifact_snapshot(artifact)
-    checksum = artifact_digest(snapshot)
-    if checksum != expected:
-        raise ValueError("Combined NuGet artifact differs from its accepted digest")
-    return _consume_accepted_package(
-        source,
-        env,
-        sdk_cli,
-        artifact,
-        snapshot,
-        checksum,
-        windows_host=windows_host,
-        macos_x64_env=macos_x64_env,
-    )
-
-
-def _consume_accepted_package(
-    source, env, sdk_cli, artifact, snapshot, checksum, *, windows_host=None, macos_x64_env=None
-):
-    primary, *dependencies = snapshot
-    target = ()
-    if windows_host is not None:
-        require_windows_host(windows_host)
-        target = ("--windows-architecture", "x64")
-    arguments = [argument for path in dependencies for argument in ("--dependency", str(path))]
-    environments = (env,) if macos_x64_env is None else (env, macos_x64_env)
-    # Recheck every consumer boundary against the same accepted bytes.
-    for index, selected in enumerate(environments):
-        if index:
-            print("Check the same NuGet artifact with macOS x64 .NET", flush=True)
-        run(source, selected, *sdk_cli, "nuget-consumer", str(primary), *arguments, *target)
-        try:
-            final = artifact_snapshot(artifact)
-        except (ValueError, OSError) as error:
-            raise ValueError(
-                "Combined NuGet artifact changed during consumer acceptance"
-            ) from error
-        if final != snapshot:
-            raise ValueError("Combined NuGet package or receipt changed during consumer acceptance")
-        print(f"Verified identical NuGet package and receipt set: {primary.name} sha256:{checksum}")
-    return checksum
-
-
-def pack_combined_nuget(source, env, sdk_cli, output, *, macos_x64_env=None):
-    if output.exists() or output.is_symlink() or output.is_relative_to(source):
-        raise ValueError("NuGet artifact output must be a new directory outside the SDK checkout")
-    prefix = ("mise", "exec", "--") if (source / "mise.toml").is_file() else ()
-    with temporary_workspace(output.parent, prefix="nuget-candidate-") as directory:
-        stage = directory.resolve() / "package"
-        stage.mkdir()
-        result = stage / "package-name"
-        names = distribution.run_nuget_packer(
-            partial(run, source, env, *prefix, *sdk_cli, "distribution", "pack-nuget"),
-            distribution.DEFAULT_NUGET_RUNTIMES,
-            result,
-        )
-        result.unlink()
-        if len(names) > 1:
-            (stage / "dependencies").mkdir()
-        primary, *dependencies = names
-        snapshot = {}
-        for index, name in enumerate((primary, *sorted(dependencies))):
-            built = source / ".native-build/packages" / name
-            candidate = (stage / "dependencies" if index else stage) / name
-            snapshot[candidate] = nuget.package_snapshot(
-                built, runtimes=distribution.DEFAULT_NUGET_RUNTIMES, staged=candidate
-            )
-        checksum = artifact_digest(snapshot)
-        _consume_accepted_package(
-            source, env, sdk_cli, stage, snapshot, checksum, macos_x64_env=macos_x64_env
-        )
-        if output.exists() or output.is_symlink():
-            raise ValueError("Combined NuGet artifact output appeared during consumer acceptance")
-        stage.rename(output)
-    return checksum
-
-
 def write_output(**values):
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         for name, value in values.items():
@@ -403,21 +201,10 @@ def write_output(**values):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("identity", "plan", *PLATFORMS, "nuget-consume"))
+    parser.add_argument("mode", choices=("identity", "plan", *PLATFORMS))
     parser.add_argument("sdk")
     parser.add_argument("revision")
-    parser.add_argument(
-        "--windows-on-arm", action="store_true", help="Require an Arm consumer plan"
-    )
-    parser.add_argument("--windows-host", choices=("x64", "arm64"), help="Require a Windows host")
     parser.add_argument("--tooling", type=Path)
-    parser.add_argument("--nuget-artifact", type=Path, help="Combined NuGet artifact directory")
-    parser.add_argument("--nuget-sha256", help="Digest of the NuGet artifact accepted on macOS")
-    parser.add_argument(
-        "--macos-x64-dotnet",
-        type=Path,
-        help="Also verify the package with a separate macOS x64 .NET",
-    )
     parser.add_argument(
         "--xcframework-output",
         type=Path,
@@ -439,21 +226,6 @@ def main(argv=None):
         parser.error("Specify a repository in the tooling owner and its full lowercase Git SHA")
     if args.xcframework_output is not None and args.mode != "macos":
         parser.error("--xcframework-output requires the macos distribution mode")
-    if args.windows_on_arm and args.mode != "plan":
-        parser.error("--windows-on-arm applies only when reading the plan")
-    if args.windows_host is not None and args.mode != "nuget-consume":
-        parser.error("--windows-host applies only when consuming an accepted package")
-    if args.mode == "nuget-consume":
-        if args.nuget_artifact is None:
-            parser.error("NuGet consumption requires --nuget-artifact")
-        if not SHA256.fullmatch(args.nuget_sha256 or ""):
-            parser.error("NuGet consumption requires --nuget-sha256 from macOS acceptance")
-    elif args.nuget_sha256 is not None:
-        parser.error("--nuget-sha256 applies only when consuming an accepted package")
-    elif args.nuget_artifact is not None and args.xcframework_output is None:
-        parser.error("Packing during macOS distribution requires --xcframework-output")
-    if args.macos_x64_dotnet is not None and (args.nuget_artifact is None or args.mode != "macos"):
-        parser.error("--macos-x64-dotnet requires macOS NuGet packing")
     if args.mode == "identity":
         write_output(repository=sdk_repository)
         return
@@ -461,14 +233,13 @@ def main(argv=None):
     source = Path.cwd().resolve()
     env = child_environment(args.revision)
     verify_checkout(source, args.revision, sdk_repository, env, require_main=True)
-    plan = distribution_plan(source)
+    plan = distribution.load_plan(source)
     pin = producer_tooling.tooling_revision(source, repository)
     if args.mode == "plan":
-        write_output(**workflow_plan(source, plan, pin, windows_on_arm=args.windows_on_arm))
+        write_output(**workflow_plan(source, plan, pin))
         return
 
-    plan_mode = "nuget" if args.mode == "nuget-consume" else args.mode
-    if plan_mode not in plan:
+    if args.mode not in plan:
         parser.error("SDK distribution configuration does not declare this platform")
     if args.xcframework_output is not None and not builds_xcframeworks(source, args.mode):
         parser.error("--xcframework-output requires a native SDK declaration")
@@ -476,39 +247,7 @@ def main(argv=None):
         parser.error("Distribution checks require --tooling with the pinned checkout")
     tooling = args.tooling.resolve(strict=True)
     verify_checkout(tooling, pin, repository, env)
-    artifact = None
-    macos_x64_env = None
-    if args.nuget_artifact is not None:
-        if "nuget" not in plan:
-            parser.error("SDK distribution configuration does not declare combined NuGet packages")
-        artifact = args.nuget_artifact.absolute()
-        if artifact.is_symlink():
-            raise ValueError("Combined NuGet artifact must be an ordinary directory")
-        artifact = artifact.resolve()
-        sdk_cli = pinned_cli(tooling)
-        macos_rid = "osx-arm64" if args.macos_x64_dotnet is not None else None
-        env = check_dotnet_version(source, env, macos_rid=macos_rid)
-        if args.macos_x64_dotnet is not None:
-            macos_x64_env = macos_x64_environment(source, env, args.macos_x64_dotnet)
-            # Both .NET executables are provisioned and verified by this point.
-            disabled = env.get("MISE_DISABLE_TOOLS", "")
-            if "dotnet" not in disabled.split(","):
-                env["MISE_DISABLE_TOOLS"] = f"{disabled},dotnet" if disabled else "dotnet"
-    if args.mode == "nuget-consume":
-        consume_package(
-            source,
-            env,
-            sdk_cli,
-            artifact,
-            expected=args.nuget_sha256,
-            windows_host=args.windows_host,
-        )
-        return
     execute(source, args.mode, plan, env, tooling, xcframework_output=args.xcframework_output)
-    if artifact is not None:
-        checksum = pack_combined_nuget(source, env, sdk_cli, artifact, macos_x64_env=macos_x64_env)
-        if os.environ.get("GITHUB_OUTPUT"):
-            write_output(sha256=checksum)
 
 
 if __name__ == "__main__":

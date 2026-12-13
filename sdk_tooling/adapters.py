@@ -20,8 +20,6 @@ from .quality import EXCLUDED
 _TOOLING_ROOT = Path(__file__).resolve().parents[1]
 _FIXTURE_SOURCE_EXTENSIONS = {
     ".c",
-    ".cs",
-    ".csproj",
     ".h",
     ".in",
     ".json",
@@ -176,9 +174,7 @@ def support_inputs(root=None):
         _TOOLING_ROOT / "crates/rustc-dep-info/src/main.rs",
     ]
     inputs = {"@sdk-tooling/" + key: value for key, value in hashes(tooling, _TOOLING_ROOT).items()}
-    declarations = [
-        root / name for name in (MANIFEST, "global.json", "mise.toml") if (root / name).is_file()
-    ]
+    declarations = [root / name for name in (MANIFEST, "mise.toml") if (root / name).is_file()]
     distribution_scripts = sorted((root / "distribution").glob("*.py"))
     fixture_inputs = []
     for fixture in (root / "fixtures/consumers", root / "fixtures/acceptance"):

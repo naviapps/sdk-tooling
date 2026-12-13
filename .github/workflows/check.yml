@@ -26,10 +26,6 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
-    env:
-      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
-      DOTNET_CLI_USE_MSBUILD_SERVER: "0"
-      MSBUILDDISABLENODEREUSE: "1"
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -38,23 +34,6 @@ jobs:
         with:
           python-version: "3.15.2"
           architecture: ${{ matrix.architecture }}
-      - uses: actions/setup-dotnet@v6.1.0
-        with:
-          global-json-file: global.json
-          architecture: ${{ matrix.architecture }}
-          check-latest: false
-          skip-lts-prepass: true
-      - name: Verify the selected .NET toolchain
-        env:
-          DOTNET_CLI_UI_LANGUAGE: en
-          EXPECTED_DOTNET_ARCHITECTURE: ${{ matrix.architecture }}
-        shell: bash
-        run: |
-          expected=$(python -B -c 'from sdk_tooling.dotnet import pinned_sdk_version; print(pinned_sdk_version("."))')
-          version=$(dotnet --version | tr -d '\r')
-          printf '.NET SDK %s\n' "$version"
-          test "$version" = "$expected"
-          dotnet --info | grep -Ex " +Architecture: +${EXPECTED_DOTNET_ARCHITECTURE}[[:space:]]*"
       - uses: jdx/mise-action@v5.3.0
         if: runner.os == 'macOS'
         env:
@@ -76,9 +55,7 @@ jobs:
           MISE_AUTO_INSTALL: "0"
         shell: bash
         run: mise run lint
-      - name: Verify SDK mechanisms and clean NuGet consumers
-        env:
-          SDK_TOOLING_TEST_DOTNET: "1"
+      - name: Verify SDK mechanisms
         shell: bash
         run: python -B -m unittest discover -s tests -v
       - name: Check Rust tooling

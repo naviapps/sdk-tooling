@@ -6,10 +6,6 @@ on:
         description: macOS version that also runs the SDK's source checks.
         type: string
         default: "27"
-      source-target:
-        description: Make target for the SDK's source checks and any additional preparation.
-        type: string
-        default: check-source
       prepare-native:
         description: Build the SDK's local framework before macOS checks.
         type: boolean
@@ -53,7 +49,7 @@ jobs:
           version: "2026.11.14"
           cache: ${{ matrix.macos == inputs.source-macos }}
           cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-          cache_key: "{{default}}-${{ matrix.macos }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('rust-toolchain.toml', 'global.json') }}"
+          cache_key: "{{default}}-${{ matrix.macos }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('rust-toolchain.toml') }}"
           install_args: ${{ !inputs.prepare-native && matrix.macos != inputs.source-macos && 'uv python' || '' }}
           add_shims_to_path: false
       - name: Prepare local native framework
@@ -71,14 +67,12 @@ jobs:
         env:
           MISE_AUTO_INSTALL: "false"
         run: mise exec -- make test-consumer
-      - name: Check SDK source and bindings
+      - name: Check SDK source
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && (!inputs.prepare-native || steps.native.outcome == 'success') && matrix.macos == inputs.source-macos }}
         env:
-          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
-          SOURCE_TARGET: ${{ inputs.source-target }}
           PREPARE_NATIVE: ${{ inputs.prepare-native }}
         run: |
           if [ "$PREPARE_NATIVE" = false ] && [ -f Cargo.toml ]; then
             mise exec -- cargo fetch --locked
           fi
-          mise exec -- make -- "$SOURCE_TARGET"
+          mise exec -- make check-source

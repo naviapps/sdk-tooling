@@ -3,11 +3,10 @@
 import json
 import sys
 import tomllib
-from copy import copy
 from pathlib import Path
 
 from .artifacts import canonical_relative
-from .consumers import nuget, rust_c, rust_git, swiftpm
+from .consumers import rust_c, rust_git, swiftpm
 from .manifest import read_section
 
 
@@ -155,32 +154,6 @@ def rust_c_command(args, *, root):
     )
 
 
-def nuget_command(args, *, root):
-    root = Path(root).resolve(strict=True)
-    config = _section(root, "nuget")
-    package_id = _string(config.get("package_id"), "nuget.package_id")
-    fixtures = _strings(config.get("fixtures"), "nuget.fixtures")
-    if not fixtures:
-        raise ValueError("nuget.fixtures must select at least one fixture")
-    if _boolean(config.get("windows_x64", False), "nuget.windows_x64"):
-        if args.windows_architecture not in (None, "x64"):
-            raise ValueError("This SDK tests NuGet packages on Windows x64")
-        if sys.platform == "win32":
-            args = copy(args)
-            args.windows_architecture = "x64"
-        elif args.windows_architecture is not None:
-            raise ValueError("--windows-architecture requires a Windows host")
-    for fixture in fixtures:
-        if not _inside(root, fixture, "nuget.fixtures").is_file():
-            raise ValueError(f"nuget.fixtures must select an existing file: {fixture}")
-    check = nuget.prepare_consumer(
-        package_id=package_id, work_parent=root / ".native-build/packages", args=args
-    )
-    # Recheck path ownership after any earlier fixture runs.
-    for fixture in fixtures:
-        check(_inside(root, fixture, "nuget.fixtures"))
-
-
 def add_commands(commands):
     swift = commands.add_parser("swift-consumer", help="Check the SDK's external Swift package")
     swift.add_argument("--distribution", action="store_true", help="Verify the dependency graph")
@@ -196,8 +169,3 @@ def add_commands(commands):
     )
     rust_c.add_arguments(rust_c_cli)
     rust_c_cli.set_defaults(handler=rust_c_command)
-    nuget_cli = commands.add_parser(
-        "nuget-consumer", help="Restore and run a standalone .NET client from local packages"
-    )
-    nuget.add_arguments(nuget_cli)
-    nuget_cli.set_defaults(handler=nuget_command)

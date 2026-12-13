@@ -7,13 +7,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sdk_tooling import adapters
-from sdk_tooling.consumers import nuget
+from sdk_tooling.consumers import swiftpm
 
 
 class AdapterTests(unittest.TestCase):
     def test_load_accepts_package_modules_but_not_relative_names(self):
-        self.assertIs(adapters.load("consumers.nuget"), nuget)
-        for name in (".nuget", "consumers..nuget", "consumers/nuget", "consumers.nuget."):
+        self.assertIs(adapters.load("consumers.swiftpm"), swiftpm)
+        for name in (".swiftpm", "consumers..swiftpm", "consumers/swiftpm", "consumers.swiftpm."):
             with (
                 self.subTest(name=name),
                 self.assertRaisesRegex(ValueError, "Invalid SDK Tooling module"),
@@ -135,10 +135,8 @@ class AdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sources = [
-                "global.json",
                 "sdk-tooling.toml",
                 "distribution/verify_windows.py",
-                "fixtures/consumers/dotnet/Program.cs",
                 "fixtures/consumers/rust/Cargo.toml.in",
                 "fixtures/consumers/swift/Package.swift",
                 "fixtures/consumers/c/main.c",
@@ -149,7 +147,6 @@ class AdapterTests(unittest.TestCase):
             for name in [
                 *sources,
                 "distribution/tests/test_distribution.py",
-                "fixtures/consumers/dotnet/obj/Generated.cs",
                 "fixtures/consumers/swift/.build/workspace-state.json",
                 "fixtures/acceptance/windows/target/debug/build.rs",
             ]:
@@ -159,8 +156,8 @@ class AdapterTests(unittest.TestCase):
 
             evidence = adapters.support_inputs(root)
             self.assertEqual({name for name in evidence if not name.startswith("@")}, set(sources))
-            self.assertIn("@sdk-tooling/sdk_tooling/consumers/nuget.py", evidence)
-            fixture = "fixtures/consumers/dotnet/Program.cs"
+            self.assertIn("@sdk-tooling/sdk_tooling/consumers/swiftpm.py", evidence)
+            fixture = "fixtures/consumers/c/main.c"
             (root / fixture).write_bytes(b"modified")
             self.assertNotEqual(adapters.support_inputs(root)[fixture], evidence[fixture])
 

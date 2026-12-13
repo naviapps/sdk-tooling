@@ -23,10 +23,9 @@ jobs:
           env: false
       - name: Check Markdown formatting
         run: |
-          git ls-files -z -- README.md AGENTS.md bindings/dotnet/README.md ':(glob)docs/**/*.md' |
+          git ls-files -z -- README.md AGENTS.md ':(glob)docs/**/*.md' |
             xargs -0 -r mise exec dprint -- dprint check --config .dprint.json --
       - uses: lycheeverse/lychee-action@v2.9.0
         with:
-          # The optional .NET guide must be a glob so its absence is allowed.
-          args: "--offline --include-fragments --no-progress './*.md' './docs/**/*.md' './bindings/dotnet/[R]EADME.md'"
+          args: "--offline --include-fragments --no-progress './*.md' './docs/**/*.md'"
           failIfEmpty: false

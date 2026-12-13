@@ -18,11 +18,6 @@ run = [
   "cargo test --locked --workspace",
 ]
 
-[tasks."test:dotnet"]
-description = "Run the Python suite with managed formatter and NuGet integration tests"
-env = { MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS = "rust,dotnet", SDK_TOOLING_TEST_DOTNET = "1" }
-run = "mise exec -- python -B -m unittest tests.test_dotnet"
-
 [tasks.lint]
 run = [
   "python -B -m sdk_tooling quality check --language python --language data",

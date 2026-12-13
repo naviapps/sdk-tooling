@@ -13,7 +13,6 @@ from sdk_tooling.windows import (
     MSVC_TARGETS,
     build_library,
     host_architecture,
-    native_environment,
     native_msvc_environment,
     probe_abi,
     tool_inputs,
@@ -103,7 +102,7 @@ class WindowsToolsTests(unittest.TestCase):
             patch("sdk_tooling.windows.subprocess.check_output") as command,
         ):
             with self.assertRaisesRegex(ValueError, "target-native"):
-                native_environment()
+                native_msvc_environment("arm64")
             command.assert_not_called()
 
     def test_native_host_checks_windows_machines_and_python_coff_header(self):
@@ -143,9 +142,7 @@ class WindowsToolsTests(unittest.TestCase):
                     load.assert_called_once_with("kernel32", use_last_error=True)
 
     @contextmanager
-    def mock_msvc(
-        self, root, tools, *, arch="arm64", variables=None, selected=None, dotnet_arch="arm64"
-    ):
+    def mock_msvc(self, root, tools, *, arch="arm64", variables=None, selected=None):
         developer_shell = {
             "VSCMD_ARG_HOST_ARCH": arch,
             "VSCMD_ARG_TGT_ARCH": arch,
@@ -159,10 +156,6 @@ class WindowsToolsTests(unittest.TestCase):
         def output(command, **options):
             if options.get("shell"):
                 return "\n".join(f"{key}={value}" for key, value in developer_shell.items())
-            if command[-1] == "--info":
-                return "Architecture: " + dotnet_arch
-            if command[-1] == "--version":
-                return "10.0.403"
             return "C:/Visual Studio"
 
         with (
@@ -183,7 +176,7 @@ class WindowsToolsTests(unittest.TestCase):
             write_pe(tools / name, 0xAA64 if architecture == "arm64" else 0x8664)
         return root, tools
 
-    def test_checks_selected_msvc_executables_before_dotnet(self):
+    def test_rejects_unverified_msvc_executables(self):
         for failure in (
             "missing compiler",
             "wrong linker machine",
@@ -207,12 +200,10 @@ class WindowsToolsTests(unittest.TestCase):
                 self.mock_msvc(root, tools, selected=selected) as (command, _),
             ):
                 with self.assertRaisesRegex(ValueError, r"cl\.exe|link\.exe"):
-                    native_environment(
-                        environment={"PROGRAMFILES(X86)": "P", "DOTNET_BIN": "dotnet"}
-                    )
+                    native_msvc_environment("arm64", {"PROGRAMFILES(X86)": "P"})
                 self.assertEqual(command.call_count, 2)
 
-    def test_selects_both_native_linkers_without_dotnet_or_artifact_build_flags(self):
+    def test_selects_native_linkers_without_artifact_build_flags(self):
         for arch, target in (
             ("arm64", "AARCH64_PC_WINDOWS_MSVC"),
             ("x64", "X86_64_PC_WINDOWS_MSVC"),
@@ -288,82 +279,27 @@ class WindowsToolsTests(unittest.TestCase):
     def test_environment_is_local_and_case_insensitive(self):
         initial = {
             "PROGRAMFILES(X86)": "C:/Program Files (x86)",
-            "DOTNET_BIN": "dotnet",
             "Path": "old",
             "RUSTFLAGS": '--cfg feature="fixture"',
         }
         root, expected = self.msvc_tools("arm64")
         with self.mock_msvc(root, expected):
-            env, tools, dotnet = native_environment(environment=initial)
+            env, tools = native_msvc_environment("arm64", initial)
         self.assertEqual(initial["Path"], "old")
         self.assertNotIn("Path", env)
         self.assertEqual(env["PATH"], "C:/tools")
-        self.assertEqual(
-            env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"),
-            ["--cfg", 'feature="fixture"', "-Ctarget-feature=+crt-static"],
-        )
+        self.assertEqual(env["RUSTFLAGS"], initial["RUSTFLAGS"])
+        self.assertEqual(tools, expected)
 
-    def test_wrong_msvc_or_managed_architecture_is_not_native_acceptance(self):
-        root, expected = self.msvc_tools("arm64")
-        for host, dotnet in (("x64", "arm64"), ("arm64", "x64")):
+    def test_rejects_a_developer_shell_with_the_wrong_host_or_target(self):
+        root, tools = self.msvc_tools("arm64")
+        for variable in ("VSCMD_ARG_HOST_ARCH", "VSCMD_ARG_TGT_ARCH"):
             with (
-                self.subTest(host=host, dotnet=dotnet),
-                self.mock_msvc(
-                    root, expected, variables={"VSCMD_ARG_HOST_ARCH": host}, dotnet_arch=dotnet
-                ),
+                self.subTest(variable=variable),
+                self.mock_msvc(root, tools, variables={variable: "x64"}),
+                self.assertRaisesRegex(ValueError, "MSVC host/target architecture differs"),
             ):
-                with self.assertRaises(ValueError):
-                    native_environment(
-                        environment={"PROGRAMFILES(X86)": "P", "DOTNET_BIN": "dotnet"}
-                    )
-
-    def test_arm64_host_uses_only_an_explicit_x64_dotnet_10(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        dotnet = root / "x64-dotnet.exe"
-        write_pe(dotnet, 0x8664)
-        arm_dotnet = root / "arm64-dotnet.exe"
-        write_pe(arm_dotnet, 0xAA64)
-        tools = root / "bin/Hostarm64/x64"
-        for selection, architecture, version, failure in (
-            (dotnet, "x64", "10.0.403", None),
-            (None, "x64", "10.0.403", "absolute path"),
-            (Path("dotnet.exe"), "x64", "10.0.403", "absolute path"),
-            (root / "missing.exe", "x64", "10.0.403", "absolute path"),
-            (arm_dotnet, "x64", "10.0.403", "x64 PE image"),
-            (dotnet, "arm64", "10.0.403", "target-native .NET 10"),
-            (dotnet, "x64", "9.0.400", "target-native .NET 10"),
-        ):
-            env = {"DOTNET_ROOT": str(root / "arm64")}
-            if selection:
-                env["DOTNET_BIN"] = str(selection)
-            with (
-                self.subTest(selection=selection, architecture=architecture, version=version),
-                patch(
-                    "sdk_tooling.windows.native_msvc_environment", return_value=(env, tools)
-                ) as select,
-                patch(
-                    "sdk_tooling.windows.subprocess.check_output",
-                    side_effect=[f"Host:\n  Architecture: {architecture}\n", version],
-                ) as probe,
-            ):
-                if failure:
-                    with self.assertRaisesRegex(ValueError, failure):
-                        native_environment(target_architecture="x64")
-                    if failure in ("absolute path", "x64 PE image"):
-                        probe.assert_not_called()
-                else:
-                    selected, actual_tools, executable = native_environment(
-                        target_architecture="x64"
-                    )
-                    self.assertEqual(actual_tools, tools)
-                    self.assertEqual(executable, str(dotnet))
-                    self.assertEqual(selected["DOTNET_BIN"], str(dotnet))
-                    self.assertEqual(selected["DOTNET_ROOT"], str(root))
-                    self.assertEqual(selected["DOTNET_ROOT_X64"], str(root))
-                    self.assertEqual(
-                        [call.args[0][0] for call in probe.call_args_list], [str(dotnet)] * 2
-                    )
-                select.assert_called_once_with("arm64", None, target_architecture="x64")
+                native_msvc_environment("arm64", {"PROGRAMFILES(X86)": "P"})
 
 
 class WindowsCConsumerTests(unittest.TestCase):

@@ -14,7 +14,6 @@ from . import workspaces
 from .artifacts import build_lock, file_sha256, files, hashes, publish, stage_native, write_json
 from .cargo import rustflags
 from .cargo_build import compile_units, verify_units
-from .dotnet import subprocess_environment
 from .ffi import WINDOWS_X64_TARGET, tool_input_hashes
 
 MSVC_TARGETS = {
@@ -124,7 +123,7 @@ def _verify_msvc_libraries(env, vc, target):
 
 
 def native_msvc_environment(architecture, environment=None, *, target_architecture=None):
-    """Select native MSVC host tools for a Windows target without a managed SDK."""
+    """Select native MSVC host tools for a Windows target."""
     target_architecture = architecture if target_architecture is None else target_architecture
     if not isinstance(target_architecture, str) or target_architecture not in MSVC_TARGETS:
         raise ValueError("Select MSVC target arm64 or x64")
@@ -215,61 +214,6 @@ def _use_static_crt(env):
 
 def supports_target(host, target):
     return host == target or (host, target) == ("arm64", "x64")
-
-
-def native_environment(architecture="arm64", environment=None, *, target_architecture=None):
-    """Prepare native MSVC and target .NET for Windows SDK build and acceptance."""
-    target = architecture if target_architecture is None else target_architecture
-    if not supports_target(architecture, target):
-        raise ValueError("Select the native Windows target or x64 on ARM64")
-    env, tools = native_msvc_environment(
-        architecture, environment, target_architecture=target_architecture
-    )
-    env = subprocess_environment(env)
-    env["DOTNET_CLI_UI_LANGUAGE"] = "en"
-    _use_static_crt(env)
-    return env, tools, target_dotnet(architecture, target, env)
-
-
-def target_dotnet(host, target, env):
-    """Resolve .NET for the selected Windows target and its child processes."""
-    if host == target:
-        return native_dotnet(target, env)
-    if not supports_target(host, target):
-        raise ValueError("Select the native Windows target or x64 on ARM64")
-    dotnet = native_dotnet(target, env, require_absolute=True)
-    dotnet_root = str(Path(dotnet).parent)
-    overrides = {"DOTNET_BIN", "DOTNET_ROOT", "DOTNET_ROOT_X64", "DOTNET_HOST_PATH"}
-    for key in tuple(env):
-        if key.upper() in overrides:
-            del env[key]
-    env.update(DOTNET_BIN=dotnet, DOTNET_ROOT=dotnet_root, DOTNET_ROOT_X64=dotnet_root)
-    return dotnet
-
-
-def native_dotnet(architecture, env, *, require_absolute=False):
-    """Resolve the .NET 10 SDK and check its process architecture without MSVC."""
-    dotnet = env.get("DOTNET_BIN")
-    if require_absolute:
-        executable = Path(dotnet or "")
-        if not executable.is_absolute() or not executable.is_file():
-            raise ValueError(
-                f"Set DOTNET_BIN to the absolute path of the {architecture} .NET 10 executable"
-            )
-        executable = executable.resolve(strict=True)
-        require_pe_machine(executable, architecture)
-        dotnet = str(executable)
-    else:
-        dotnet = dotnet or shutil.which("dotnet", path=env.get("PATH"))
-    if not dotnet:
-        raise ValueError("Install target-native .NET 10 or set DOTNET_BIN")
-    info = subprocess.check_output([dotnet, "--info"], env=env, text=True)
-    version = subprocess.check_output([dotnet, "--version"], env=env, text=True).strip()
-    if not re.search(r"Architecture:\s+" + architecture + r"\b", info) or not version.startswith(
-        "10."
-    ):
-        raise ValueError("Use the target-native .NET 10 SDK")
-    return dotnet
 
 
 def verify_library(library, headers, symbol_prefix, tools, env, architecture="arm64"):

@@ -19,10 +19,8 @@ class HostedWindowsTests(unittest.TestCase):
         root = self.root
         sdk = root / "sdk checkout"
         sdk.mkdir()
-        (sdk / "global.json").touch()
         command = ["-m", "tools.native_host", "--architecture", "x86_64"]
-        dotnet = str(root / "dotnet installation" / "dotnet.exe")
-        env = {"RUNNER_TEMP": str(root)}
+        env = {"RUNNER_TEMP": str(root), "SDK_NATIVE_OPTION": "selected"}
 
         with (
             patch.dict(
@@ -31,11 +29,9 @@ class HostedWindowsTests(unittest.TestCase):
                 | {
                     "NAVI_CI_ARTIFACTS": "legacy stale",
                     "VM_RUNNER_ARTIFACTS_DIR": "stale",
-                    "DOTNET_BIN": "stale",
                 },
                 clear=True,
             ),
-            patch.object(hosted_windows.shutil, "which", return_value=dotnet),
             patch.object(hosted_windows.subprocess, "run") as run,
         ):
             hosted_windows.run(sdk, command)
@@ -43,27 +39,22 @@ class HostedWindowsTests(unittest.TestCase):
         run.assert_called_once_with(
             adapters.python_command(sdk, *command),
             cwd=sdk,
-            env=dict(env, DOTNET_BIN=dotnet, VM_RUNNER_ARTIFACTS_DIR=str(root / "sdk-acceptance")),
+            env=dict(env, VM_RUNNER_ARTIFACTS_DIR=str(root / "sdk-acceptance")),
             check=True,
         )
 
-    def test_rejects_a_relative_dotnet_path(self):
-        (self.root / "global.json").touch()
+    def test_rejects_a_relative_runner_temporary_path(self):
         with (
-            patch.dict(os.environ, {"RUNNER_TEMP": str(self.root)}, clear=True),
-            patch.object(hosted_windows.shutil, "which", return_value="dotnet.exe"),
+            patch.dict(os.environ, {"RUNNER_TEMP": "relative"}, clear=True),
             patch.object(hosted_windows.subprocess, "run") as run,
         ):
-            with self.assertRaisesRegex(SystemExit, "The pinned x64 .NET SDK was not installed"):
+            with self.assertRaisesRegex(SystemExit, "absolute runner temporary directory"):
                 hosted_windows.run(self.root, ["tools/windows.py"])
 
         run.assert_not_called()
 
-    def test_local_acceptance_uses_explicit_dotnet_and_disposes_its_own_output(self):
+    def test_local_acceptance_disposes_only_its_own_output(self):
         root = self.root
-        (root / "global.json").touch()
-        dotnet = root / "x64 dotnet.exe"
-        dotnet.touch()
         retained = root / "runner artifacts"
         paths = []
 
@@ -71,25 +62,22 @@ class HostedWindowsTests(unittest.TestCase):
             self.assertEqual(argv, adapters.python_command(root, "verify.py"))
             self.assertTrue(check)
             self.assertEqual(cwd, root)
-            self.assertEqual(env["DOTNET_BIN"], str(dotnet))
             self.assertNotIn("RUNNER_TEMP", env)
             output = Path(env["VM_RUNNER_ARTIFACTS_DIR"])
             output.mkdir()
             paths.append(output)
 
         for artifacts in (None, retained):
-            env = {"DOTNET_BIN": str(dotnet)}
+            env = {}
             if artifacts is not None:
                 env["VM_RUNNER_ARTIFACTS_DIR"] = str(artifacts)
             with (
                 self.subTest(artifacts=artifacts),
                 patch.object(Path, "cwd", return_value=root),
                 patch.dict(os.environ, env, clear=True),
-                patch.object(hosted_windows.shutil, "which") as search,
                 patch.object(hosted_windows.subprocess, "run", side_effect=run),
             ):
                 main(["windows", "verify.py"])
-            search.assert_not_called()
 
         self.assertFalse(paths[0].parent.exists())
         self.assertEqual(paths[1], retained)
@@ -99,13 +87,11 @@ class HostedWindowsTests(unittest.TestCase):
         root = self.root
         sdk = root / "SDK"
         sdk.mkdir()
-        (sdk / "global.json").touch()
         (sdk / "mise.toml").write_text(
             '[tools]\n"cargo:cbindgen" = { version = "0.29.4", os = ["macos"] }\n',
             encoding="utf-8",
         )
         command = ["-m", "distribution.verify_windows"]
-        dotnet = str(root / "dotnet.exe")
         environment = {"RUNNER_TEMP": str(root), "PATH": "original path"}
         events = []
 
@@ -133,12 +119,10 @@ class HostedWindowsTests(unittest.TestCase):
                 events.append(("install", installation))
             else:
                 self.assertEqual(argv, adapters.python_command(sdk, *command))
-                self.assertEqual(env["DOTNET_BIN"], dotnet)
                 events.append(("acceptance", env["PATH"]))
 
         with (
             patch.dict(os.environ, environment, clear=True),
-            patch.object(hosted_windows.shutil, "which", return_value=dotnet),
             patch.object(hosted_windows.c_headers, "has_generated_products", return_value=True),
             patch.object(hosted_windows.c_headers, "prepare_generated") as generated,
             patch.object(hosted_windows.subprocess, "run", side_effect=run),
@@ -223,7 +207,6 @@ class HostedWindowsTests(unittest.TestCase):
         with (
             patch.object(Path, "cwd", return_value=sdk),
             patch.dict(os.environ, flags, clear=True),
-            patch.object(hosted_windows.shutil, "which") as resolve_dotnet,
             patch.object(hosted_windows.c_headers, "has_generated_products", return_value=True),
             patch.object(hosted_windows.c_headers, "prepare_generated") as generated,
             patch.object(hosted_windows.subprocess, "run") as run,
@@ -231,9 +214,7 @@ class HostedWindowsTests(unittest.TestCase):
             command = ["-m", "distribution.verify_windows"]
             main(["windows", *command])
         generated.assert_not_called()
-        resolve_dotnet.assert_not_called()
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], adapters.python_command(sdk, *command))
         self.assertEqual(run.call_args.kwargs["env"]["PATH"], str(binary.parent))
         self.assertNotIn("SDK_TOOLING_HOSTED_CBINDGEN_CACHE", run.call_args.kwargs["env"])
-        self.assertNotIn("DOTNET_BIN", run.call_args.kwargs["env"])

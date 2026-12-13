@@ -66,32 +66,6 @@ class QualityTests(QualityFixture):
         fixture_git(self.root, "add", sources[1])
         self.assertEqual(quality.source_files(self.root), sources)
 
-    def test_managed_formatting_checks_bindings_and_consumer_projects(self):
-        self.write("bindings/dotnet/src/Binding.cs")
-        self.write("fixtures/consumers/dotnet/Program.cs")
-        self.write("fixtures/acceptance/windows/src/main.rs")
-        with patch.object(quality, "run") as run:
-            quality.check(self.root, languages=["python"], dotnet=True)
-        self.assertEqual(run.call_count, 1)
-        self.assertEqual(
-            run.call_args.args[1][1:],
-            [
-                "format",
-                "whitespace",
-                ".",
-                "--folder",
-                "--verify-no-changes",
-                "--include",
-                "bindings/dotnet/",
-                "fixtures/consumers/dotnet/",
-                "--exclude",
-                "bindings/dotnet/obj/",
-                "bindings/dotnet/bin/",
-                "fixtures/consumers/dotnet/obj/",
-                "fixtures/consumers/dotnet/bin/",
-            ],
-        )
-
     def test_git_selection_keeps_tracked_ignored_files_and_skips_deleted_files(self):
         self.write(".gitignore", "owned.py\n")
         self.write("owned.py")

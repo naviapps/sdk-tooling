@@ -1,14 +1,12 @@
 """Verify repository-owned inputs are passed to the shared SDK checks."""
 
 import argparse
-import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
-from zipfile import ZipFile
 
 from sdk_tooling import sdk_checks
 
@@ -79,78 +77,6 @@ class SDKChecksTests(unittest.TestCase):
                 ):
                     self.check("swift-consumer")
                 self.assertEqual(run.call_args.kwargs["verify_dependencies"], enabled)
-
-    def test_x64_package_consumers_get_each_fixture_and_preserve_user_inputs(self):
-        self.write("fixtures/public.cs", "// Public fixture")
-        self.write("fixtures/trimming.cs", "// Trimming fixture")
-        self.write(
-            "sdk-tooling.toml",
-            """
-            [checks.nuget]
-            package_id = "Example.Bindings"
-            fixtures = ["fixtures/public.cs", "fixtures/trimming.cs"]
-            windows_x64 = true
-            """,
-        )
-        package = self.root / "package.nupkg"
-        with ZipFile(package, "w") as archive:
-            archive.writestr(
-                "Fixture.nuspec",
-                "<package><metadata><id>Example.Bindings</id><version>1.0.0</version></metadata></package>",
-            )
-        dependency = self.write("dependency.nupkg", "Fixture dependency")
-        options = self.parser.parse_args(
-            ["nuget-consumer", str(package), "--dependency", str(dependency)]
-        )
-        with (
-            patch("sys.platform", "win32"),
-            patch("sdk_tooling.consumers.nuget.zipfile.ZipFile", wraps=ZipFile) as inspect,
-            patch(
-                "sdk_tooling.consumers.nuget.select_dotnet_host",
-                return_value=("dotnet", "x64", True),
-            ) as host,
-            patch("sdk_tooling.nuget.run_isolated_consumer") as check,
-        ):
-            options.handler(options, root=self.root)
-        self.assertEqual(inspect.call_count, 1)
-        self.assertEqual(host.call_count, 1)
-        self.assertEqual(host.call_args.args[1], "x64")
-        self.assertEqual(options.package, package)
-        self.assertEqual(options.dependency, [dependency])
-        self.assertIsNone(options.windows_architecture)
-        self.assertEqual(
-            [call.kwargs["source"] for call in check.call_args_list],
-            ["// Public fixture", "// Trimming fixture"],
-        )
-        for call in check.call_args_list:
-            self.assertEqual(call.kwargs["packages"], [package, dependency])
-            self.assertEqual(
-                call.kwargs["expected_package_hashes"],
-                {
-                    path: hashlib.sha256(path.read_bytes()).hexdigest()
-                    for path in (package, dependency)
-                },
-            )
-            self.assertEqual(call.kwargs["runtime"], "win-x64")
-            self.assertEqual(call.kwargs["references"], {"Example.Bindings": "1.0.0"})
-            self.assertEqual(call.kwargs["work_parent"], self.root / ".native-build/packages")
-
-    def test_nuget_validates_all_fixture_paths_before_running_any(self):
-        self.write("fixtures/public.cs", "// Public fixture")
-        (self.root / "fixtures/directory.cs").mkdir()
-        for invalid in ("fixtures/missing.cs", "fixtures/directory.cs", "../outside.cs"):
-            with (
-                self.subTest(invalid=invalid),
-                patch("sdk_tooling.consumers.nuget.prepare_consumer") as check,
-            ):
-                self.write(
-                    "sdk-tooling.toml",
-                    '[checks.nuget]\npackage_id = "Example.Bindings"\n'
-                    f'fixtures = ["fixtures/public.cs", "{invalid}"]\n',
-                )
-                with self.assertRaisesRegex(ValueError, r"nuget\.fixtures"):
-                    self.check("nuget-consumer", "package.nupkg")
-                check.assert_not_called()
 
     def test_installed_consumer_resolves_cargo_pins_and_supplies_owned_c_options(self):
         self.write("Artifacts/CExample.framework/Headers/example.h", "/* SDK header */")

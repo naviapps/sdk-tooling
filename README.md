@@ -2,14 +2,14 @@
 
 Developer tools for native SDK build, packaging and consumer verification.
 The CLI uses standard-library Python with Rust helpers for compiler provenance.
-SwiftPM and NuGet consumers install the SDK's distributed artifacts directly.
+Consumers can use the prepared SDK packages directly.
 
 ## Documentation
 
 - [Check and format source][quality checks]
 - [Configure distribution and find its artifacts][hosted distribution]
 - [Build and verify SDK packages on Windows on Arm](#windows-on-arm)
-- [Verify installed SwiftPM, NuGet, Rust and C consumers][consumer verification]
+- [Verify installed SwiftPM, Rust and C consumers][consumer verification]
 - [Recover artifacts after a failed replacement][artifact recovery]
 
 ## Use a pinned revision
@@ -75,13 +75,7 @@ mise run check
 ```
 
 `mise install` may download the pinned tools. `mise run check` selects the pinned
-Python and Rust and tests both command paths without pip dependencies or .NET.
-To exercise the managed formatter and clean NuGet consumers with the .NET SDK
-pinned in `global.json`, run:
-
-```sh
-mise run test:dotnet
-```
+Python and Rust and tests both command paths without third-party Python dependencies.
 
 The [CI workflow][checks workflow] also runs these tests on standard
 macOS ARM64 and Windows x64 runners.
@@ -148,10 +142,10 @@ checksummed source bundle and local Git mirror supplied by its host.
 
 | Scope               | Tools and version authority                                                                                                                                                                                                                                 |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Repository checks   | `mise.toml` selects Python, formatters and linters. `global.json` pins .NET where applicable. `uv` runs the pinned CLI.                                                                                                                                     |
+| Repository checks   | `mise.toml` selects Python, formatters and linters. `uv` runs the pinned CLI.                                                                                                                                                                               |
 | Rust producers      | `rust-toolchain.toml` selects Rust, rustfmt and Clippy. Install only the standard-library targets needed by the job: both Darwin targets for universal frameworks, the appropriate MSVC target for Windows, or the WebAssembly target for browser bindings. |
 | macOS SDKs          | Select full Xcode for Swift, SwiftPM, swift-format, Clang, `xcodebuild` and Mach-O inspection. Use the macOS signing tools for framework checks. Do not install separate copies of these tools through mise.                                                |
-| Native Windows SDKs | Use Python and Rust for the host architecture, Visual Studio C++ tools with the Windows SDK, and the x64 .NET SDK pinned in `global.json` for x64 SDKs.                                                                                                     |
+| Native Windows SDKs | Use Python and Rust for the host architecture, Visual Studio C++ tools and the Windows SDK.                                                                                                                                                                 |
 | Optional jobs       | Web bindings and release packaging have separate prerequisites. Windows DLLs are built and exercised on Windows.                                                                                                                                            |
 
 ### Windows on Arm
@@ -160,15 +154,6 @@ For local x64 builds on Windows 11 ARM64, follow the [shared Windows setup]
 and run the `mise run sdk-tooling -- python` command documented by the SDK.
 Run the declared Windows plan on its required fixture with
 `sdk-tooling distribution check`.
-
-For Native AOT checks, install the same pinned .NET SDK version for ARM64.
-Set `DOTNET_ROOT_ARM64` to its installation directory if it is outside the
-standard Windows location. Tooling uses the ARM64 compiler to publish and test
-a `win-x64` executable. Ordinary managed checks use the x64 .NET SDK.
-
-For a combined NuGet package in hosted CI, add `--field windows-on-arm=true`
-to the [distribution command](#sdk-distribution) to test the same `win-x64`
-package on a Windows ARM64 runner.
 
 ## SDK repository layout
 
@@ -179,20 +164,15 @@ Keep each language's build conventions and place tests with their owning interfa
 - `crates/<role>` contains independent Rust packages. Each package owns its
   `src`, `tests`, `examples` and `benches`; C ABI callers live in the FFI package's
   `tests/c` directory.
-- `bindings/dotnet/src/<Project>` and `bindings/dotnet/tests/<Project>` contain
-  managed implementations and their tests. Document API details in C# XML
-  comments. Use the .NET guide for package installation and runnable examples.
-  A guide included in NuGet should link to repository resources by absolute URL.
 - Optional `bindings/web` contains the independent browser adapter and its tests.
 - `fixtures/consumers/<language>` contains independent package and public interface
-  consumers. The verification driver can generate a .NET project from the
-  consumer source here. Each consumer selects its inputs explicitly.
+  consumers. Each consumer selects its inputs explicitly.
 - `fixtures/acceptance/{macos,windows,browser}` contains disposable hosts that
   exercise real OS or browser behavior.
 - `distribution` contains SDK-specific packaging and verification code and tests
   for that code. The SDK selects the commands in `[distribution]`.
-- `Artifacts` contains consumer-required native binaries and provenance;
-  `ThirdParty` retains original upstream notices. These are distributed inputs.
+- `Artifacts` contains generated native binaries and their build receipts.
+  `ThirdParty` retains the original upstream notices used to build them.
 - `docs` contains cross-language guides. Reusable build mechanisms stay in this
   repository, and VM lifecycle and isolation stay in `vm-runner`.
 
@@ -202,7 +182,7 @@ GitHub distribution dispatcher and its source checkout entry point.
 
 Do not add empty directories for unsupported languages or split small modules
 merely to match a larger SDK. Keep generated output such as `.native-build`,
-`target`, `bin` and `obj` ignored. In particular, a live build lock is generated
+`Artifacts` and `target` ignored. In particular, a live build lock is generated
 runtime state, not a tracked source file; never unlink an active lock when cleaning
 or changing its tracking status.
 

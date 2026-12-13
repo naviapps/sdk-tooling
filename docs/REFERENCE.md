@@ -110,24 +110,12 @@ and `dprint.jsonc` at the root or in `.config/`, and their hidden forms at the
 root. Declare fixture exclusions there to share policy with editors and direct
 dprint commands.
 
-#### Rust and managed code
+#### Rust checks
 
-Rust formatting stays with rustfmt; cargo-machete checks all owned Cargo projects
-for unused dependencies without fetching packages or rewriting lockfiles. Its
-Windows ARM64 developer CLI uses the upstream x64 binary under Windows emulation;
-this is independent of native ARM64 SDK acceptance. Compiler warnings, Clippy and
-managed build analyzers remain in their acceptance gates.
-
-SDKs with C# include `--dotnet` for folder whitespace checks without restoring
-packages. Managed acceptance opts into `verify_style` after its normal restore and
-before building, packaging or running tests. It checks unused imports/private code
-and non-public unused parameters in the selected project and its evaluated project
-references, preserving build properties without another restore. Public APIs, native callbacks and dynamic entry points
-are not inferred to be dead code from a missing local reference.
-
-Pass literal property values to the managed helpers. They escape values for the
-MSBuild command line. Use the compiler's own syntax for project options such as
-C# `PathMap`.
+Rust formatting stays with rustfmt. Cargo Machete checks owned Cargo projects
+for unused dependencies without fetching packages or rewriting lockfiles.
+On Windows ARM64 it uses the upstream x64 binary under emulation.
+Clippy and workspace tests run in the SDK's acceptance gates.
 
 ## Shared source workflow
 
@@ -140,19 +128,11 @@ Keep the SDK's mise task on a specific Tooling commit for distribution.
 Rebuild a retained native artifact when its recorded Tooling inputs change.
 
 The default runs the same Swift tests and standalone consumer on macOS 26
-and 27. Source checks run on macOS 27. Override `source-macos` to select 26 or
-`source-target` to select an SDK-specific Make target.
+and 27. The source job runs the SDK's `make check-source` on macOS 27.
+Use `source-macos` to select macOS 26 for that job.
 
-Set `windows` to `rust` for x64 workspace tests, `bindings` to also test the
-managed bindings declared in `[checks]`, or `managed` to install .NET for an
-SDK-specific source check. Set `windows-fixture` to run the checkout's
-`.github/check-windows.ps1` after shared checks. That fixture always runs in
-`managed` mode. Use `platform` to select `all`, `macos`, or `windows`.
-
-The optional `native-aot` input runs the SDK's manual win-x64 package check.
-Declare the Rust, .NET and cbindgen pins in the SDK. The launcher provisions
-cbindgen, and the SDK's `distribution.verify_windows` module prepares its
-headers and runs the `--native-aot` acceptance.
+Set `windows` to `rust` to run x64 workspace tests. Use `platform` to select
+`all`, `macos`, or `windows`.
 
 ## Distribution CLI
 
@@ -173,13 +153,6 @@ commands = [
 
 [distribution.windows]
 commands = [["sdk-tooling", "python", "distribution/check_windows.py", "{temp}"]]
-
-[distribution.nuget]
-package_id = "Example.NativeSDK"
-project = "bindings/dotnet/NativeSDK.csproj"
-nuget_config = "build/NuGet.Config"
-readme = "README.md"
-license = "LICENSE"
 ```
 
 Keep only the platforms and operations the SDK supports. The host tables are
@@ -196,7 +169,6 @@ Accepted arguments retain leading and trailing spaces.
 ```sh
 sdk-tooling distribution plan --root /path/to/sdk
 sdk-tooling distribution check --root /path/to/sdk
-sdk-tooling distribution pack-nuget --root /path/to/sdk --runtime osx-arm64 --result package-names.txt
 ```
 
 `plan` prints the distribution configuration as JSON. `check` executes the
@@ -205,17 +177,6 @@ Review the checkout before executing commands from it and provision its native
 toolchains on the host. These commands can run from a local checkout with any
 remote or without a Git remote.
 
-`pack-nuget` packs the selected runtimes. A local plan for packaging alone can
-declare just `[distribution.nuget]`. Select the managed project and package
-inputs under [NuGet package publication](#nuget-package-publication).
-
-SDKs with custom or dependent packages can set `pack = "distribution/pack_nuget.py"`
-to run their own packer. With `--result`, the packer writes the verified filename
-to a new UTF-8 file in an existing directory. Custom packers list the primary
-package filename first, followed by any dependency filenames on separate lines.
-Local and hosted checks require distinct `.nupkg` filenames usable on every
-supported platform. Use `sdk-tooling nuget-consumer PACKAGE.nupkg` from the SDK
-root to exercise its configured consumer.
 For native frameworks, use `sdk-tooling xcframework` to build,
 `sdk-tooling xcframework --ensure` to reuse verified local frameworks or build
 them when needed, and `sdk-tooling xcframework-archive --output PATH` to archive
@@ -251,15 +212,13 @@ exact `[tasks.sdk-tooling]` pin in `mise.toml`.
 After host setup, the dispatcher compares the pinned CLI's plan with the plan
 it approved, then runs `distribution check --platform` for that host. macOS and Linux use
 the SDK's mise environment when configured and pass the pinned CLI to Make in `SDK_TOOLING`.
-Windows uses the x64 .NET SDK selected by `global.json` when present.
 
 When updating the SDK Tooling pin, remove `--driver-prepares-headers` from
 Windows commands. The selected SDK driver owns any header preparation.
 
 The SDK receives its own commit in `GITHUB_SHA`. The dispatcher clears inherited
 checkout credentials and VM Runner source settings. The Windows fixture launcher
-sets `DOTNET_BIN` and `VM_RUNNER_ARTIFACTS_DIR` for the installed SDK and
-temporary output. Reproduce a previous run with both its dispatcher revision and
+sets `VM_RUNNER_ARTIFACTS_DIR` for the SDK to record its results. Reproduce a previous run with both its dispatcher revision and
 its producer pin.
 
 Manual distribution checks on `main` can reuse the Windows x64 cbindgen
@@ -268,11 +227,10 @@ architecture and version before saving it, then runs the SDK's build and tests
 in the fresh checkout. Older tooling revisions install the generator for that
 run.
 
-A `[distribution.linux]` plan runs on a GitHub-hosted Ubuntu runner. Its job
-runs independently of the macOS and Windows package builds, which allows a
-Linux check alongside the combined NuGet plan.
+A `[distribution.linux]` plan runs on a GitHub-hosted Ubuntu runner independently
+of the macOS and Windows jobs.
 
-### Framework and NuGet artifacts
+### Native artifacts
 
 For macOS SDKs with `[native]`, the workflow checks the committed inputs,
 regenerates the XCFrameworks, and runs the Swift tests and standalone SwiftPM
@@ -288,41 +246,10 @@ Set `prepare-native: true` in the SDK source workflow and provide a
 `make prepare-native` target so both Swift toolchains build the local framework
 before resolving the package.
 
-When a plan builds separate Windows NuGet packages, it can export the accepted
-packages and receipts. Download them from the successful run with
-`gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-nuget-windows-*'`.
+The Windows plan can retain SDK-owned evidence in `VM_RUNNER_ARTIFACTS_DIR`.
+Download the Windows evidence from the successful run with
+`gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-windows-native-*'`.
 Workflow artifacts are retained for seven days.
-
-A combined NuGet check requires both platform plans, `global.json`, `[native]`,
-a packer under `[distribution.nuget]`, and
-[consumer fixtures in `[checks.nuget]`](#installed-nuget-consumers).
-The Windows plan exports `sdk-windows` and the workflow restores its tree under
-`.native-build/windows` on macOS. The packer accepts repeated `--runtime` values
-and reports its primary package filename to `--result`, followed by any
-dependency package filenames separated by LF. Keep those packages and their
-`.nupkg.json` receipts under `.native-build/packages`, covering `osx-arm64`,
-`osx-x64` and `win-x64`.
-
-The workflow checks the same package set on macOS ARM64, Rosetta x64 and
-Windows x64, with optional [Windows on Arm coverage](../README.md#windows-on-arm).
-For a transient failure in one Windows NuGet consumer, rerun that job from the
-original workflow run. It downloads the combined package by the macOS job's
-artifact ID and checks the digest of its package and receipt set again. This
-digest covers the receipt even when the SDK delivers one package. This works
-while the artifact is available. Packaged desktop fixtures such as MSIX
-installation run in the Windows producer. Rerunning the producer also reruns
-its dependent jobs.
-Start a new distribution run when the inputs change or the original run
-lacks the Windows host you need. See [GitHub's job rerun guide].
-
-A downloaded combined artifact has its primary package at the root and
-dependencies under `dependencies/`. Place them in one local feed.
-When the Windows plan exports a separate adapter under `sdk-nuget-companions`,
-use the adapter and combined core from the same successful run. The
-[package consumer](#installed-nuget-consumers) verifies the supplied archives
-and the workflow rechecks package and receipt bytes after execution.
-
-[GitHub's job rerun guide]: https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs#re-running-a-specific-job-in-a-workflow
 
 ## Native artifacts and provenance
 
@@ -569,10 +496,9 @@ source/tool policy; the caller supplies `inspect` for PE inspection and
 SDKs still own native input/rendering fixtures. See
 [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
 
-SDKs with one native Windows x64 product can use
-`windows_delivery.X64Acceptance` for the host toolchain, locked Rust checks,
-receipt-verified DLL staging and C fixture execution. The SDK selects its
-fixtures, managed build properties and package acceptance rules.
+For x64 drivers, `windows_delivery.locked_fetch_args` selects locked dependencies,
+`stage_verified_library` stages the DLL and MSVC import library, and
+`export_native` copies the verified inventory to an evidence directory.
 
 When an SDK builds a native package for a pinned dependency, pass the trusted
 HTTPS repository URL and full lowercase Git commit SHA from the dependency's
@@ -585,7 +511,7 @@ Windows receipts use schema 2; macOS framework receipts use schema 3.
 For a local x64 build on Windows 11 ARM64, install ARM64 Python, the SDK-pinned
 ARM64 Rust toolchain with the `x86_64-pc-windows-msvc` target, Visual Studio C++
 components for both ARM64 and x64, and the Windows SDK. The SDK's Windows driver
-builds x64 binaries and runs x64 managed consumers under emulation.
+builds x64 binaries and runs x64 native fixtures under emulation.
 
 Select ARM64-hosted MSVC for the x64 target with
 `windows.native_msvc_environment("arm64", target_architecture="x64")`.
@@ -593,14 +519,7 @@ The helper selects the matching Visual Studio components and checks that
 the compiler and linker are ARM64 executables from `HostARM64/x64`. It verifies
 the first VC and Windows SDK libraries on `LIB` against the selected x64
 directories and sets the target-specific Cargo linker and C compiler paths.
-For an SDK build that also needs .NET, set `DOTNET_BIN` to the absolute path
-of the installed x64 .NET 10 executable. The default Microsoft installer path
-on ARM64 is `C:\Program Files\dotnet\x64\dotnet.exe`.
-[Microsoft .NET installation paths](https://learn.microsoft.com/en-us/dotnet/core/install/windows#path-differences)
-
-Use `windows.native_environment("arm64", target_architecture="x64")`.
-The helper validates the executable's PE machine and SDK version and selects the
-corresponding .NET root for child processes. Pass the resulting environment and
+Pass the resulting environment and
 tools to `windows.build_library(..., architecture="x64", native_host="arm64")`.
 The builder rechecks the selected ARM64 host and its x64 MSVC environment,
 requires the pinned ARM64 Rust compiler and installed x64 standard library, and
@@ -609,97 +528,17 @@ the SDK's responsibility. SDK entry points use the host architecture by default.
 
 For hosted Windows checks, the SDK's tooling loader verifies the pinned checkout
 and calls `hosted_windows` with the SDK's acceptance command. The launcher gives
-the command the verified tooling checkout and revision, the .NET executable on
-`PATH`, and an evidence directory under `RUNNER_TEMP`. The workflow selects the
-Python, Rust and .NET versions, and the SDK's command verifies the architecture
-and artifacts.
+the command the verified tooling checkout and revision and an evidence directory
+under `RUNNER_TEMP`. The workflow selects Python and Rust, and the SDK's command
+verifies the architecture and artifacts.
 
 Local Windows runs can use the same distribution plan without `RUNNER_TEMP`.
-Set `DOTNET_BIN` to the absolute path of the x64 .NET executable when it is
-outside `PATH`. The launcher disposes of its temporary outputs after the check.
+The launcher disposes of its temporary outputs after the check.
 An existing VM Runner job can retain evidence in its `VM_RUNNER_ARTIFACTS_DIR`.
 
 The launcher makes the pinned cbindgen available on `PATH` for SDKs that
 generate C headers. The acceptance driver prepares its headers with its chosen
 target environment before building or checking the native artifacts.
-
-### NuGet package publication
-
-`nuget.pack_native` builds receipt-checked NuGet packages with the standard
-MSBuild Pack target. The project owns package metadata and layout. The packer
-compares its emitted dependency requirements to the evaluated project.
-
-For a single native product, the producer selects these files relative to its
-checkout. The package ID must match the evaluated MSBuild project. The project
-packs the selected readme and license at `README.md` and `LICENSE` respectively.
-Consumer tests are configured separately.
-
-```toml
-[distribution.nuget]
-package_id = "Example.Core"
-project = "src/Managed/Bridge.csproj"
-nuget_config = "build/NuGet.Config"
-readme = "docs/package.md"
-license = "COPYING"
-```
-
-The packer includes retained files from the native product's notice directory
-under `licenses/`. Set `notice_prefix` to select a different archive directory.
-Select one or more of `osx-arm64`, `osx-x64` and `win-x64`, or set
-`require_all = true` to require all three. With `verify_headers = true`, the
-packer checks retained macOS declarations before generation and uses the
-prepared Windows declarations for Windows-only packaging. Both switches default
-to false. The receipt records the producer manifest, `mise.toml` when present,
-and the verified native and managed inputs.
-
-A driver can call `nuget.pack_declared(root, runtimes)` and optionally supply a
-verified product from that checkout as `native=`. Independent fixtures can
-call `nuget.pack_native` with their selected files. Hosted checks still read
-`native = true` plans and execute the producer's pinned tooling revision.
-When updating that revision, replace `native = true` with the five fields above.
-Drivers that previously imported `native_package_project` or
-`native_package_files` can select those same paths from the producer declaration.
-
-Custom entry points can use `nuget.pack_native_cli(pack)` to share runtime
-arguments and exclusive result-file writing. The callback takes the selected
-runtimes and returns the package path. Set `require_all=True` for a combined-only
-package or `package_sources=True` when the callback accepts `sources`.
-Set `multiple=True` when the callback returns an ordered package set with the
-primary package first. The multi-package entry point requires `--result`.
-`nuget.publish_package_set` stages archives and their original receipts in the
-destination feed, checks the selected runtime list and digests, and restores
-the previous files if publication fails.
-`nuget.native_package_product` prepares declarations and selects the Windows
-inputs or XCFramework for a single-product SDK.
-Use `distribution pack-nuget --package-source PATH` to resolve dependencies from
-an explicit feed with a fresh staging cache. Repeat the option for each feed.
-The packer rejects input changes before publication.
-The `managedInputs` receipt includes checkout-local MSBuild, NuGet and Roslyn
-directory settings. The packer discovers standard settings for the managed
-project and analyzer settings for explicitly listed linked C# source files.
-Declare custom imports and other additional inputs in `input_files`.
-MSBuild writes new packages with a fixed ZIP timestamp. Identical native and
-managed inputs under the same packaging toolchain can reproduce the unsigned
-archive bytes. Separately rebuilding native inputs can change identifiers,
-debug metadata or signatures.
-The Windows builder uses MSVC `/Brepro` for the final DLL link. Debug databases
-can still vary by checkout path, so keep each PDB with its own native build
-receipt.
-The native producer lock covers receipt capture and verification. Staging checks
-the library digest from that receipt. On macOS the packer extracts the selected
-runtime's slice from the staged universal library, ad-hoc signs the standalone
-dylib and verifies its architecture and signature.
-The package receipt records both the verified native source digest and the digest
-of each delivered member, and the package audit checks those delivered bytes.
-Repository and project URLs in the package use HTTP or HTTPS without credentials,
-query strings, or fragments. Pass
-`forbidden_nuspec_elements` to `nuget.audit_package` for a package-specific
-metadata restriction.
-When one SDK builds multiple Windows products, its packer can select the
-product's accepted output directory with `windows_output_root` and the exact
-verified inventory with `windows_source_inputs`.
-The packer stages the package and its JSON receipt before replacing the accepted pair.
-See [consumer verification](#consumer-verification) for independent package and runtime checks.
 
 ### Recover previous artifacts
 
@@ -710,11 +549,9 @@ identifies a retained rollback directory beside the destination. The build's
 temporary staging cleanup preserves that directory.
 
 Stop publishers for the affected output and resolve the reported filesystem
-error. Recover the framework bundle and its matching build receipt, a Windows
-native output directory with its build receipt, or a NuGet package with its
-matching `.nupkg.json` receipt. Verify the recovered
-outputs against the SDK revision that produced them. For NuGet, check the archive
-digest against its receipt. Remove the rollback directory after verification.
+error. Recover the framework bundle or Windows native output directory with its
+matching build receipt. Verify the recovered outputs against the SDK revision
+that produced them and remove the rollback directory.
 
 ## Consumer verification
 
@@ -725,7 +562,7 @@ with `sdk-tooling python SCRIPT` or modules with `sdk-tooling python -m MODULE`.
 
 The shared source workflow runs [Markdown formatting and local link checks](../.github/workflows/check-docs.yml)
 alongside source checks on pushes and pull requests. A manual run uses its selected
-platform checks. NuGet distribution verification checks the packaged README.
+platform checks.
 Use a distinct concurrency group for each push so each pushed revision completes
 its checks. Pull request runs can supersede each other.
 
@@ -738,61 +575,12 @@ The [shared source workflow](#shared-source-workflow) calls the
 [Swift matrix](../.github/workflows/check-swift.yml) and the
 [Windows x64 check step](../.github/actions/test-rust-windows/action.yml).
 
-### C ABI and .NET project checks
+### C ABI checks
 
-For Windows contributor checks, `test-windows-bindings` builds the SDK's
-workspace `cdylib` packages for `x86_64-pc-windows-msvc`. It reads the DLL paths
-from Cargo's compiler artifact messages and stages those DLLs beside each
-.NET fixture in its temporary output directory. It runs the x64 apphost when
-the build produces one, or uses the selected x64 .NET to run the assembly.
-Declare the packages and projects in `sdk-tooling.toml`:
-
-```toml
-[checks.windows_bindings]
-packages = ["example-ffi"]
-projects = ["bindings/dotnet/tests/Example.Tests/Example.Tests.csproj"]
-```
-
-If `projects` is omitted, the command uses `[bindings].dotnet_project`. Optional
-`arguments` are passed to each fixture. On a prepared Windows host, run
-`sdk-tooling test-windows-bindings` with a tooling revision that provides the
-command. These source fixtures run independently of
-the release package and native build receipts.
-
-`c_compiler` invokes Clang or MSVC for C callers. `dotnet` runs, builds and
-packs managed projects. `artifacts.stage_native` stages verified native bytes.
-`check-binding c` and `check-binding dotnet` run the SDK's C ABI and managed
-project fixtures. Use `sdk-tooling check-binding c --help` or
-`sdk-tooling check-binding dotnet --help` to see their runtime options before
-setting up an SDK. The `[checks.bindings]` section selects the fixture inputs.
-The managed check runs the built assembly selected by the fixture project, including
-a custom assembly name. On macOS it supports a custom output directory inside the
-checkout.
-Both Windows managed and NuGet consumers check the Windows host and
-Python executable with `IsWow64Process2` and the Python PE machine, then require
-matching .NET 10 before restoring packages. Set `DOTNET_BIN` to the matching
-executable if several architectures are installed. On macOS, the managed check
-gets its library from `framework` in `[checks.rust_c.c]`. On Windows, it builds the
-fixture in a disposable output directory with the normal framework and runtime
-subdirectories, then stages the selected DLL beside the assembly.
-
-For local macOS checks, `DOTNET_BIN` can be an executable on `PATH` or a path
-relative to the directory where you run SDK Tooling, such as `./tools/dotnet`.
-SDK-owned Python fixtures can call `sdk_tooling.check_options.macos_dotnet_rid`
-with the selected .NET executable, the SDK's working directory and environment.
-It queries the SDK's `osx-arm64` or `osx-x64` identifier through MSBuild evaluation
-from that working directory, which preserves SDK selection through `global.json`.
-
-The standalone managed and NuGet fixtures also accept
-`--windows-architecture x64` on Windows ARM64. Select the x64 .NET 10 executable
-by absolute path with `DOTNET_BIN`, for example
-`C:\vm-runner\tools\dotnet-x64\dotnet.exe` on a worker provisioned with both SDKs.
-The tooling checks the executable's PE machine and SDK before restoring,
-then uses the `win-x64` runtime for dependency resolution. The managed fixture
-checks its staged DLL before building and runs the copy through the selected
-x64 .NET executable. For an accepted x64 DLL in another directory, use
-`--native-root`. The NuGet fixture uses its fresh local package feed and cache.
-Each fixture reports successful execution under emulation after it exits.
+Use `sdk-tooling check-binding c` to compile and execute the fixture named by
+`[checks.bindings].abi_fixture`. The default macOS framework comes from
+`[checks.rust_c.c].framework`. Pass `--library` to check another accepted library.
+The compilation uses Clang on macOS or MSVC on Windows.
 
 The standalone Windows C fixture selects verified native MSVC tools and checks
 the staged SDK DLL and linked fixture executable match the selected architecture.
@@ -802,31 +590,6 @@ native host. To run an x64 DLL on native ARM64 Windows, pass
 Keep the MSVC import library beside the DLL. This uses ARM64-hosted MSVC and
 reports successful execution under x64 emulation.
 The SDK selects its default fixtures and native acceptance policy.
-
-### Installed NuGet consumers
-
-Declare the package ID and at least one independent C# consumer source file
-in `sdk-tooling.toml`.
-
-```toml
-[checks.nuget]
-package_id = "Example.Bindings"
-fixtures = ["fixtures/consumers/dotnet/Program.cs"]
-```
-
-`sdk-tooling nuget-consumer PACKAGE.nupkg` checks all fixture paths before
-running each fixture against a private temporary feed. Package IDs are compared
-without regard to ASCII letter case.
-The restored packages must match the supplied archives by SHA-256.
-These consumer projects ignore parent-directory MSBuild and central package
-settings and discard inherited restore sources and caches.
-They also ignore inherited .NET startup hooks and runtime lookup overrides.
-Every archive passed with `--dependency` must appear in the restored graph.
-The command preserves the .NET SDK selected in the invoking checkout. Python
-callers of `sdk_tooling.nuget.run_isolated_consumer` can provide `sdk_root` to
-preserve SDK selection when staging the consumer under a separate directory.
-
-See [NuGet packing and recovery](#nuget-package-publication).
 
 ### External SwiftPM consumers
 

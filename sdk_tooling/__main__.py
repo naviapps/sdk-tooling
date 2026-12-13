@@ -73,7 +73,6 @@ def main(argv=None):
         distribution,
         quality,
         sdk_checks,
-        windows_bindings,
         xcframework_archive,
     )
 
@@ -112,7 +111,6 @@ def main(argv=None):
     distribution.add_command(commands)
     sdk_checks.add_commands(commands)
     binding_checks.add_commands(commands)
-    windows_bindings.add_command(commands)
     commands.add_parser(
         "windows",
         help="Run an SDK-owned Windows x64 validation command",
