@@ -6,7 +6,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, call, patch
 
 from sdk_tooling import artifacts, windows_delivery
 
@@ -281,7 +281,9 @@ class WindowsAcceptanceTests(unittest.TestCase):
             root=self.root,
             abi_headers=lambda *, windows: [self.public_header],
         )
-        stack.enter_context(patch.object(windows_delivery, "ffi_product", return_value=self.native))
+        self.product = stack.enter_context(
+            patch.object(windows_delivery, "ffi_product", return_value=self.native)
+        )
         self.headers = stack.enter_context(
             patch.object(windows_delivery.c_headers, "prepare_generated")
         )
@@ -315,7 +317,15 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
         self.headers.assert_called_once_with(self.root, env=self.env)
         self.windows["build_library"].assert_called_once_with(
-            self.native, self.env, self.tools, "x64", native_host="arm64"
+            self.native,
+            self.env,
+            self.tools,
+            "x64",
+            native_host="arm64",
+            output_root=None,
+            source_inputs=None,
+            inspect=None,
+            stage_extra=None,
         )
         self.assertEqual(self.env["RUSTUP_AUTO_INSTALL"], "0")
         candidate = self.compile_c.call_args.kwargs["cwd"]
@@ -374,6 +384,55 @@ class WindowsAcceptanceTests(unittest.TestCase):
             artifacts.hashes(artifacts.files(exported), exported),
             artifacts.hashes(artifacts.files(self.built), self.built),
         )
+
+    def test_selected_products_keep_independent_builds_and_hosted_exports(self):
+        def source_inputs():
+            return self.native_receipt["inputs"]
+
+        def inspect(_library):
+            return {"exports": self.native_receipt["exports"]}
+
+        def stage_extra(stage, _notices):
+            (stage / "include").mkdir()
+
+        for product in ("recognition", "rendering"):
+            with self.subTest(product=product):
+                self.windows["verify_artifact"].reset_mock()
+                receipt_name = f"fixture-{product}-windows.json"
+                self.accept(
+                    product=product,
+                    receipt_name=receipt_name,
+                    source_inputs=source_inputs,
+                    inspect=inspect,
+                    stage_extra=stage_extra,
+                )
+
+                self.assertEqual(self.product.call_args, call(self.root, product))
+                self.assertEqual(self.headers.call_args, call(self.root, env=self.env))
+                options = {
+                    "output_root": self.root / ".native-build/windows" / product,
+                    "source_inputs": source_inputs,
+                    "inspect": inspect,
+                }
+                self.assertEqual(
+                    self.windows["build_library"].call_args,
+                    call(
+                        self.native,
+                        self.env,
+                        self.tools,
+                        "x64",
+                        native_host="arm64",
+                        stage_extra=stage_extra,
+                        **options,
+                    ),
+                )
+                self.assertEqual(
+                    self.windows["verify_artifact"].call_args_list,
+                    [call(self.native, "x64", environment=self.env, **options)] * 2,
+                )
+                exported = self.evidence / "sdk-windows" / product / windows_delivery.RID
+                self.assertEqual((exported / self.dll.name).read_bytes(), self.dll.read_bytes())
+                self.assertTrue((self.evidence / receipt_name).is_file())
 
     def test_build_only_skips_the_runtime_gate_and_evidence(self):
         del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]
@@ -463,6 +522,22 @@ class WindowsAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Native staging changed"):
             self.accept()
         self.compile_c.assert_not_called()
+
+    def test_requires_packaged_headers_to_match_source_before_running_c(self):
+        published = self.built / "include/windows/fixture.h"
+        published.parent.mkdir(parents=True)
+        published.write_bytes(b"changed package header")
+        self.native_receipt["outputs"].update(artifacts.hashes([published], self.built))
+        artifacts.write_json(self.native_record, self.native_receipt)
+        with self.assertRaisesRegex(ValueError, "Native staging changed"):
+            self.accept()
+        self.compile_c.assert_not_called()
+
+        published.write_bytes(self.public_header.read_bytes())
+        self.native_receipt["outputs"].update(artifacts.hashes([published], self.built))
+        artifacts.write_json(self.native_record, self.native_receipt)
+        self.accept()
+        self.compile_c.assert_called_once()
 
     def test_c_fixture_cannot_introduce_an_unverified_header_for_the_next_fixture(self):
         consumer = self.root / "independent.c"

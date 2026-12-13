@@ -552,6 +552,14 @@ and its working directory. `configure_environment` can select SDK-specific
 build options after MSVC detection. `validate_dependencies` can verify locked
 dependency sources in that environment after Cargo fetch and before building.
 
+For a workspace with several native libraries, pass a declared artifact ID as
+`product`. Each library builds under `.native-build/windows/<product>/win-x64`
+and exports under `sdk-windows/<product>/win-x64` in the evidence directory.
+Drivers can supply `source_inputs` and `inspect` for additional source and PE
+policies and `stage_extra` to arrange the published headers and notices.
+When the package has an `include/` directory, C callers use those headers after
+verifying the bytes against the source hashes.
+
 A callback can run desktop checks with a timeout and return extra receipt
 fields. The helper verifies the inputs and artifact bytes around those checks.
 A named receipt enables evidence export. SDKs can select build-only mode or

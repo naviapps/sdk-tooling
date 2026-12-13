@@ -62,11 +62,16 @@ def _ordinary_path(path):
     return not (path.is_symlink() or path.is_junction())
 
 
-def export_native(built, inventory, artifact_root):
+def export_native(built, inventory, artifact_root, *, product=None):
     """Export an exact accepted x64 build and receipt under the caller's build lock."""
     built = Path(built).resolve(strict=True)
     root = Path(artifact_root).resolve()
-    destination = root / "sdk-windows" / RID
+    parent = root / "sdk-windows"
+    if product is not None:
+        if not isinstance(product, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", product):
+            raise ValueError("Windows native export requires a native product ID")
+        parent /= product
+    destination = parent / RID
 
     def require_new_output():
         parent = destination.parent.resolve()
@@ -91,17 +96,24 @@ def export_native(built, inventory, artifact_root):
         stage.rename(destination)
 
 
-def _stage_c_headers(native, candidate, inputs):
+def _stage_c_headers(native, built, candidate, inputs):
     include = native.ffi / "include"
+    packaged = built / "include"
+    has_packaged_headers = packaged.exists() or not _ordinary_path(packaged)
     staged = {}
     for source in native.abi_headers(windows=True):
         relative = source.relative_to(native.root).as_posix()
         digest = inputs.get(relative)
-        header = candidate / "include" / source.relative_to(include)
         if not isinstance(digest, str):
             raise ValueError(f"Windows native receipt is missing a C header: {relative}")
-        artifacts.stage_native(ordinary_file(native.root, relative), header, expected_sha256=digest)
-        staged[header.relative_to(candidate).as_posix()] = digest
+        name = Path("include") / source.relative_to(include)
+        header = (
+            ordinary_file(built, name)
+            if has_packaged_headers
+            else ordinary_file(native.root, relative)
+        )
+        artifacts.stage_native(header, candidate / name, expected_sha256=digest)
+        staged[name.as_posix()] = digest
     return staged
 
 
@@ -203,6 +215,10 @@ def accept_x64(
     c_standard="c17",
     c_flags=(),
     environment=None,
+    product=None,
+    source_inputs=None,
+    inspect=None,
+    stage_extra=None,
 ):
     """Build one SDK and run its Windows x64 acceptance on a native Windows host.
 
@@ -212,6 +228,9 @@ def accept_x64(
     validate_dependencies can check locked sources after Cargo fetch.
     The SDK fixture receives the candidate and command runner and returns extra
     receipt fields. The launcher may supply its prepared environment.
+    A declared product selects a separate build and export directory. A custom
+    inspector and source inventory are shared by the build and verifier, and
+    stage_extra defines the SDK's published headers and notice layout.
     Build-only mode ends before tests. Return the host architecture.
     """
     root = Path(root).resolve(strict=True)
@@ -254,8 +273,15 @@ def accept_x64(
     if validate_dependencies is not None:
         validate_dependencies(env)
     c_headers.prepare_generated(root, env=env)
-    native = ffi_product(root)
-    built = windows.build_library(native, env, tools, "x64", native_host=host)
+    native = ffi_product(root, product)
+    artifact_options = {
+        "output_root": root / ".native-build/windows" / product if product is not None else None,
+        "source_inputs": source_inputs,
+        "inspect": inspect,
+    }
+    built = windows.build_library(
+        native, env, tools, "x64", native_host=host, stage_extra=stage_extra, **artifact_options
+    )
     if build_only:
         if support_inputs(root) != support:
             raise ValueError("SDK inputs changed during the Windows build")
@@ -271,7 +297,9 @@ def accept_x64(
         artifacts.build_lock(output_dir),
         temporary_workspace(output_dir, prefix="windows-x64-") as candidate,
     ):
-        verified, native_receipt = windows.verify_artifact(native, "x64", environment=env)
+        verified, native_receipt = windows.verify_artifact(
+            native, "x64", environment=env, **artifact_options
+        )
         toolchain = {"backend": "msvc", "host": windows.MSVC_TARGETS[host], "target": TARGET}
         if verified != built or native_receipt.get("toolchain") != toolchain:
             raise ValueError("Windows x64 library differs from the selected host build")
@@ -280,7 +308,7 @@ def accept_x64(
         include_dir = candidate / "include"
         outputs = native_receipt["outputs"]
         staged = {path.name: outputs[path.name] for path in (dll, import_library)}
-        staged.update(_stage_c_headers(native, candidate, native_receipt["inputs"]))
+        staged.update(_stage_c_headers(native, built, candidate, native_receipt["inputs"]))
         native_receipt_digest = artifacts.file_sha256(built / "native-build.json")
         inventory = outputs | {"native-build.json": native_receipt_digest}
 
@@ -315,7 +343,10 @@ def accept_x64(
         if sdk_fixture is not None:
             extras = sdk_fixture(candidate, run)
             verify_inputs()
-        if windows.verify_artifact(native, "x64", environment=env) != (built, native_receipt):
+        if windows.verify_artifact(native, "x64", environment=env, **artifact_options) != (
+            built,
+            native_receipt,
+        ):
             raise ValueError("The Windows native build changed during acceptance")
 
         if receipt_name is not None:
@@ -338,6 +369,6 @@ def accept_x64(
             evidence_dir = vm_environment.artifacts_dir(env) or output_dir
             evidence_dir.mkdir(parents=True, exist_ok=True)
             if evidence_dir.resolve() != output_dir.resolve():
-                export_native(built, inventory, evidence_dir)
+                export_native(built, inventory, evidence_dir, product=product)
             artifacts.write_json(evidence_dir / receipt_name, receipt | extras)
     return host

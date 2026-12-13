@@ -117,15 +117,21 @@ def inspect_pe(
     return {"machine": hex(machine), "exports": named, "imports": imports}
 
 
-def verify_library(library, headers, symbol_prefix, architecture="arm64", *, inspector=inspect_pe):
-    """Verify the native SDK's public ABI and static CRT from the DLL bytes."""
-    machine = MSVC_MACHINES[architecture]
+def public_exports(headers, symbol_prefix):
+    """Read the declared C function names from the published headers."""
     text = "\n".join(Path(header).read_text() for header in headers)
     if not re.fullmatch(r"[A-Za-z_]\w*", symbol_prefix):
         raise ValueError("A C identifier prefix is required")
     expected = set(re.findall(r"\b(" + re.escape(symbol_prefix) + r"\w*)\s*\(", text))
     if not expected:
         raise ValueError("The SDK's C header must declare public exports")
+    return expected
+
+
+def verify_library(library, headers, symbol_prefix, architecture="arm64", *, inspector=inspect_pe):
+    """Verify the native SDK's public ABI and static CRT from the DLL bytes."""
+    machine = MSVC_MACHINES[architecture]
+    expected = public_exports(headers, symbol_prefix)
     imports = inspector(Path(library), machine, expected)["imports"]
     if any(re.search(r"vcruntime|msvcp\d|ucrtbase|api-ms-win-crt", name) for name in imports):
         raise ValueError("Native DLL requires a separately installed VC/UCRT runtime")
