@@ -23,6 +23,7 @@ _FIXTURE_SOURCE_EXTENSIONS = {
     ".h",
     ".in",
     ".json",
+    ".ps1",
     ".py",
     ".rs",
     ".swift",

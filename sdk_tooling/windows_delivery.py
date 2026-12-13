@@ -98,6 +98,7 @@ def accept_x64(
     build_only=False,
     require_fingerprint=True,
     c_standard="c17",
+    c_flags=(),
 ):
     """Build one SDK and run its Windows x64 acceptance on a native Windows host.
 
@@ -111,8 +112,8 @@ def accept_x64(
     env, tools = windows.native_msvc_environment(host, target_architecture="x64")
     env["RUSTUP_AUTO_INSTALL"] = "0"
 
-    def run(*command, cwd=root):
-        subprocess.run(command, cwd=cwd, env=env, check=True)
+    def run(*command, cwd=root, timeout=None):
+        subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout)
 
     def source_identity():
         return acceptance_source(
@@ -184,6 +185,7 @@ def accept_x64(
             include_dirs=[native.ffi / "include"],
             libraries=[import_library],
             standard=c_standard,
+            flags=c_flags,
             style="msvc",
             cwd=candidate,
             env=env,

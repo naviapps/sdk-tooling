@@ -221,10 +221,12 @@ class WindowsAcceptanceTests(unittest.TestCase):
             self.assertEqual(
                 (candidate / self.imports.name).read_bytes(), self.imports.read_bytes()
             )
-            run("owned-fixture", candidate)
+            run("owned-fixture", candidate, timeout=180)
             return {"desktopFixture": {"result": "passed"}}
 
-        host = self.accept(receipt_name="fixture-windows.json", sdk_fixture=sdk_fixture)
+        host = self.accept(
+            receipt_name="fixture-windows.json", sdk_fixture=sdk_fixture, c_flags=("/MT",)
+        )
 
         self.assertEqual(host, "arm64")
         self.windows["native_msvc_environment"].assert_called_once_with(
@@ -244,6 +246,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             include_dirs=[self.native.ffi / "include"],
             style="msvc",
             standard="c17",
+            flags=("/MT",),
             env=self.env,
             cwd=candidate,
         )
@@ -264,6 +267,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
         self.assertEqual(self.command.call_args_list[-2].kwargs["cwd"], candidate)
         self.assertEqual(self.command.call_args_list[-1].kwargs["cwd"], self.root)
+        self.assertEqual(self.command.call_args_list[-1].kwargs["timeout"], 180)
         self.assertFalse(candidate.exists())
         record = json.loads((self.evidence / "fixture-windows.json").read_text())
         self.assertEqual(

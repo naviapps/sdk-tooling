@@ -143,6 +143,7 @@ class AdapterTests(unittest.TestCase):
                 "fixtures/acceptance/macos/acceptance.py",
                 "fixtures/acceptance/windows/Cargo.lock",
                 "fixtures/acceptance/windows/src/main.rs",
+                "fixtures/acceptance/windows/verify-package.ps1",
             ]
             for name in [
                 *sources,
@@ -157,7 +158,7 @@ class AdapterTests(unittest.TestCase):
             evidence = adapters.support_inputs(root)
             self.assertEqual({name for name in evidence if not name.startswith("@")}, set(sources))
             self.assertIn("@sdk-tooling/sdk_tooling/consumers/swiftpm.py", evidence)
-            fixture = "fixtures/consumers/c/main.c"
+            fixture = "fixtures/acceptance/windows/verify-package.ps1"
             (root / fixture).write_bytes(b"modified")
             self.assertNotEqual(adapters.support_inputs(root)[fixture], evidence[fixture])
 
