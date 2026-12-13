@@ -57,7 +57,9 @@ class NativeInputsTests(unittest.TestCase):
         self.builder.receipt.write_text(
             json.dumps(
                 {
-                    "productionSources": [str(p.relative_to(self.root)) for p in self.production],
+                    "productionSources": [
+                        p.relative_to(self.root).as_posix() for p in self.production
+                    ],
                     "buildScriptInputRoots": [],
                     "buildScriptInputDirectories": [],
                 }
@@ -100,7 +102,7 @@ class NativeInputsTests(unittest.TestCase):
         receipt = dict(
             schema=3,
             configuration=self.builder.configuration,
-            productionSources=[str(p.relative_to(self.root)) for p in self.production],
+            productionSources=[p.relative_to(self.root).as_posix() for p in self.production],
             buildScriptInputRoots=roots,
             buildScriptInputDirectories=directories,
             toolInputs=self.builder.tool_inputs(),
