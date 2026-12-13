@@ -105,6 +105,48 @@ def _stage_c_headers(native, candidate, inputs):
     return staged
 
 
+def run_c_fixtures(
+    dll,
+    fixtures,
+    *,
+    include_dir,
+    tools,
+    env,
+    verify_inputs,
+    standard="c17",
+    flags=(),
+    arguments=None,
+):
+    """Run x64 C callers beside the staged DLL, checking accepted inputs between runs."""
+    candidate = dll.parent
+    import_library = dll.with_suffix(".dll.lib")
+    verify_inputs()
+    windows.require_pe_machine(dll, "x64")
+    separate_work = len(fixtures) > 1 or arguments is not None
+    for index, fixture in enumerate(fixtures, start=1):
+        work = candidate
+        if separate_work:
+            work = candidate / f"c-{index}"
+            work.mkdir()
+        executable = candidate / ("abi.exe" if index == 1 else f"abi-{index}.exe")
+        c_compiler.compile_c(
+            fixture,
+            output=executable,
+            compiler=[tools / "cl.exe"],
+            include_dirs=[include_dir],
+            libraries=[import_library],
+            standard=standard,
+            flags=flags,
+            style="msvc",
+            cwd=work,
+            env=env,
+        )
+        windows.require_pe_machine(executable, "x64")
+        argv = arguments(fixture, work) if arguments is not None else ()
+        subprocess.run((executable, *argv), cwd=work, env=env, check=True)
+        verify_inputs()
+
+
 def accept_manifest(root, *, env):
     """Run independent C callers declared for the SDK's Windows x64 acceptance."""
     checks = read_section(root, "checks")
@@ -258,31 +300,17 @@ def accept_x64(
             if artifacts.hashes(artifacts.files(built), built) != inventory:
                 raise ValueError("The Windows native build changed during acceptance")
 
-        verify_inputs()
-        windows.require_pe_machine(dll, "x64")
-        separate_work = len(fixture_inputs) > 1 or c_arguments is not None
-        for index, fixture in enumerate(fixture_inputs, start=1):
-            work = candidate
-            if separate_work:
-                work = candidate / f"c-{index}"
-                work.mkdir()
-            executable = candidate / ("abi.exe" if index == 1 else f"abi-{index}.exe")
-            c_compiler.compile_c(
-                fixture,
-                output=executable,
-                compiler=[tools / "cl.exe"],
-                include_dirs=[include_dir],
-                libraries=[import_library],
-                standard=c_standard,
-                flags=c_flags,
-                style="msvc",
-                cwd=work,
-                env=env,
-            )
-            windows.require_pe_machine(executable, "x64")
-            arguments = c_arguments(fixture, work) if c_arguments is not None else ()
-            run(executable, *arguments, cwd=work)
-            verify_inputs()
+        run_c_fixtures(
+            dll,
+            fixture_inputs,
+            include_dir=include_dir,
+            tools=tools,
+            env=env,
+            verify_inputs=verify_inputs,
+            standard=c_standard,
+            flags=c_flags,
+            arguments=c_arguments,
+        )
         extras = {}
         if sdk_fixture is not None:
             extras = sdk_fixture(candidate, run)
