@@ -303,6 +303,15 @@ may be declared in the FFI manifest or inherited from the workspace. Registry an
 Rust-runtime retention accept the same optional notice directory and reject
 parent paths or symlinked ancestors.
 
+Applications that already own their Rust build and receipts can use the standalone
+`sdk_tooling/macos_framework.py` module from a pinned SDK Tooling revision. Pass
+two compiled dylib paths, relative header names and bytes, the module map and
+notice bytes to `create_xcframework`. It stages a versioned framework, checks the
+Mach-O slices and signs the bundle ad hoc before running Xcode's XCFramework
+packager. `verify_library` checks the architecture, minimum OS, install name and
+public symbols. `verify_signature` checks the staged framework's signature.
+The caller owns its input provenance, receipt and final publication.
+
 See [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
 
 ### Generated C headers and module maps

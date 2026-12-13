@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sdk_tooling import ffi, windows, xcframework
+from sdk_tooling import ffi, macos_framework, windows, xcframework
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
 from sdk_tooling.xcframework import DEP_INFO_PARSER, XcframeworkBuilder, dep_info_sources
@@ -210,6 +210,7 @@ class NativeInputsTests(unittest.TestCase):
             for sections, message in (
                 (arm64 + x64.replace("_fixture_abi_version", "_unexpected"), "C header on x86_64"),
                 (x64 + arm64.replace("_fixture_abi_version", "_unexpected"), "C header on arm64"),
+                (arm64 + x64 + "_fixture_abi_version\n", "duplicate exports"),
                 (arm64, "one Mach-O inspection"),
                 (arm64 + arm64, "one Mach-O inspection"),
             ):
@@ -247,6 +248,64 @@ class NativeInputsTests(unittest.TestCase):
             del builds["arm64"]
             with self.assertRaisesRegex(ValueError, "one Mach-O inspection result"):
                 self.builder.verify_platform(library)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires Xcode framework tools")
+    def test_framework_stage_carries_caller_files_and_native_contract(self):
+        stage = self.root / "stage"
+        stage.mkdir()
+        output = stage / "CFixture.xcframework"
+        source = self.write("fixture.c", "unsigned int fixture_abi_version(void) { return 1u; }\n")
+        slices = []
+        install_name = macos_framework.framework_install_name("CFixture")
+        for architecture in ("arm64", "x86_64"):
+            slice_path = self.root / f"{architecture}.dylib"
+            subprocess.run(
+                [
+                    "xcrun",
+                    "clang",
+                    "-target",
+                    f"{architecture}-apple-macos26.0",
+                    "-dynamiclib",
+                    "-install_name",
+                    install_name,
+                    source,
+                    "-o",
+                    slice_path,
+                ],
+                check=True,
+            )
+            slices.append(slice_path)
+        header = b"unsigned int fixture_abi_version(void);\n"
+        module_map = b'framework module CFixture { header "public/Foo.h" export * }\n'
+        notice = b"fixture notice\n"
+        macos_framework.create_xcframework(
+            output,
+            self.root,
+            module="CFixture",
+            bundle_identifier="org.example.fixture",
+            version="0.1.0",
+            minimum_macos="26.0",
+            libraries=slices,
+            headers={"public/Foo.h": header},
+            module_map=module_map,
+            notices=notice,
+            expected_exports={"_fixture_abi_version"},
+        )
+        framework = output / "macos-arm64_x86_64/CFixture.framework"
+        self.assertEqual((framework / "Headers/public/Foo.h").read_bytes(), header)
+        self.assertEqual((framework / "Modules/module.modulemap").read_bytes(), module_map)
+        self.assertEqual((framework / "Resources/ThirdPartyNotices.txt").read_bytes(), notice)
+        self.assertEqual((framework / "Versions/Current").readlink(), Path("A"))
+        info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], "org.example.fixture")
+        self.assertEqual(info["MinimumOSVersion"], "26.0")
+        macos_framework.verify_signature(framework)
+        macos_framework.verify_library(
+            framework / "CFixture",
+            minimum_macos="26.0",
+            install_name=install_name,
+            expected_exports={"_fixture_abi_version"},
+        )
 
     def test_scoped_notices_and_specification_exclude_unrelated_host_material(self):
         self.write("ThirdParty/Product/LICENSE", "product-only notice")
@@ -357,7 +416,7 @@ class NativeInputsTests(unittest.TestCase):
             "rust_tools.py",
         }
         windows_sources = {"windows.py", "workspaces.py"}
-        for name in expected_shared | windows_sources | {"xcframework.py"}:
+        for name in expected_shared | windows_sources | {"xcframework.py", "macos_framework.py"}:
             (package / name).write_text(name, encoding="utf-8")
         parser = tooling / DEP_INFO_PARSER
         parser.parent.mkdir(parents=True)
@@ -375,6 +434,7 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(windows, "__file__", str(package / "windows.py")),
             patch.object(xcframework, "__file__", str(package / "xcframework.py")),
             patch.object(xcframework.rust_tools, "__file__", str(package / "rust_tools.py")),
+            patch.object(macos_framework, "__file__", str(package / "macos_framework.py")),
         ):
             windows_inputs = windows.tool_inputs()
             mac_inputs = self.builder.tool_inputs()
@@ -384,7 +444,8 @@ class NativeInputsTests(unittest.TestCase):
             )
             self.assertEqual(
                 set(mac_inputs),
-                expected_shared | {"xcframework.py", DEP_INFO_PARSER.as_posix()},
+                expected_shared
+                | {"xcframework.py", "macos_framework.py", DEP_INFO_PARSER.as_posix()},
             )
             (destination / "native-build.json").write_text(
                 json.dumps(
@@ -406,6 +467,10 @@ class NativeInputsTests(unittest.TestCase):
             self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
             (package / "xcframework.py").write_text("new framework tool", encoding="utf-8")
             parser.write_text("new parser", encoding="utf-8")
+            self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
+            self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
+            mac_inputs = self.builder.tool_inputs()
+            (package / "macos_framework.py").write_text("new framework helper", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
             mac_inputs = self.builder.tool_inputs()

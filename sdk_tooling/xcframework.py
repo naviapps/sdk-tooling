@@ -4,13 +4,12 @@ import json
 import os
 import plistlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from . import rust_tools
+from . import macos_framework, rust_tools
 from .artifacts import (
     build_lock,
     canonical_relative,
@@ -28,7 +27,6 @@ from .manifest import MANIFEST
 from .native_plan import product_options, sdk_relative_path, select_product
 
 DEP_INFO_PARSER = Path("crates/rustc-dep-info/src/main.rs")
-ARCHITECTURES = {"arm64", "x86_64"}
 
 
 def dep_info_sources(paths, *, expected_sha256, cwd, env):
@@ -58,22 +56,9 @@ def run(*arguments, env=None, cwd=None):
     return subprocess.check_output(list(map(str, arguments)), env=env, cwd=cwd, text=True).strip()
 
 
-def _macho_slices(library, *command, env, heading="architecture"):
-    output = subprocess.check_output(["xcrun", *command, str(library)], env=env, text=True)
-    prefix, *sections = re.split(
-        rf"^{re.escape(str(library))} \({heading} (\w+)\):\n",
-        output,
-        flags=re.M,
-    )
-    slices = dict(zip(sections[::2], sections[1::2], strict=True))
-    if prefix.strip("\n") or len(sections) != 4 or slices.keys() != ARCHITECTURES:
-        raise ValueError("Expected one Mach-O inspection result per architecture")
-    return slices
-
-
 def abi_probe_architecture():
     architecture = os.uname().machine
-    if architecture not in ARCHITECTURES:
+    if architecture not in macos_framework.ARCHITECTURES:
         raise ValueError("The macOS ABI probe requires an arm64 or x86_64 process")
     return architecture
 
@@ -147,9 +132,9 @@ class XcframeworkBuilder(FfiProduct):
 
     def tool_inputs(self):
         root = Path(__file__).resolve().parents[1]
-        return tool_input_hashes(Path(__file__), Path(rust_tools.__file__)) | hashes(
-            [root / DEP_INFO_PARSER], root
-        )
+        return tool_input_hashes(
+            Path(__file__), Path(rust_tools.__file__), Path(macos_framework.__file__)
+        ) | hashes([root / DEP_INFO_PARSER], root)
 
     def _production_sources(self, parser_sha256, env=None):
         selected = set()
@@ -311,36 +296,16 @@ class XcframeworkBuilder(FfiProduct):
         return {"_" + name for name in symbols}
 
     def verify_symbols(self, library, env=None):
-        expected = self.public_symbols()
-        slices = _macho_slices(
-            library, "nm", "-arch", "all", "-gjU", env=env, heading="for architecture"
-        )
-        for architecture, output in slices.items():
-            actual = set(output.strip("\n").splitlines())
-            if actual != expected:
-                raise ValueError(
-                    f"Native exports differ from the C header on {architecture}: "
-                    + str(sorted(actual ^ expected))
-                )
+        macos_framework.verify_symbols(library, expected_exports=self.public_symbols(), env=env)
 
     @property
     def _install_name(self):
-        return f"@rpath/{self.module}.framework/Versions/A/{self.module}"
+        return macos_framework.framework_install_name(self.module)
 
     def verify_platform(self, library, env=None):
-        architectures = set(run("xcrun", "lipo", "-archs", library, env=env).split())
-        if architectures != ARCHITECTURES:
-            raise ValueError("Native framework must contain exactly arm64 and x86_64")
-
-        for output in _macho_slices(library, "vtool", "-show-build", env=env).values():
-            if re.findall(r"^\s*platform (\S+)", output, re.M) != ["MACOS"] or re.findall(
-                r"^\s*minos (\S+)", output, re.M
-            ) != [self.minimum_macos]:
-                raise ValueError("Native platform/minimum OS differs from the SDK policy")
-        install_names = _macho_slices(library, "otool", "-arch", "all", "-D", env=env)
-        for architecture, install_name in install_names.items():
-            if install_name != self._install_name + "\n":
-                raise ValueError(f"Native framework install name differs on {architecture}")
+        macos_framework.verify_platform(
+            library, minimum_macos=self.minimum_macos, install_name=self._install_name, env=env
+        )
 
     def verify(self, env=None, *, inspect_native=True):
         receipt = json.loads(self.receipt.read_text())
@@ -390,9 +355,7 @@ class XcframeworkBuilder(FfiProduct):
                 raise ValueError("Native framework library is missing from its receipt")
             self.verify_platform(library, env)
             self.verify_symbols(library, env)
-            subprocess.run(
-                ["codesign", "--verify", "--strict", str(framework)], env=env, check=True
-            )
+            macos_framework.verify_signature(framework, env=env)
             self.probe_abi(library, env, expected_sha256=digest)
         print(
             "Native artifact matches production sources, toolchain, ABI and retained notices: "
@@ -500,60 +463,24 @@ class XcframeworkBuilder(FfiProduct):
             destination = self.root / "Artifacts"
             output = stage / self.artifact.name
             stage.mkdir()
-            framework = work / (self.module + ".framework")
-            contents = framework / "Versions/A"
-            for name in ("Headers", "Modules", "Resources"):
-                (contents / name).mkdir(parents=True)
-                (framework / name).symlink_to("Versions/Current/" + name)
-            (framework / "Versions/Current").symlink_to("A")
-            (framework / self.module).symlink_to("Versions/Current/" + self.module)
-            library = contents / self.module
-            run(
-                "xcrun",
-                "lipo",
-                "-create",
-                *[
+            macos_framework.create_xcframework(
+                output,
+                work,
+                module=self.module,
+                bundle_identifier=self.bundle_identifier,
+                version=self.version,
+                minimum_macos=self.minimum_macos,
+                libraries=(
                     self.target_directory / target / "release" / ("lib" + self.library + ".dylib")
                     for target in self.targets
-                ],
-                "-output",
-                library,
-                env=env,
-            )
-            run("xcrun", "strip", "-S", library, env=env)
-            self.verify_platform(library, env)
-            self.verify_symbols(library, env)
-            for header in self.headers:
-                destination_header = contents / "Headers" / header.relative_to(self.ffi / "include")
-                destination_header.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(header, destination_header)
-            shutil.copyfile(self.module_map, contents / "Modules/module.modulemap")
-            version = self.version
-            (contents / "Resources/Info.plist").write_bytes(
-                plistlib.dumps(
-                    dict(
-                        CFBundleIdentifier=self.bundle_identifier,
-                        CFBundleName=self.module,
-                        CFBundleExecutable=self.module,
-                        CFBundlePackageType="FMWK",
-                        CFBundleVersion=version,
-                        CFBundleShortVersionString=version,
-                        MinimumOSVersion=self.minimum_macos,
-                    )
-                )
-            )
-            # Keep verbatim notices without deep framework paths in Git checkouts
-            # on Windows. Original files remain independently retained in the SDK.
-            (contents / "Resources/ThirdPartyNotices.txt").write_bytes(self.notices())
-            # An anonymous local signature seals the complete framework; no key is used.
-            run("codesign", "--force", "--sign", "-", "--timestamp=none", framework, env=env)
-            run(
-                "xcodebuild",
-                "-create-xcframework",
-                "-framework",
-                framework,
-                "-output",
-                output,
+                ),
+                headers={
+                    header.relative_to(self.ffi / "include").as_posix(): header.read_bytes()
+                    for header in self.headers
+                },
+                module_map=self.module_map.read_bytes(),
+                notices=self.notices(),
+                expected_exports=self.public_symbols(),
                 env=env,
             )
             record = dict(
