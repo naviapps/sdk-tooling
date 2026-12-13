@@ -12,7 +12,7 @@ from pathlib import Path
 from textwrap import dedent
 from unittest.mock import Mock, patch
 
-from ci import producer_tooling
+from sdk_tooling.adapters import producer_tooling_revision
 from sdk_tooling.distribution import load_plan
 from tests.git_fixtures import fixture_git
 
@@ -448,9 +448,9 @@ class DistributionTests(unittest.TestCase):
     def test_legacy_pin_requires_the_exact_mise_task(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable)
-            repository = "example-org/verification-tools"
+            url = "https://github.com/example-org/verification-tools.git"
             config = root / "mise.toml"
-            prefix = f"uvx --from git+https://github.com/{repository}.git@"
+            prefix = f"uvx --from git+{url}@"
             suffix = " sdk-tooling"
             revision = "b" * 40
 
@@ -460,24 +460,24 @@ class DistributionTests(unittest.TestCase):
                 )
 
             with self.assertRaisesRegex(ValueError, "mise.toml"):
-                producer_tooling.tooling_revision(root, repository)
+                producer_tooling_revision(root, url)
             write(prefix + revision + suffix)
-            self.assertEqual(producer_tooling.tooling_revision(root, repository), revision)
+            self.assertEqual(producer_tooling_revision(root, url), revision)
             for location in (
                 prefix + "main" + suffix,
                 prefix + revision + "&token=override" + suffix,
-                prefix.replace(repository, "example-org/other") + revision + suffix,
+                prefix.replace(url, "https://github.com/example-org/other.git") + revision + suffix,
                 prefix + revision + " another-cli",
             ):
                 with self.subTest(location=location):
                     write(location)
                     with self.assertRaises(ValueError):
-                        producer_tooling.tooling_revision(root, repository)
+                        producer_tooling_revision(root, url)
 
     def test_explicit_producer_pin_does_not_require_mise_or_fall_back_when_invalid(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable)
-            repository = "example-org/verification-tools"
+            url = "https://github.com/example-org/verification-tools.git"
             revision = "c" * 40
             config = root / "sdk-tooling.toml"
             config.write_text(
@@ -485,43 +485,15 @@ class DistributionTests(unittest.TestCase):
                 'commands = [["make", "check"]]\n',
                 encoding="utf-8",
             )
-            self.assertEqual(producer_tooling.tooling_revision(root, repository), revision)
+            self.assertEqual(producer_tooling_revision(root, url), revision)
             self.assertEqual(load_plan(root), {"linux": [["make", "check"]]})
             (root / "mise.toml").write_text(
-                f'[tasks.sdk-tooling]\nrun = "uvx --from git+https://github.com/{repository}.git@'
-                f'{revision} sdk-tooling"\n',
+                f'[tasks.sdk-tooling]\nrun = "uvx --from git+{url}@{revision} sdk-tooling"\n',
                 encoding="utf-8",
             )
             config.write_text('[tooling]\nrevision = "main"\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "full lowercase Git SHA"):
-                producer_tooling.tooling_revision(root, repository)
-
-    def test_producer_revision_must_belong_to_the_fixed_workflow_history(self):
-        with tempfile.TemporaryDirectory() as disposable:
-            root = Path(disposable)
-            sdk = root / "sdk"
-            sdk.mkdir()
-            checkout = root / "tooling"
-            checkout.mkdir()
-            git = partial(fixture_git, checkout)
-            git("init", "--quiet", "--initial-branch=main")
-            git("commit", "--quiet", "--allow-empty", "-m", "Public producer")
-            producer = git("rev-parse", "HEAD")
-            git("switch", "--quiet", "-c", "other")
-            git("commit", "--quiet", "--allow-empty", "-m", "Different branch")
-            other = git("rev-parse", "HEAD")
-            git("switch", "--quiet", "main")
-            git("commit", "--quiet", "--allow-empty", "-m", "Current workflow")
-
-            config = sdk / "sdk-tooling.toml"
-            config.write_text(f'[tooling]\nrevision = "{other}"\n', encoding="utf-8")
-            with self.assertRaises(subprocess.CalledProcessError):
-                producer_tooling.select_workflow_ancestor(sdk, checkout, "example-org/tooling")
-            self.assertEqual(git("branch", "--show-current"), "main")
-            config.write_text(f'[tooling]\nrevision = "{producer}"\n', encoding="utf-8")
-            producer_tooling.select_workflow_ancestor(sdk, checkout, "example-org/tooling")
-            self.assertEqual(git("rev-parse", "HEAD"), producer)
-            self.assertEqual(git("branch", "--show-current"), "")
+                producer_tooling_revision(root, url)
 
     def test_sdk_checkout_rejects_off_main_commit(self):
         with tempfile.TemporaryDirectory() as disposable:

@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 adapters = import_module("sdk_tooling.adapters")
 c_headers = import_module("sdk_tooling.c_headers")
 manifest = import_module("sdk_tooling.manifest")
-producer_tooling = import_module("ci.producer_tooling")
 distribution = import_module("sdk_tooling.distribution")
 exact_cbindgen_pin = import_module("sdk_tooling.hosted_windows").exact_cbindgen_pin
 git_context = import_module("sdk_tooling.git_context")
@@ -239,7 +238,7 @@ def main(argv=None):
     env = child_environment(args.revision)
     verify_checkout(source, args.revision, sdk_repository, env, require_main=True)
     plan = distribution.load_plan(source)
-    pin = producer_tooling.tooling_revision(source, repository)
+    pin = adapters.producer_tooling_revision(source, f"https://github.com/{repository}.git")
     if args.mode == "plan":
         write_output(**workflow_plan(source, plan, pin))
         return
