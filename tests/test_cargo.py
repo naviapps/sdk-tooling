@@ -240,7 +240,10 @@ class CargoTests(unittest.TestCase):
         if arguments == ["rustc", "--print", "sysroot"]:
             return str(self.sysroot).encode()
         if arguments[0] == "git":
-            if arguments[1:] == ["rev-parse", "--show-toplevel", "--verify", "HEAD"]:
+            if arguments[1:4] == ["rev-parse", "--show-toplevel", "--verify"] and arguments[-1] in (
+                "HEAD",
+                "HEAD^{commit}",
+            ):
                 return f"{self.git_root}\n{self.git_sha}\n".encode()
             if arguments[1] == "status":
                 return self.git_dirty
@@ -422,6 +425,47 @@ class CargoTests(unittest.TestCase):
         self.select(malicious)
         with self.assertRaisesRegex(RuntimeError, "link or unsupported"):
             self.dependencies().provenance()
+
+    def test_locked_git_checkout_rejects_wrong_metadata_source_or_lock_version(self):
+        package = self.add_git()
+        url = "https://github.com/naviapps/LicenseKit.git"
+        checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
+        source = package["source"]
+        self.write_lock()
+        with patch.object(subprocess, "check_output", side_effect=self.command):
+            for invalid in (None, source.replace("?rev=", "?branch=")):
+                with (
+                    self.subTest(source=invalid),
+                    self.assertRaisesRegex(ValueError, "metadata must select one immutable"),
+                ):
+                    package["source"] = invalid
+                    cargo_module.locked_git_checkouts(
+                        self.root, checkout, target=TARGETS[0], environment=self.env
+                    )
+            package["source"] = source
+            package["version"] = "9.0.0"
+            with self.assertRaisesRegex(RuntimeError, "no exact Cargo.lock identity"):
+                cargo_module.locked_git_checkouts(
+                    self.root, checkout, target=TARGETS[0], environment=self.env
+                )
+
+    def test_locked_git_checkout_rejects_head_at_another_commit(self):
+        self.add_git()
+        checkout = {
+            "private-dep": {
+                "git": "https://github.com/naviapps/LicenseKit.git",
+                "rev": self.git_sha,
+            }
+        }
+        self.write_lock()
+        self.git_sha = "b" * 40
+        with (
+            patch.object(subprocess, "check_output", side_effect=self.command),
+            self.assertRaisesRegex(ValueError, "checkout for private-dep differs"),
+        ):
+            cargo_module.locked_git_checkouts(
+                self.root, checkout, target=TARGETS[0], environment=self.env
+            )
 
     def test_git_requires_exact_lock_identity_clean_head_and_source_bytes(self):
         self.add_git()

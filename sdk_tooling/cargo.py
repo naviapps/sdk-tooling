@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from .git_context import inspection_environment, repository_environment, source_url
 from .registry_sources import index_archive, select_notices
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -221,6 +222,92 @@ def _command(arguments, root, env, *, operation):
     ) from None
 
 
+def _offline_environment(environment):
+    env = {
+        key: value
+        for key, value in environment.items()
+        if not any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET"))
+        and key not in ("SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS")
+    }
+    env.update(
+        CARGO_NET_OFFLINE="true",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+    )
+    return env
+
+
+def _locked_metadata(root, target, env):
+    metadata = json.loads(
+        _command(
+            [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--offline",
+                "--format-version",
+                "1",
+                "--filter-platform",
+                target,
+            ],
+            root,
+            env,
+            operation="Cargo metadata",
+        )
+    )
+    if Path(metadata["workspace_root"]).resolve() != root:
+        raise RuntimeError("Cargo resolved a different workspace root")
+    return metadata
+
+
+def git_package_identity(url, revision):
+    return f"git+{url}?rev={revision}#{revision}"
+
+
+def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment=None):
+    """Locate exact Git packages in the producer's existing Cargo cache without fetching."""
+    root = Path(root).resolve(strict=True)
+    env = _offline_environment(repository_environment(environment))
+    env["RUSTUP_AUTO_INSTALL"] = "0"
+    lock = _lock_index(_read(root / "Cargo.lock"))
+    packages = _locked_metadata(root, target, env)["packages"]
+    checkouts = {}
+    for name, pin in dependencies.items():
+        url, revision = source_url(pin["git"]), pin["rev"]
+        if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+            raise ValueError("Cargo Git dependencies require full immutable revisions")
+        matches = [package for package in packages if package["name"] == name]
+        if len(matches) != 1 or matches[0].get("source") != git_package_identity(url, revision):
+            raise ValueError(f"Cargo metadata must select one immutable {name} dependency")
+        (package,) = matches
+        _locked_package(lock, package)
+        manifest = Path(package["manifest_path"])
+        if (
+            not manifest.is_absolute()
+            or manifest.name != "Cargo.toml"
+            or manifest.is_symlink()
+            or not manifest.is_file()
+        ):
+            raise ValueError("Cargo Git dependency must have an ordinary manifest")
+        crate = manifest.resolve(strict=True).parent
+        identity = _command(
+            ["git", "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"],
+            crate,
+            inspection_environment(env),
+            operation="Git checkout identity",
+        )
+        location, delimiter, head = identity.decode().rstrip("\r\n").rpartition("\n")
+        if not delimiter or head != revision:
+            raise ValueError(f"Cargo checkout for {name} differs from its pinned revision")
+        checkout = Path(location.removesuffix("\r")).resolve(strict=True)
+        if not crate.is_relative_to(checkout):
+            raise ValueError("Cargo Git dependency manifest is outside its checkout")
+        if checkouts.setdefault(url, checkout) != checkout:
+            raise ValueError("Each Cargo Git repository requires one resolved checkout")
+    return checkouts
+
+
 def _distinct_fields(fields):
     result = dict(fields)
     if len(result) != len(fields):
@@ -331,42 +418,12 @@ class CargoDependencies:
         if isinstance(packages, str) or isinstance(targets, str) or not packages or not targets:
             raise ValueError("Select package names and at least one target")
         self.roots, self.targets = sorted(set(packages)), sorted(set(targets))
-        self.env = {
-            key: value
-            for key, value in env.items()
-            if not any(word in key.upper() for word in ("TOKEN", "PASSWORD", "SECRET"))
-            and key not in ("SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS")
-        }
-        self.env.update(
-            CARGO_NET_OFFLINE="true",
-            GIT_TERMINAL_PROMPT="0",
-            GIT_CONFIG_GLOBAL=os.devnull,
-            GIT_CONFIG_NOSYSTEM="1",
-        )
+        self.env = _offline_environment(env)
         selected, workspace, features = {}, set(), {}
         target_metadata = {} if _metadata is None else _metadata
         for target in self.targets:
             if target not in target_metadata:
-                metadata = json.loads(
-                    _command(
-                        [
-                            "cargo",
-                            "metadata",
-                            "--locked",
-                            "--offline",
-                            "--format-version",
-                            "1",
-                            "--filter-platform",
-                            target,
-                        ],
-                        self.root,
-                        self.env,
-                        operation="Cargo metadata",
-                    )
-                )
-                if Path(metadata["workspace_root"]).resolve() != self.root:
-                    raise RuntimeError("Cargo resolved a different workspace root")
-                target_metadata[target] = metadata
+                target_metadata[target] = _locked_metadata(self.root, target, self.env)
             metadata = target_metadata[target]
             descriptors = {p["id"]: p for p in metadata["packages"]}
             members = set(metadata["workspace_members"])

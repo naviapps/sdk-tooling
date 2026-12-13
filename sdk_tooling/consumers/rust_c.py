@@ -9,7 +9,8 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 
-from .. import windows
+from .. import vm_environment, windows
+from ..cargo import git_package_identity
 from ..workspaces import temporary_workspace
 from . import c_framework, rust_git
 from .workspace import _source_revision
@@ -33,6 +34,11 @@ def add_arguments(parser):
         action="append",
         metavar="HTTPS_URL=PATH",
         help="Complete local mirror or bundle for an additional SDK Git repository",
+    )
+    parser.add_argument(
+        "--git-dependencies-from-lock",
+        action="store_true",
+        help="Use Cargo.lock's already fetched Git checkouts if no delivery was supplied",
     )
     parser.add_argument(
         "--evidence",
@@ -108,12 +114,15 @@ def check_installed(
                 "Rust modes must name valid features and cover the public SDK packages"
             )
         rust_options["modes"] = rust_modes
-    if args.git_dependency_source:
+    if args.git_dependency_source or args.git_dependencies_from_lock:
         if not dependencies or "rust" not in selected:
             raise ValueError("Select the installed Rust consumer and declare its SDK Git sources")
-        rust_options["dependency_sources"] = rust_git._local_dependency_sources(
-            args.git_dependency_source, rust_git._dependency_pins(dependencies)
-        )
+        if args.git_dependency_source:
+            rust_options["dependency_sources"] = rust_git._local_dependency_sources(
+                args.git_dependency_source, rust_git._dependency_pins(dependencies)
+            )
+        elif vm_environment.source_manifest() is None:
+            rust_options["git_dependencies_from_lock"] = True
     if "c" in selected and sys.platform != "darwin":
         raise ValueError("The installed C framework consumer requires owned macOS acceptance")
     destination = args.evidence
@@ -176,7 +185,7 @@ def check_installed(
             rust["target"] = windows.MSVC_TARGETS[args.windows_architecture]
         if dependencies:
             rust["gitDependencies"] = {
-                name: rust_git._git_identity(pin["git"], pin["rev"])
+                name: git_package_identity(pin["git"], pin["rev"])
                 for name, pin in dependencies.items()
             }
         if registry_dependencies:

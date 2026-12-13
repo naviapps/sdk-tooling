@@ -9,6 +9,7 @@ import tomllib
 from pathlib import Path
 
 from .. import windows
+from ..cargo import git_package_identity, locked_git_checkouts
 from ..cargo_build import completed_artifacts
 from ..git_context import source_url
 from ..rust_tools import compiled_tool
@@ -203,10 +204,6 @@ def _rust_manifest(
     return text
 
 
-def _git_identity(url, revision):
-    return f"git+{url}?rev={revision}#{revision}"
-
-
 def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verified=False):
     """Compile the immutable tooling source before creating the client's Cargo home."""
     if not compiler_verified:
@@ -370,12 +367,17 @@ def _run_rust(
     *,
     dependencies=None,
     dependency_sources=None,
+    git_dependencies_from_lock=False,
     modes=None,
     mode_completed=None,
     registry_dependencies=None,
     windows_architecture=None,
 ):
     run = runner or _run
+    target = windows.MSVC_TARGETS.get(windows_architecture)
+    require_dependency_head = dependency_sources is None
+    if require_dependency_head and git_dependencies_from_lock:
+        dependency_sources = locked_git_checkouts(root, dependencies, target=target or "host-tuple")
     env = _environment(work, rust=True, windows_architecture=windows_architecture)
     windows_host = None
     rustc = "rustc"
@@ -401,7 +403,6 @@ def _run_rust(
     if not cargo:
         raise ValueError("Select the SDK's Rust toolchain before running the Rust consumer")
     host_target = None
-    target = windows.MSVC_TARGETS.get(windows_architecture)
     if modes or target:
         env["RUSTUP_AUTO_INSTALL"] = "0"
         version = run([rustc, "-vV"], cwd=work, env=env).stdout.splitlines()
@@ -450,7 +451,7 @@ def _run_rust(
                 pin,
                 None,
                 name=f"dependency-{index}.git",
-                require_head=dependency_sources is None,
+                require_head=require_dependency_head,
             )
     fixture = root / "fixtures/consumers/rust"
     client = work / "client"
@@ -477,9 +478,10 @@ def _run_rust(
     # The fresh consumer has no lockfile. Fetch resolves it before downloading;
     # metadata and execution below use the resulting lockfile offline.
     run([cargo, "fetch", *target_flags], cwd=client, env=env)
-    expected = _git_identity(git_url, revision)
+    expected = git_package_identity(git_url, revision)
     extra_identities = {
-        name: _git_identity(pin["git"], pin["rev"]) for name, pin in (dependencies or {}).items()
+        name: git_package_identity(pin["git"], pin["rev"])
+        for name, pin in (dependencies or {}).items()
     }
     lock = (client / "Cargo.lock").read_bytes()
     locked_packages = tomllib.loads(lock.decode())["package"]

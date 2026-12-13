@@ -14,8 +14,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from sdk_tooling import cargo as cargo_module
 from sdk_tooling import windows
 from sdk_tooling.artifacts import files, hashes
+from sdk_tooling.cargo import git_package_identity
 from sdk_tooling.consumers import c_framework, rust_c, rust_git, workspace
 from tests.filesystem_fixtures import write_pe
 
@@ -155,10 +157,21 @@ class InstalledConsumersTests(unittest.TestCase):
     def test_additional_sdk_uses_exact_file_only_delivery(self):
         root = self.repository()
         source, row = self.dependency_repository()
-        revision = row["revision"]
+        producer_cache = self.directory("producer-cache")
+        source = source.rename(producer_cache / source.name)
+        manifest = source / "Cargo.toml"
+        manifest.touch()
+        self.commit(source)
+        revision = workspace._git(source, "rev-parse", "HEAD")
+        workspace._git(source, "checkout", "--quiet", "--detach", revision)
+        extra = git_package_identity(DEPENDENCY_URL, revision)
+        (root / "Cargo.lock").write_text(
+            'version = 4\n\n[[package]]\nname = "dependency"\nversion = "0.1.0"\n'
+            f'source = "{extra}"\n',
+            encoding="utf-8",
+        )
         self.rust_fixture(root, ("configuration-storage",), revision)
         producer, tree = workspace._source_revision(root, None)
-        extra = f"git+{DEPENDENCY_URL}?rev={revision}#{revision}"
         sources = {
             "configuration-storage": f"git+{GIT_URL}?rev={producer}#{producer}",
             "dependency": extra,
@@ -170,9 +183,35 @@ class InstalledConsumersTests(unittest.TestCase):
             f'[url "{source.as_uri()}"]\n  insteadOf = {row["url"]}\n', encoding="utf-8"
         )
         original = rust_git._run_rust
+        inspect = cargo_module._command
+        producer_metadata = []
+
+        def inspect_producer(arguments, cwd, env, *, operation):
+            if arguments[0] != "cargo":
+                return inspect(arguments, cwd, env, operation=operation)
+            self.assertEqual(cwd, root)
+            self.assertEqual(env["CARGO_HOME"], str(producer_cache))
+            self.assertNotIn("GH_TOKEN", env)
+            self.assertIn("--locked", arguments)
+            self.assertIn("--offline", arguments)
+            producer_metadata.append(arguments)
+            return json.dumps(
+                {
+                    "workspace_root": str(root),
+                    "packages": [
+                        {
+                            "name": "dependency",
+                            "version": "0.1.0",
+                            "source": extra,
+                            "manifest_path": str(manifest),
+                        }
+                    ],
+                }
+            ).encode()
 
         def cargo(command, *, cwd, env):
             cache = Path(env["CARGO_HOME"])
+            self.assertNotEqual(cache, producer_cache)
             if command[1] == "fetch":
                 self.assertFalse(cwd.is_relative_to(root))
                 self.assertEqual(list(cache.iterdir()), [])
@@ -206,8 +245,16 @@ class InstalledConsumersTests(unittest.TestCase):
             return SimpleNamespace(stdout="")
 
         pin = {"git": DEPENDENCY_URL, "rev": revision}
-        for index, delivery in enumerate((None, source)):
-            report = self.work / f"evidence-{index}.json"
+        for delivery in ("controller", "explicit", "lock"):
+            report = self.work / f"evidence-{delivery}.json"
+            producer_metadata.clear()
+            selected = dict(os.environ, CARGO_HOME=str(producer_cache), GH_TOKEN="fixture")
+            selected["GIT_CONFIG_GLOBAL"] = str(config) if delivery == "controller" else os.devnull
+            # A missing controller rewrite must not affect an explicit caller-provided source.
+            if delivery == "lock":
+                selected.pop("VM_RUNNER_SOURCE_MANIFEST", None)
+            else:
+                selected["VM_RUNNER_SOURCE_MANIFEST"] = str(self.work / "manifest.json")
             with (
                 self.subTest(delivery=delivery),
                 patch.object(
@@ -216,24 +263,43 @@ class InstalledConsumersTests(unittest.TestCase):
                     side_effect=lambda *args, **kw: original(*args, runner=cargo, **kw),
                 ),
                 patch.object(shutil, "which", return_value="prepared-cargo"),
-                patch.dict(
-                    os.environ,
-                    {
-                        "GH_TOKEN": "fixture",
-                        "GIT_CONFIG_COUNT": "0",
-                        "GIT_CONFIG_GLOBAL": str(config),
-                    },
-                ),
+                patch.object(cargo_module, "_command", side_effect=inspect_producer),
+                patch.dict(os.environ, selected, clear=True),
             ):
-                argv = ["--language", "rust", "--evidence", str(report)]
-                if delivery:
-                    argv += ["--git-dependency-source", f"{DEPENDENCY_URL}={delivery}"]
+                argv = [
+                    "--language",
+                    "rust",
+                    "--evidence",
+                    str(report),
+                    "--git-dependencies-from-lock",
+                ]
+                if delivery == "explicit":
+                    argv += ["--git-dependency-source", f"{DEPENDENCY_URL}={source}"]
                 self.cli(root, argv, rust_git_dependencies={"dependency": pin})
+                self.assertEqual(len(producer_metadata), int(delivery == "lock"))
                 evidence = json.loads(report.read_text(encoding="utf-8"))
                 self.assertEqual(evidence["state"], "passed")
                 self.assertEqual(evidence["rust"]["mirrorTree"], tree)
                 self.assertEqual(evidence["rust"]["gitIdentity"], sources["configuration-storage"])
                 self.assertEqual(evidence["rust"]["gitDependencies"], {"dependency": extra})
+
+        with (
+            patch.dict(
+                os.environ,
+                GIT_CONFIG_GLOBAL=os.devnull,
+                VM_RUNNER_SOURCE_MANIFEST=str(self.work / "manifest.json"),
+            ),
+            patch.object(rust_git, "locked_git_checkouts") as fallback,
+            self.assertRaisesRegex(
+                ValueError, "Supply a local Git mirror|Expected one exact local Git mirror"
+            ),
+        ):
+            self.cli(
+                root,
+                ["--language", "rust", "--git-dependencies-from-lock"],
+                rust_git_dependencies={"dependency": pin},
+            )
+        fallback.assert_not_called()
 
     def test_only_imports_one_exact_file_rewrite_from_the_selected_git_config(self):
         env = workspace._environment(self.directory("client"), rust=True)
@@ -280,10 +346,9 @@ class InstalledConsumersTests(unittest.TestCase):
         self.commit(root)
         revision, _ = workspace._source_revision(root, None)
         identities = {
-            name: rust_git._git_identity(pin["git"], pin["rev"])
-            for name, pin in dependencies.items()
+            name: git_package_identity(pin["git"], pin["rev"]) for name, pin in dependencies.items()
         }
-        identities["configuration-storage"] = rust_git._git_identity(GIT_URL, revision)
+        identities["configuration-storage"] = git_package_identity(GIT_URL, revision)
         config = self.work / "host.gitconfig"
         config.write_text(
             "".join(
@@ -613,7 +678,7 @@ class InstalledConsumersTests(unittest.TestCase):
         )
         self.commit(root)
         revision, _ = workspace._source_revision(root, None)
-        identity = rust_git._git_identity(GIT_URL, revision)
+        identity = git_package_identity(GIT_URL, revision)
         lock = "".join(
             f'[[package]]\nname = "{name}"\nsource = "{identity}"\n' for name in packages
         ).encode()
@@ -838,7 +903,7 @@ class InstalledConsumersTests(unittest.TestCase):
 
         def run_rust(root, work, git_url, packages, revision, tree, delivery, resolved):
             report.with_suffix(".cargo-metadata.json").symlink_to(sentinel)
-            resolved(tree, rust_git._git_identity(git_url, revision), lock, {"packages": []})
+            resolved(tree, git_package_identity(git_url, revision), lock, {"packages": []})
             self.fail("A newly occupied sidecar must stop acceptance")
 
         with patch.object(rust_git, "_run_rust", run_rust), self.assertRaises(FileExistsError):
@@ -1001,7 +1066,7 @@ class InstalledConsumersTests(unittest.TestCase):
         lock = b"# isolated client lock\n"
 
         def run_rust(root, work, git_url, packages, revision, tree, delivery, resolved):
-            resolved(tree, rust_git._git_identity(git_url, revision), lock, {"packages": []})
+            resolved(tree, git_package_identity(git_url, revision), lock, {"packages": []})
             return "Rust fixture passed\n"
 
         with (
@@ -1271,7 +1336,7 @@ class InstalledConsumersTests(unittest.TestCase):
         packages = ("configuration-storage",)
         self.rust_fixture(root, packages)
         revision, _ = workspace._source_revision(root, None)
-        identity = rust_git._git_identity(GIT_URL, revision)
+        identity = git_package_identity(GIT_URL, revision)
         original = rust_git._run_rust
 
         def msvc(architecture, *, environment, target_architecture):
