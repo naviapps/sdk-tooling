@@ -270,12 +270,20 @@ class DistributionTests(unittest.TestCase):
             source = root / "sdk"
             source.mkdir()
             (source / "Package.swift").touch()
+            shipped = source / "Artifacts/native-build.json"
+            shipped.parent.mkdir()
+            shipped.write_text("committed artifact\n", encoding="utf-8")
+            git = partial(fixture_git, source)
+            git("init", "--quiet", "--initial-branch=main")
+            git("add", "--", "Package.swift", "Artifacts")
+            git("commit", "--quiet", "-m", "Track framework")
+            revision = git("rev-parse", "HEAD")
             tooling = root / "pinned tooling"
             runner = tooling / "ci/run_sdk_tooling.py"
             runner.parent.mkdir(parents=True)
             runner.touch()
             output = root / "generated archive"
-            env = {"GITHUB_SHA": "a" * 40}
+            env = {"GITHUB_SHA": revision}
             execute = DISPATCH["execute"]
             fetch = ["cargo", "fetch", "--locked"]
             for fetch_in_plan in (False, True):
@@ -291,8 +299,14 @@ class DistributionTests(unittest.TestCase):
                         self.assertEqual(checkout, source)
                         self.assertEqual(environment["GITHUB_SHA"], env["GITHUB_SHA"])
                         invocations.append(command)
+                        if command[:2] == ("git", "ls-tree"):
+                            return git(*command[1:])
                         if stdout == subprocess.PIPE:
                             return json.dumps(plan)
+                        if command[-4:] == ("distribution", "check", "--platform", "macos"):
+                            self.assertEqual(
+                                shipped.read_text(encoding="utf-8"), "committed artifact\n"
+                            )
 
                     globals_["run"] = run
                     execute(
@@ -307,6 +321,7 @@ class DistributionTests(unittest.TestCase):
                     expected = [
                         (*pinned_cli, "distribution", "plan"),
                         (*pinned_cli, "distribution", "check", "--platform", "macos"),
+                        ("git", "ls-tree", "--name-only", revision, "--", "Artifacts"),
                         ("rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"),
                     ]
                     if not fetch_in_plan:
@@ -332,32 +347,66 @@ class DistributionTests(unittest.TestCase):
     def test_distributor_reuses_the_framework_prepared_by_the_source_plan(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable).resolve()
-            runner = root / "tooling/ci/run_sdk_tooling.py"
+            source = root / "sdk"
+            source.mkdir()
+            git = partial(fixture_git, source)
+            git("init", "--quiet", "--initial-branch=main")
+            (source / ".gitignore").write_text("/Artifacts/\n", encoding="utf-8")
+            git("add", "--", ".gitignore")
+            git("commit", "--quiet", "-m", "Source-only SDK")
+            revision = git("rev-parse", "HEAD")
+            runner = root / "pinned tooling/ci/run_sdk_tooling.py"
             runner.parent.mkdir(parents=True)
             runner.touch()
-            plan = {"macos": [["sdk-tooling", "xcframework", "--ensure"]]}
             execute = DISPATCH["execute"]
             cli = (sys.executable, "-I", "-B", str(runner))
             output = root / "archive"
-            revision = "a" * 40
-            with patch.dict(execute.__globals__) as globals_:
-                run = globals_["run"] = Mock(side_effect=[json.dumps(plan), None, None])
-                execute(
-                    root,
-                    "macos",
-                    plan,
-                    {"GITHUB_SHA": revision},
-                    runner.parent.parent,
-                    xcframework_output=output,
+            artifacts = source / "Artifacts"
+            target = ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]
+            fetch = ["cargo", "fetch", "--locked"]
+            for prepare in (
+                ["make", "check-distribution"],
+                ["sdk-tooling", "xcframework", "--ensure"],
+            ):
+                plan = {"macos": [target, fetch, prepare]}
+                with self.subTest(prepare=prepare), patch.dict(execute.__globals__) as globals_:
+
+                    def run(checkout, _environment, *command, stdout=None):
+                        self.assertEqual(checkout, source)
+                        if command[:2] == ("git", "ls-tree"):
+                            self.assertTrue(artifacts.is_dir())
+                            return git(*command[1:])
+                        if stdout == subprocess.PIPE:
+                            return json.dumps(plan)
+                        if command[-4:] == ("distribution", "check", "--platform", "macos"):
+                            artifacts.mkdir(exist_ok=True)
+
+                    checked = globals_["run"] = Mock(side_effect=run)
+                    execute(
+                        source,
+                        "macos",
+                        plan,
+                        {"GITHUB_SHA": revision},
+                        runner.parent.parent,
+                        xcframework_output=output,
+                    )
+                self.assertEqual(
+                    [call.args[2:] for call in checked.call_args_list],
+                    [
+                        (*cli, "distribution", "plan"),
+                        (*cli, "distribution", "check", "--platform", "macos"),
+                        ("git", "ls-tree", "--name-only", revision, "--", "Artifacts"),
+                        (*cli, "xcframework", "--ensure"),
+                        (
+                            *cli,
+                            "xcframework-archive",
+                            "--output",
+                            str(output),
+                            "--revision",
+                            revision,
+                        ),
+                    ],
                 )
-            self.assertEqual(
-                [call.args[2:] for call in run.call_args_list],
-                [
-                    (*cli, "distribution", "plan"),
-                    (*cli, "distribution", "check", "--platform", "macos"),
-                    (*cli, "xcframework-archive", "--output", str(output), "--revision", revision),
-                ],
-            )
 
     def test_sdk_child_identity_replaces_workflow_sha_without_credentials(self):
         environment = {

@@ -17,6 +17,15 @@ from .workspace import _environment, _git, _run
 
 _REVISION = re.compile(r"[a-f0-9]{40}")
 PUBLIC_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+DEFAULT_FIXTURE_MANIFEST = """\
+[package]
+name = "sdk-rust-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+"""
 
 
 def _prepare_git_delivery(
@@ -160,48 +169,37 @@ def _host_mirror(url, work, env):
     return path
 
 
-def _rust_manifest(
-    template,
-    git_url,
-    packages,
-    revision,
-    *,
-    dependencies=None,
-    optional=(),
-    registry_dependencies=None,
-):
-    if template.count("@SDK_REVISION@") != len(packages):
-        raise ValueError("The Rust fixture must parameterize each SDK dependency")
-    text = template.replace("@SDK_REVISION@", revision)
-    if "@GIT_REVISION_" in text:
-        declared = tomllib.loads(text).get("dependencies")
-        for name, pin in (dependencies or {}).items():
-            token = f"@GIT_REVISION_{name}@"
-            if (
-                text.count(token) == 1
-                and isinstance(declared, dict)
-                and declared.get(name) == (pin | {"rev": token})
-            ):
-                text = text.replace(token, pin["rev"])
-        if "@GIT_REVISION_" in text:
-            raise ValueError("Use each Git revision token once for its declared dependency")
-    manifest = tomllib.loads(text)
-    if "workspace" not in manifest or manifest.get("dependencies") != {
-        **{
-            name: {
-                "git": git_url,
-                "rev": revision,
-                **({"optional": True} if name in optional else {}),
-            }
-            for name in packages
-        },
-        **(dependencies or {}),
-        **(registry_dependencies or {}),
-    }:
-        raise ValueError(
-            "The Rust fixture needs its own workspace and the exact public Git packages and registry pins"
-        )
-    return text
+def _rust_manifest(fixture, verifier, records, *, registry=None):
+    template = fixture / "Cargo.toml.in"
+    if template.is_symlink() or (template.exists() and not template.is_file()):
+        raise ValueError("Expected an ordinary Rust fixture manifest template")
+    header = DEFAULT_FIXTURE_MANIFEST
+    if template.is_file():
+        header = template.read_text(encoding="utf-8")
+        manifest = tomllib.loads(header)
+        package, scope = manifest.get("package"), manifest.get("workspace")
+        if (
+            manifest.keys() - {"package", "workspace", "features", "bin", "lib"}
+            or not isinstance(package, dict)
+            or "workspace" in package
+            or not isinstance(scope, dict)
+            or scope.keys() - {"resolver"}
+        ):
+            raise ValueError(
+                "The Rust fixture template may declare its own package, workspace, features and targets; "
+                "SDK Tooling generates all dependencies"
+            )
+    features = [
+        ("registry-feature", name, feature, "")
+        for name, pin in (registry or {}).items()
+        for feature in pin["features"]
+    ]
+    generated = verifier(
+        "fixture-dependencies",
+        [field for row in (*records, *features) for field in row],
+        selects=True,
+    )
+    return f"{header.rstrip()}\n\n{generated}"
 
 
 def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verified=False):
@@ -267,9 +265,7 @@ def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verifi
     return request
 
 
-def _verify_packages(
-    verifier, entries, packages, expected, label, *, dependencies=None, optional=(), registry=None
-):
+def _dependency_records(packages, expected, *, dependencies=None, optional=(), registry=None):
     records = [
         (
             "git",
@@ -279,14 +275,23 @@ def _verify_packages(
         )
         for name, source in (dict.fromkeys(packages, expected) | (dependencies or {})).items()
     ]
-    records += [
+    records.extend(
         ("registry", name, PUBLIC_REGISTRY, pin["version"][1:])
         for name, pin in (registry or {}).items()
-    ]
-    records += [
+    )
+    return records
+
+
+def _verify_packages(
+    verifier, entries, packages, expected, label, *, dependencies=None, optional=(), registry=None
+):
+    records = _dependency_records(
+        packages, expected, dependencies=dependencies, optional=optional, registry=registry
+    )
+    records.extend(
         ("package", entry["name"], entry.get("source") or "", entry.get("version") or "")
         for entry in entries
-    ]
+    )
     verifier(label, [field for row in records for field in row])
 
 
@@ -457,32 +462,31 @@ def _run_rust(
     client = work / "client"
     client.mkdir()
     shutil.copytree(fixture / "src", client / "src")
-    template = (fixture / "Cargo.toml.in").read_text(encoding="utf-8")
+    expected = git_package_identity(git_url, revision)
+    extra_identities = {
+        name: git_package_identity(pin["git"], pin["rev"])
+        for name, pin in (dependencies or {}).items()
+    }
+    optional = {
+        name
+        for name in packages
+        if modes and any(name not in active for _, active in modes.values())
+    }
+    records = _dependency_records(
+        packages,
+        expected,
+        dependencies=extra_identities,
+        registry=registry_dependencies,
+        optional=optional,
+    )
     (client / "Cargo.toml").write_text(
-        _rust_manifest(
-            template,
-            git_url,
-            packages,
-            revision,
-            dependencies=dependencies,
-            registry_dependencies=registry_dependencies,
-            optional={
-                name
-                for name in packages
-                if modes and any(name not in active for _, active in modes.values())
-            },
-        ),
+        _rust_manifest(fixture, verifier, records, registry=registry_dependencies),
         encoding="utf-8",
     )
     target_flags = ["--target", target] if target else []
     # The fresh consumer has no lockfile. Fetch resolves it before downloading;
     # metadata and execution below use the resulting lockfile offline.
     run([cargo, "fetch", *target_flags], cwd=client, env=env)
-    expected = git_package_identity(git_url, revision)
-    extra_identities = {
-        name: git_package_identity(pin["git"], pin["rev"])
-        for name, pin in (dependencies or {}).items()
-    }
     lock = (client / "Cargo.lock").read_bytes()
     locked_packages = tomllib.loads(lock.decode())["package"]
     _verify_packages(

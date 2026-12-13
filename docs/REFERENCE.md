@@ -230,15 +230,17 @@ of the macOS and Windows jobs.
 ### Native artifacts
 
 For macOS SDKs with `[native]`, the workflow checks the committed inputs,
-regenerates the XCFrameworks, and runs the Swift tests and standalone SwiftPM
-consumer against the regenerated binaries. It uploads
+prepares the XCFrameworks, and runs the Swift tests and standalone SwiftPM
+consumer against the resulting binaries. It uploads
 [framework ZIPs and receipts](#archive-regenerated-xcframeworks). SwiftPM path
 targets still load their artifacts from the SDK checkout.
 
-For a source-only SDK, include `["sdk-tooling", "xcframework", "--ensure"]`
-in the macOS plan after installing both Darwin Rust targets and fetching locked
-dependencies. Later binding checks use that build. The hosted workflow reuses it
-for the standalone Swift check and verifies it again when archiving.
+For a source-only SDK, the macOS plan can prepare frameworks through Make or
+with `["sdk-tooling", "xcframework", "--ensure"]` after installing both Darwin
+Rust targets and fetching locked dependencies. The hosted workflow verifies and
+reuses a matching build for the standalone Swift check and archive. For SDK
+commits with tracked frameworks, it runs the SDK-owned distribution checks
+against the pristine checkout before rebuilding for the archive.
 Set `prepare-native: true` in the SDK source workflow and provide a
 `make prepare-native` target so both Swift toolchains build the local framework
 before resolving the package.
@@ -750,8 +752,12 @@ Both checks remove their temporary state when done.
 
 `rust-c-consumers` runs independent Git Rust and copied-framework C fixtures from
 the SDK's `[checks.rust_c]` declaration. SDKs select their canonical repository, public Rust
-packages, framework and header. The Rust fixture owns
-`fixtures/consumers/rust/Cargo.toml.in` and `src/`.
+packages, framework and header. The Rust fixture owns `fixtures/consumers/rust/src/`.
+Tooling creates the independent Cargo workspace and appends its dependency table.
+Fixtures with custom features, binary targets, or package metadata can supply an
+optional `Cargo.toml.in` in the same directory. It declares the fixture package
+and its workspace, features and targets. Remove dependency tables and revision
+tokens from existing templates when adopting this version of SDK Tooling.
 The C fixture owns `fixtures/consumers/c/main.c`. Both receive an absolute empty
 directory for runtime data unless the C caller supplies fixture-specific arguments.
 Their code owns the public API assertions.
@@ -774,9 +780,7 @@ resolution may use the network; execution is locked and offline. A shallow
 checkout requires a complete explicit `--git-source` repository or bundle.
 An SDK that uses additional Git packages lists their names in
 `rust_git_dependencies` and pins their canonical URLs and full revisions in
-the Cargo workspace. In the fixture manifest, repeat the URL and supply the
-full revision or use `rev = "@GIT_REVISION_example-sdk@"` for the `example-sdk`
-dependency. Tooling fills the token from the declared workspace pin.
+the Cargo workspace. Tooling uses those pins in the fixture manifest.
 Packages from the same repository share a mirror and must use the same URL
 and revision. Use canonical HTTPS URLs for the SDK and its dependencies.
 They may point to different hosts and include a nondefault port or nested
@@ -810,15 +814,16 @@ including workspace crates from those revisions.
 
 The Rust consumer compiles the package identity verifier from the selected
 tooling checkout with the pinned Rust compiler before creating the fresh Cargo
-home. The verifier uses the Rust standard library. The launcher retains the
+home. The verifier uses the Rust standard library to generate the dependency
+table and check the resolved identities. The launcher retains the
 client's lock and metadata and checks its package manifest paths. The SDK's
 fixture still owns its API and feature assertions.
 
 For a client that needs one public registry library, declare its exact version
-and explicit features through `rust_registry_dependencies` and use the same entry
-in the fixture manifest. Cargo's own lock and metadata must record the selected
-version from crates.io. This uses the same fresh client cache, initial fetch and
-locked offline execution as the other Rust fixtures.
+and explicit features through `rust_registry_dependencies`. Cargo's lock and
+metadata must record the selected version from crates.io. This uses the same
+fresh client cache, initial fetch and locked offline execution as the other Rust
+fixtures.
 
 Omit the C framework and header for a Rust-only check. A feature fixture may
 declare `rust_modes` as named pairs of enabled client features and required SDK

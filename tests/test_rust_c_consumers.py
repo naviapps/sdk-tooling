@@ -71,24 +71,12 @@ class InstalledConsumersTests(unittest.TestCase):
         workspace._git(root, "add", ".")
         workspace._git(root, "commit", "--quiet", "-m", "fixture")
 
-    @staticmethod
-    def manifest(packages):
-        return (
-            '[package]\nname = "outside-client"\nversion = "0.0.0"\nedition = "2024"\n'
-            "[workspace]\n[dependencies]\n"
-            + "".join(
-                f'{name} = {{ git = "{GIT_URL}", rev = "@SDK_REVISION@" }}\n' for name in packages
-            )
-        )
-
-    def rust_fixture(self, root, packages, dependency=None):
+    def rust_fixture(self, root, *, manifest=None):
         fixture = root / "fixtures/consumers/rust"
         (fixture / "src").mkdir(parents=True)
         (fixture / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
-        template = self.manifest(packages)
-        if dependency:
-            template += f'dependency = {{ git = "{DEPENDENCY_URL}", rev = "{dependency}" }}\n'
-        (fixture / "Cargo.toml.in").write_text(template, encoding="utf-8")
+        if manifest is not None:
+            (fixture / "Cargo.toml.in").write_text(manifest, encoding="utf-8")
         (fixture / "Cargo.lock").write_text("producer state", encoding="utf-8")
         (root / "rust-toolchain.toml").write_text(
             '[toolchain]\nchannel = "1.99.1"\n', encoding="utf-8"
@@ -170,7 +158,7 @@ class InstalledConsumersTests(unittest.TestCase):
             f'source = "{extra}"\n',
             encoding="utf-8",
         )
-        self.rust_fixture(root, ("configuration-storage",), revision)
+        self.rust_fixture(root)
         producer, tree = workspace._source_revision(root, None)
         sources = {
             "configuration-storage": f"git+{GIT_URL}?rev={producer}#{producer}",
@@ -216,6 +204,13 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.assertFalse(cwd.is_relative_to(root))
                 self.assertEqual(list(cache.iterdir()), [])
                 self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
+                self.assertEqual(
+                    tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))["dependencies"],
+                    {
+                        "configuration-storage": {"git": GIT_URL, "rev": producer},
+                        "dependency": {"git": DEPENDENCY_URL, "rev": revision},
+                    },
+                )
                 for name in ("GH_TOKEN", "GIT_CONFIG_COUNT", "VM_RUNNER_SOURCE_MANIFEST"):
                     self.assertNotIn(name, env)
                 for url, pin in ((GIT_URL, producer), (DEPENDENCY_URL, revision)):
@@ -338,12 +333,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 ("layout-native", second_row),
             )
         }
-        self.rust_fixture(root, ("configuration-storage",))
-        template = root / "fixtures/consumers/rust/Cargo.toml.in"
-        with template.open("a", encoding="utf-8") as content:
-            for name, pin in dependencies.items():
-                content.write(f'{name} = {{ git = "{pin["git"]}", rev = "{pin["rev"]}" }}\n')
-        self.commit(root)
+        self.rust_fixture(root)
         revision, _ = workspace._source_revision(root, None)
         identities = {
             name: git_package_identity(pin["git"], pin["rev"]) for name, pin in dependencies.items()
@@ -521,83 +511,89 @@ class InstalledConsumersTests(unittest.TestCase):
             )
         self.assertFalse((task / "sdk.git").exists())
 
-    def test_manifest_requires_exact_git_dependencies_for_both_fixture_shapes(self):
-        for packages in (
-            ("configuration-storage",),
-            ("preset-documents", "preset-documents-file-io"),
-        ):
-            with self.subTest(packages=packages):
-                revision = "a" * 40
-                template = self.manifest(packages)
-                self.assertNotIn(
-                    "@SDK_REVISION@", rust_git._rust_manifest(template, GIT_URL, packages, revision)
-                )
-                with self.assertRaisesRegex(ValueError, "exact public Git"):
-                    rust_git._rust_manifest(
-                        template.replace(f'git = "{GIT_URL}"', 'path = "../sdk"'),
-                        GIT_URL,
-                        packages,
-                        revision,
-                    )
-
-    def test_manifest_renders_only_declared_additional_git_revisions(self):
-        packages = ("producer",)
+    def test_default_manifest_uses_only_the_verified_git_dependency_inputs(self):
+        fixture = self.directory("consumer")
+        packages = ("preset-documents", "preset-documents-file-io")
         revision = "a" * 40
-        dependency = {"git": DEPENDENCY_URL, "rev": "b" * 40}
-        layout = {"git": "https://github.com/naviapps/layout.git", "rev": "c" * 40}
-        dependencies = {"dependency": dependency, "layout-sdk": layout}
-        token = "@GIT_REVISION_dependency@"
-        template = self.manifest(packages) + (
-            f'dependency = {{ git = "{dependency["git"]}", rev = "{token}" }}\n'
-            f'layout-sdk = {{ git = "{layout["git"]}", rev = "@GIT_REVISION_layout-sdk@" }}\n'
-        )
-        literal = template.replace(token, dependency["rev"]).replace(
-            "@GIT_REVISION_layout-sdk@", layout["rev"]
-        )
+        records = rust_git._dependency_records(packages, git_package_identity(GIT_URL, revision))
+
+        manifest = tomllib.loads(rust_git._rust_manifest(fixture, type(self).verifier, records))
+
         self.assertEqual(
-            rust_git._rust_manifest(
-                template, GIT_URL, packages, revision, dependencies=dependencies
-            ),
-            rust_git._rust_manifest(
-                literal, GIT_URL, packages, revision, dependencies=dependencies
-            ),
+            manifest["package"],
+            {"name": "sdk-rust-consumer", "version": "0.0.0", "edition": "2024", "publish": False},
+        )
+        self.assertEqual(manifest["workspace"], {})
+        self.assertEqual(
+            manifest["dependencies"], {name: {"git": GIT_URL, "rev": revision} for name in packages}
+        )
+        self.assertEqual(list(fixture.iterdir()), [])
+
+    def test_manifest_preserves_fixture_features_and_renders_exact_optional_and_registry_pins(self):
+        fixture = self.directory("consumer")
+        template = fixture / "Cargo.toml.in"
+        template.write_text(
+            '[package]\nname = "outside-client"\nversion = "0.1.0"\nedition = "2024"\n'
+            'default-run = "selected"\n[workspace]\nresolver = "3"\n'
+            '[features]\ngeometry = ["dep:rendering"]\n'
+            '[[bin]]\nname = "selected"\npath = "src/selected.rs"\n',
+            encoding="utf-8",
+        )
+        packages = ("recognition", "rendering")
+        revision = "a" * 40
+        dependency = "b" * 40
+        registry = {"tokio": {"version": "=1.54.1", "features": ["macros", "rt"]}}
+        records = rust_git._dependency_records(
+            packages,
+            git_package_identity(GIT_URL, revision),
+            dependencies={"dependency": git_package_identity(DEPENDENCY_URL, dependency)},
+            optional=("rendering",),
+            registry=registry,
+        )
+
+        manifest = tomllib.loads(
+            rust_git._rust_manifest(fixture, type(self).verifier, records, registry=registry)
+        )
+
+        self.assertEqual(manifest["package"]["default-run"], "selected")
+        self.assertEqual(manifest["workspace"], {"resolver": "3"})
+        self.assertEqual(manifest["features"], {"geometry": ["dep:rendering"]})
+        self.assertEqual(manifest["bin"], [{"name": "selected", "path": "src/selected.rs"}])
+        self.assertEqual(
+            manifest["dependencies"],
+            {
+                "recognition": {"git": GIT_URL, "rev": revision},
+                "rendering": {"git": GIT_URL, "rev": revision, "optional": True},
+                "dependency": {"git": DEPENDENCY_URL, "rev": dependency},
+                "tokio": registry["tokio"],
+            },
+        )
+
+    def test_fixture_manifest_must_not_supply_dependencies_or_redirect_the_workspace(self):
+        fixture = self.directory("consumer")
+        template = fixture / "Cargo.toml.in"
+        package = '[package]\nname = "outside-client"\nversion = "0.0.0"\nedition = "2024"\n'
+        workspace = "[workspace]\n"
+        verifier = Mock(side_effect=AssertionError("A redirected fixture reached generation"))
+        records = rust_git._dependency_records(
+            ("producer",), git_package_identity(GIT_URL, "a" * 40)
         )
         for invalid in (
-            template + f"# {token}\n",
-            literal + f"# {token}\n",
-            template.replace(token, "@GIT_REVISION_undeclared@"),
-            template.replace(DEPENDENCY_URL, GIT_URL),
-            literal.replace(dependency["rev"], "d" * 40),
+            package,
+            package + 'workspace = "../developer"\n' + workspace,
+            package + workspace + 'members = ["../developer"]\n',
+            package + workspace + '[dependencies]\nproducer = { path = "../developer" }\n',
+            package + workspace + "[dev-dependencies]\n",
+            package + workspace + "[build-dependencies]\n",
+            package + workspace + "[target.'cfg(unix)'.dependencies]\n",
+            package + workspace + "[workspace.dependencies]\n",
+            package + workspace + "[patch.crates-io]\n",
+            package + workspace + "[replace]\n",
         ):
-            with self.subTest(template=invalid), self.assertRaises(ValueError):
-                rust_git._rust_manifest(
-                    invalid, GIT_URL, packages, revision, dependencies=dependencies
-                )
-
-    def test_registry_dependency_requires_an_exact_manifest_version_and_features(self):
-        packages = ("producer",)
-        revision = "a" * 40
-        registry = rust_git._registry_dependencies(
-            {"tokio": {"version": "=1.54.1", "features": ["macros", "rt"]}}, packages
-        )
-        template = (
-            self.manifest(packages)
-            + 'tokio = { version = "=1.54.1", features = ["macros", "rt"] }\n'
-        )
-        options = {"registry_dependencies": registry}
-        self.assertIn(
-            'version = "=1.54.1"',
-            rust_git._rust_manifest(template, GIT_URL, packages, revision, **options),
-        )
-        for changed in (
-            template.replace('"=1.54.1"', '"1.54.1"'),
-            template.replace('"rt"', '"full"'),
-        ):
-            with (
-                self.subTest(changed=changed),
-                self.assertRaisesRegex(ValueError, "exact public Git"),
-            ):
-                rust_git._rust_manifest(changed, GIT_URL, packages, revision, **options)
+            with self.subTest(manifest=invalid):
+                template.write_text(invalid, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    rust_git._rust_manifest(fixture, verifier, records)
 
     def test_rust_metadata_rejects_a_manifest_outside_the_client_and_fresh_cache(self):
         client, cache = self.directory("client"), self.directory("cargo-home")
@@ -666,17 +662,13 @@ class InstalledConsumersTests(unittest.TestCase):
     def test_rust_modes_reuse_one_git_install_and_keep_selected_metadata(self):
         root = self.repository()
         packages = ("recognition", "rendering")
-        self.rust_fixture(root, packages)
-        template = root / "fixtures/consumers/rust/Cargo.toml.in"
-        template.write_text(
-            template.read_text(encoding="utf-8").replace(
-                f'rendering = {{ git = "{GIT_URL}", rev = "@SDK_REVISION@" }}',
-                f'rendering = {{ git = "{GIT_URL}", rev = "@SDK_REVISION@", optional = true }}',
-            )
-            + '\n[features]\ngeometry = ["dep:rendering"]\nraster = ["geometry"]\n',
-            encoding="utf-8",
+        self.rust_fixture(
+            root,
+            manifest=(
+                '[package]\nname = "feature-client"\nversion = "0.0.0"\nedition = "2024"\n'
+                '[workspace]\n[features]\ngeometry = ["dep:rendering"]\nraster = ["geometry"]\n'
+            ),
         )
-        self.commit(root)
         revision, _ = workspace._source_revision(root, None)
         identity = git_package_identity(GIT_URL, revision)
         lock = "".join(
@@ -702,6 +694,17 @@ class InstalledConsumersTests(unittest.TestCase):
             if action == "fetch":
                 self.assertFalse((cwd / "Cargo.lock").exists())
                 self.assertNotIn("--locked", command)
+                manifest = tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    manifest["features"], {"geometry": ["dep:rendering"], "raster": ["geometry"]}
+                )
+                self.assertEqual(
+                    manifest["dependencies"],
+                    {
+                        "recognition": {"git": GIT_URL, "rev": revision},
+                        "rendering": {"git": GIT_URL, "rev": revision, "optional": True},
+                    },
+                )
                 (cwd / "Cargo.lock").write_bytes(lock)
             if action in {"metadata", "run"}:
                 self.assertIn("--locked", command)
@@ -796,7 +799,7 @@ class InstalledConsumersTests(unittest.TestCase):
     def test_rust_uses_fresh_cache_and_keeps_own_resolution_when_run_fails(self):
         root = self.repository()
         packages = ("preset-documents", "preset-documents-file-io")
-        self.rust_fixture(root, packages)
+        self.rust_fixture(root)
         rev, tree = workspace._source_revision(root, None)
         identity = f"git+{GIT_URL}?rev={rev}#{rev}"
         lock = "".join(
@@ -1334,7 +1337,18 @@ class InstalledConsumersTests(unittest.TestCase):
     def test_windows_runs_the_same_fixture_for_native_and_emulated_targets(self):
         root = self.repository()
         packages = ("configuration-storage",)
-        self.rust_fixture(root, packages)
+        self.rust_fixture(
+            root,
+            manifest=(
+                '[package]\nname = "outside-client"\nversion = "0.0.0"\nedition = "2024"\n'
+                'default-run = "selected"\n[workspace]\n'
+                '[[bin]]\nname = "selected"\npath = "src/main.rs"\n'
+            ),
+        )
+        source = root / "fixtures/consumers/rust/src/bin/other.rs"
+        source.parent.mkdir()
+        source.write_text("fn main() {}\n", encoding="utf-8")
+        self.commit(root)
         revision, _ = workspace._source_revision(root, None)
         identity = git_package_identity(GIT_URL, revision)
         original = rust_git._run_rust
@@ -1368,6 +1382,9 @@ class InstalledConsumersTests(unittest.TestCase):
                     self.assertEqual(command[2:], ["target-libdir", "--target", target])
                     return SimpleNamespace(stdout=str(stdlib))
                 if action == "fetch":
+                    manifest = tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))
+                    self.assertEqual(manifest["package"]["default-run"], "selected")
+                    self.assertEqual(manifest["bin"], [{"name": "selected", "path": "src/main.rs"}])
                     self.assertEqual(
                         (cwd / "src/main.rs").read_bytes(),
                         (root / "fixtures/consumers/rust/src/main.rs").read_bytes(),
@@ -1505,7 +1522,7 @@ class InstalledConsumersTests(unittest.TestCase):
     def test_windows_rejects_wrong_compiler_host_before_resolving_dependencies(self):
         root = self.repository()
         packages = ("configuration-storage",)
-        self.rust_fixture(root, packages)
+        self.rust_fixture(root)
         revision, tree = workspace._source_revision(root, None)
         with (
             patch.object(windows, "host_architecture", return_value="arm64"),

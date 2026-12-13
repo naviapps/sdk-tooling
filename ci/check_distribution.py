@@ -157,22 +157,27 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
     if xcframework_output is None:
         return
 
-    if ["sdk-tooling", "xcframework", "--ensure"] not in plan[platform]:
-        # With tracked artifacts, installed consumers require the pristine
-        # source tree. Rebuild after those checks.
-        run(
-            source,
-            env,
-            *prefix,
-            "rustup",
-            "target",
-            "add",
-            "aarch64-apple-darwin",
-            "x86_64-apple-darwin",
-        )
-        if ["cargo", "fetch", "--locked"] not in plan[platform]:
-            run(source, env, *prefix, "cargo", "fetch", "--locked")
-        run(source, env, *prefix, *sdk_cli, "xcframework")
+    # Historical SDKs test the pristine tracked frameworks before a fresh build.
+    # Source-only SDKs can reuse any verified build produced by the distribution plan.
+    tracked_artifacts = run(
+        source,
+        env,
+        "git",
+        "ls-tree",
+        "--name-only",
+        env["GITHUB_SHA"],
+        "--",
+        "Artifacts",
+        stdout=subprocess.PIPE,
+    ).strip()
+    targets = ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]
+    if targets not in plan[platform]:
+        run(source, env, *prefix, *targets)
+    fetch = ["cargo", "fetch", "--locked"]
+    if fetch not in plan[platform]:
+        run(source, env, *prefix, *fetch)
+    build = () if tracked_artifacts else ("--ensure",)
+    run(source, env, *prefix, *sdk_cli, "xcframework", *build)
     if (source / "Package.swift").is_file():
         run(source, env, *prefix, "make", "test")
         run(source, env, *prefix, *sdk_cli, "swift-consumer", "--distribution")

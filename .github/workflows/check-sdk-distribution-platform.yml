@@ -46,16 +46,16 @@ jobs:
         working-directory: sdk
     steps:
       - name: Check out the dispatcher
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: dispatcher
           persist-credentials: false
-      - uses: actions/setup-python@v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.15.2"
           architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - name: Check out the candidate SDK
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.repository }}
           ref: ${{ inputs.revision }}
@@ -63,7 +63,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check out the SDK's pinned tooling
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tooling-revision }}
           path: sdk-tooling
@@ -76,7 +76,7 @@ jobs:
           github.event.repository.default_branch == 'main' && runner.arch == 'X64' &&
           hashFiles('sdk/rust-toolchain.toml') != '' &&
           hashFiles('sdk-tooling/sdk_tooling/hosted_windows.py') == hashFiles('dispatcher/sdk_tooling/hosted_windows.py')
-        uses: actions/cache/restore@v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/sdk-cbindgen/${{ inputs.windows-cbindgen }}/bin/cbindgen.exe
           key: cbindgen-v1-x86_64-pc-windows-msvc-${{ inputs.windows-cbindgen }}-${{ inputs.windows-rust }}-${{ hashFiles('dispatcher/sdk_tooling/hosted_windows.py') }}
@@ -104,13 +104,13 @@ jobs:
           PY
       - name: Save pinned Windows cbindgen
         if: steps.prepare-cbindgen.outcome == 'success' && steps.windows-cbindgen.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/sdk-cbindgen/${{ inputs.windows-cbindgen }}/bin/cbindgen.exe
           key: ${{ steps.windows-cbindgen.outputs.cache-primary-key }}
       - name: Install mise
         if: inputs.platform != 'windows' && hashFiles('sdk/mise.toml') != ''
-        uses: jdx/mise-action@v5.3.0
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: "2026.11.14"
           working_directory: dispatcher
@@ -135,7 +135,7 @@ jobs:
             --tooling ../sdk-tooling "${options[@]}"
       - name: Upload verified XCFramework archives
         if: inputs.xcframeworks
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.sdk }}-xcframeworks-${{ inputs.revision }}
           path: ${{ runner.temp }}/sdk-xcframeworks
@@ -145,7 +145,7 @@ jobs:
 
       - name: Upload Windows native builds and acceptance evidence
         if: inputs.platform == 'windows'
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.sdk }}-windows-native-${{ inputs.revision }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sdk-acceptance

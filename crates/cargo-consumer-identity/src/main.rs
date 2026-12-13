@@ -5,6 +5,8 @@ use std::{
     process::ExitCode,
 };
 
+const PUBLIC_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
 struct Package<'a> {
     name: &'a str,
     source: &'a str,
@@ -77,6 +79,121 @@ fn verify(label: &str, input: &str) -> Result<(), String> {
     Ok(())
 }
 
+enum FixtureDependency<'a> {
+    Git {
+        url: &'a str,
+        revision: &'a str,
+        optional: bool,
+    },
+    Registry {
+        version: &'a str,
+    },
+}
+
+fn ascii_name(value: &str, punctuation: &[u8]) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
+}
+
+fn fixture_git(source: &str) -> Option<(&str, &str)> {
+    let (url, pin) = source.strip_prefix("git+")?.split_once("?rev=")?;
+    let (revision, selected) = pin.split_once('#')?;
+    let (authority, path) = url.strip_prefix("https://")?.split_once('/')?;
+    (ascii_name(authority, b".:-")
+        && ascii_name(path, b"._~-/")
+        && revision == selected
+        && revision.len() == 40
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some((url, revision))
+}
+
+fn exact_version(value: &str) -> bool {
+    let mut parts = value.split('.');
+    (0..3).all(|_| {
+        parts.next().is_some_and(|component| {
+            !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    }) && parts.next().is_none()
+}
+
+fn fixture_dependencies(input: &str) -> Result<String, String> {
+    let fields: Vec<_> = input.split('\0').collect();
+    let (records, remainder) = fields.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err("Incomplete Cargo fixture dependency record".into());
+    }
+    let mut dependencies = BTreeMap::new();
+    let mut features = BTreeMap::<&str, Vec<&str>>::new();
+    for &[kind, name, value, option] in records {
+        if !ascii_name(name, b"_-") {
+            return Err("Invalid Cargo fixture dependency name".into());
+        }
+        let dependency = match (kind, option) {
+            ("git", "" | "optional") => {
+                let (url, revision) =
+                    fixture_git(value).ok_or("Invalid pinned Cargo fixture Git source")?;
+                FixtureDependency::Git {
+                    url,
+                    revision,
+                    optional: option == "optional",
+                }
+            }
+            ("registry", version) if value == PUBLIC_REGISTRY && exact_version(version) => {
+                FixtureDependency::Registry { version }
+            }
+            ("registry-feature", "") if ascii_name(value, b"_+.-") => {
+                let entry = features.entry(name).or_default();
+                if entry.contains(&value) {
+                    return Err(format!(
+                        "Duplicate Cargo fixture registry feature for {name}"
+                    ));
+                }
+                entry.push(value);
+                continue;
+            }
+            _ => return Err("Invalid Cargo fixture dependency record".into()),
+        };
+        if dependencies.insert(name, dependency).is_some() {
+            return Err(format!("Duplicate Cargo fixture dependency {name}"));
+        }
+    }
+    let mut output = String::from("[dependencies]\n");
+    for (name, dependency) in dependencies {
+        // Git components, versions, and features are already limited to TOML-safe ASCII.
+        let value = match dependency {
+            FixtureDependency::Git {
+                url,
+                revision,
+                optional,
+            } => {
+                let optional = if optional { ", optional = true" } else { "" };
+                format!("git = \"{url}\", rev = \"{revision}\"{optional}")
+            }
+            FixtureDependency::Registry { version } => {
+                let features = features
+                    .remove(name)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|feature| format!("\"{feature}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("version = \"={version}\", features = [{features}]")
+            }
+        };
+        output.push_str(&format!("{name} = {{ {value} }}\n"));
+    }
+    if let Some((name, _)) = features.first_key_value() {
+        return Err(format!(
+            "Cargo fixture features require a registry dependency for {name}"
+        ));
+    }
+    Ok(output)
+}
+
 fn select_binary(input: &str) -> Result<&str, String> {
     let mut fields = input.split('\0');
     let default = fields.next().unwrap_or_default();
@@ -119,9 +236,14 @@ fn run() -> Result<(), String> {
     io::stdin()
         .read_to_string(&mut input)
         .map_err(|_| "Cannot read Cargo package evidence")?;
+    let rendered;
     let selected = match operation.as_str() {
         "select-binary" => select_binary(&input)?,
         "select-executable" => select_executable(&input)?,
+        "fixture-dependencies" => {
+            rendered = fixture_dependencies(&input)?;
+            &rendered
+        }
         _ => return verify(&operation, &input),
     };
     io::stdout()
@@ -142,11 +264,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::verify;
+    use super::{PUBLIC_REGISTRY as PUBLIC, fixture_dependencies, verify};
 
     const PRIMARY: &str = "git+https://github.com/naviapps/sdk.git?rev=aaa#aaa";
     const EXTRA: &str = "git+https://github.com/naviapps/extra.git?rev=bbb#bbb";
-    const PUBLIC: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
     fn evidence(records: &[[&str; 4]]) -> String {
         records
@@ -155,6 +276,89 @@ mod tests {
             .copied()
             .collect::<Vec<_>>()
             .join("\0")
+    }
+
+    #[test]
+    fn renders_ordered_fixture_dependencies_from_exact_git_and_registry_claims() {
+        let revision = "a".repeat(40);
+        let url = "https://git.example.org:8443/group/sub-group/library.git";
+        let git = format!("git+{url}?rev={revision}#{revision}");
+        let proof = evidence(&[
+            ["registry-feature", "tokio", "rt", ""],
+            ["git", "sdk-render", &git, "optional"],
+            ["registry", "tokio", PUBLIC, "1.54.1"],
+            ["registry-feature", "tokio", "macros", ""],
+            ["git", "sdk", &git, ""],
+            ["registry", "versions", PUBLIC, "2.0.0"],
+        ]);
+        assert_eq!(
+            fixture_dependencies(&proof),
+            Ok(format!(
+                concat!(
+                    "[dependencies]\n",
+                    "sdk = {{ git = \"{url}\", rev = \"{revision}\" }}\n",
+                    "sdk-render = {{ git = \"{url}\", rev = \"{revision}\", optional = true }}\n",
+                    "tokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\"] }}\n",
+                    "versions = {{ version = \"=2.0.0\", features = [] }}\n",
+                ),
+                url = url,
+                revision = revision,
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_untrusted_or_ambiguous_fixture_dependencies() {
+        let revision = "a".repeat(40);
+        let valid = format!("git+https://example.org/sdk?rev={revision}#{revision}");
+        let cases = [
+            vec![["git", "sdk", PRIMARY, ""]],
+            vec![["git", "sdk", &valid, "wrong"]],
+            vec![["git", "sdk\nother", &valid, ""]],
+            vec![
+                ["git", "sdk", &valid, ""],
+                ["registry", "sdk", PUBLIC, "1.0.0"],
+            ],
+            vec![["registry", "sdk", "registry+https://example.org", "1.0.0"]],
+            vec![["registry", "sdk", PUBLIC, "1.0"]],
+            vec![["registry", "sdk", PUBLIC, "1.0.0-alpha"]],
+            vec![["registry-feature", "sdk", "rt", ""]],
+            vec![
+                ["git", "sdk", &valid, ""],
+                ["registry-feature", "sdk", "rt", ""],
+            ],
+            vec![
+                ["registry", "sdk", PUBLIC, "1.0.0"],
+                ["registry-feature", "sdk", "rt", ""],
+                ["registry-feature", "sdk", "rt", ""],
+            ],
+            vec![["registry-feature", "sdk", "\"\n", ""]],
+            vec![["package", "sdk", &valid, "1.0.0"]],
+        ];
+        for records in cases {
+            assert!(
+                fixture_dependencies(&evidence(&records)).is_err(),
+                "{records:?}"
+            );
+        }
+        assert!(fixture_dependencies("git\0sdk").is_err());
+        for unsafe_url in [
+            "https://example.org/sdk\"",
+            "https://user@example.org/sdk",
+            "https:///sdk",
+            "https://example.org/",
+            "https://example.org/sdk\\other",
+            "https://example.org/sdk\n",
+            "https://example.org/sdk%23other",
+            "https://example.org/sdk?branch=main",
+            "https://example.org/sdk#tag",
+        ] {
+            let source = format!("git+{unsafe_url}?rev={revision}#{revision}");
+            assert!(fixture_dependencies(&evidence(&[["git", "sdk", &source, ""]])).is_err());
+        }
+        let other = "b".repeat(40);
+        let mismatched = format!("git+https://example.org/sdk?rev={revision}#{other}");
+        assert!(fixture_dependencies(&evidence(&[["git", "sdk", &mismatched, ""]])).is_err());
     }
 
     #[test]
