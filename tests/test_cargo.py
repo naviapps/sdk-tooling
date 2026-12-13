@@ -405,12 +405,14 @@ class CargoTests(unittest.TestCase):
             dependencies.provenance()
 
     def test_archive_traversal_is_rejected_before_notice_writes(self):
-        member = tarfile.TarInfo("unsafe-dep-1.2.3/../../escape")
-        malicious = self.registry_package("unsafe-dep", extra_member=member)
-        self.select(malicious)
-        dependencies = self.dependencies()
-        with self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
-            dependencies.retain_notices()
+        for index, suffix in enumerate(("../../escape", "./alias", "nested//alias")):
+            with self.subTest(suffix=suffix):
+                name = f"unsafe-dep-{index}"
+                member = tarfile.TarInfo(f"{name}-1.2.3/{suffix}")
+                malicious = self.registry_package(name, extra_member=member)
+                self.select(malicious)
+                with self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
+                    self.dependencies().retain_notices()
         self.assertFalse((self.root / "ThirdParty").exists())
 
     def test_archive_links_are_rejected(self):
@@ -902,17 +904,18 @@ class CargoTests(unittest.TestCase):
         self.assertEqual((destination / "LICENSE-MIT").read_bytes(), b"Exact upstream license\n")
 
     def test_sqlite_and_nested_license_file_are_retained_from_verified_sources(self):
+        disclaimer = b"/* SQLite author disclaims copyright.\r\n * Original bytes. */"
         files = {
             "Cargo.toml": b'[package]\nname = "libsqlite3-sys"\nversion = "1.2.3"\nlicense-file = "legal/LICENSE"\n',
-            "legal/LICENSE": b"upstream crate MIT license",
-            "sqlite3/sqlite3.h": b"/* SQLite author disclaims copyright. */\nint sqlite_fixture;",
+            "legal/LICENSE": b"upstream crate MIT license\r\n",
+            "sqlite3/sqlite3.h": disclaimer + b"\r\nint sqlite_fixture;",
         }
         sqlite = self.registry_package("libsqlite3-sys", files)
         self.select(sqlite)
         self.dependencies().retain_notices()
         output = self.root / "ThirdParty/libsqlite3-sys-1.2.3"
         self.assertEqual((output / "legal/LICENSE").read_bytes(), files["legal/LICENSE"])
-        self.assertIn(b"disclaims copyright", (output / "sqlite3/NOTICE.txt").read_bytes())
+        self.assertEqual((output / "sqlite3/NOTICE.txt").read_bytes(), disclaimer + b"\n")
 
     def test_notice_reread_rejects_bytes_changed_after_registry_verification(self):
         crate = Path(self.registry["manifest_path"]).parent

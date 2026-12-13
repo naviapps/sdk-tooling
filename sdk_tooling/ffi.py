@@ -32,6 +32,7 @@ def tool_input_hashes(*platform_sources):
         package / "cargo_build.py",
         package / "manifest.py",
         package / "native_plan.py",
+        package / "registry_sources.py",
     )
     return hashes([*shared_sources, *platform_sources], package)
 

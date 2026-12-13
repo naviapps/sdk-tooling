@@ -413,6 +413,7 @@ class NativeInputsTests(unittest.TestCase):
             "ffi.py",
             "manifest.py",
             "native_plan.py",
+            "registry_sources.py",
             "rust_tools.py",
         }
         windows_sources = {"windows.py", "workspaces.py"}
@@ -489,7 +490,8 @@ class NativeInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
                 windows.verify_artifact(product, "x64")
             (package / "workspaces.py").write_text("workspaces.py", encoding="utf-8")
-            (package / "cargo.py").write_text("new shared build tool", encoding="utf-8")
+            (package / "registry_sources.py").write_text("new registry helper", encoding="utf-8")
+            self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
                 windows.verify_artifact(product, "x64")
 

@@ -9,18 +9,18 @@ normal builds validate retained runtime notices without requiring compiler docs.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
+
+from .registry_sources import index_archive, select_notices
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _GENERATED = re.compile(r"[A-Za-z0-9_-]+-[0-9][A-Za-z0-9.+-]*")
@@ -221,68 +221,6 @@ def _command(arguments, root, env, *, operation):
     ) from None
 
 
-def _archive(path, directory, checksum):
-    # Keep the compressed bytes admitted by Cargo.lock so a later read cannot
-    # select a different archive. Expanded members contribute only digests.
-    content = _read(path)
-    if not _SHA256.fullmatch(checksum) or _hash(content) != checksum:
-        raise RuntimeError("Registry archive differs from its locked checksum")
-    result, manifest = {}, None
-    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz", stream=True) as archive:
-        for member in archive:
-            name = _relative(member.name)
-            if name.parts[0] != directory:
-                raise RuntimeError("Registry archive has an unexpected package root")
-            if member.isdir():
-                continue
-            if not member.isfile() or len(name.parts) < 2:
-                raise RuntimeError("Registry archive contains a link or unsupported entry")
-            relative = PurePosixPath(*name.parts[1:]).as_posix()
-            if relative in result:
-                raise RuntimeError("Registry archive contains duplicate source files")
-            with archive.extractfile(member) as stream:
-                if relative == "Cargo.toml":
-                    manifest = stream.read()
-                    result[relative] = _hash(manifest)
-                else:
-                    result[relative] = hashlib.file_digest(stream, "sha256").hexdigest()
-    if manifest is None:
-        raise RuntimeError("Registry archive has no package manifest")
-    return dict(sorted(result.items())), manifest
-
-
-def _notices(crate, digests, package):
-    def accepted_file(name):
-        data = _source_file(crate / name, crate)
-        if _hash(data) != digests[name]:
-            raise RuntimeError("Registry source differs from its verified locked archive")
-        return data
-
-    names = {
-        name
-        for name in digests
-        if "/" not in name
-        and name.lower().startswith(("license", "copying", "notice", "copyright"))
-    }
-    if name := package.get("license-file"):
-        name = _relative(name).as_posix()
-        if name not in digests:
-            raise RuntimeError("Upstream license-file is missing from its verified archive")
-        names.add(name)
-    selected = {name: accepted_file(name) for name in sorted(names)}
-    if package["name"] == "libsqlite3-sys":
-        header = "sqlite3/sqlite3.h"
-        comment = re.match(
-            rb"\s*/\*.*?\*/", accepted_file(header) if header in digests else b"", re.S
-        )
-        if not comment or b"disclaims copyright" not in comment[0]:
-            raise RuntimeError("Missing bundled SQLite upstream disclaimer")
-        selected["sqlite3/NOTICE.txt"] = comment[0] + b"\n"
-    if any(not data for data in selected.values()):
-        raise RuntimeError("Missing upstream license notices")
-    return dict(sorted(selected.items()))
-
-
 def _distinct_fields(fields):
     result = dict(fields)
     if len(result) != len(fields):
@@ -470,7 +408,12 @@ class CargoDependencies:
         if crate.name != directory or crate.parent.parent.name != "src":
             raise RuntimeError("Registry dependency is not in its Cargo source cache")
         archive = crate.parents[2] / "cache" / crate.parent.name / (directory + ".crate")
-        digests, manifest_bytes = _archive(archive, directory, record.get("checksum", ""))
+        try:
+            digests, manifest_bytes = index_archive(
+                _read(archive), directory, record.get("checksum", "")
+            )
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         if _tree_hashes(crate, exclude={".cargo-checksum.json", ".cargo-ok"}) != digests:
             raise RuntimeError("Registry source differs from its verified locked archive")
         manifest = tomllib.loads(manifest_bytes.decode())["package"]
@@ -675,7 +618,12 @@ class CargoDependencies:
                 raise RuntimeError("Registry notice directory has conflicting package sources")
             selected.add(name)
             crate = Path(package["manifest_path"]).parent
-            files = _notices(crate, digests, manifest)
+            try:
+                files = select_notices(
+                    digests, manifest, lambda name: _source_file(crate / name, crate)
+                )
+            except ValueError as error:
+                raise RuntimeError(str(error)) from error
             retained = upstream.pop(name, None)
             if not files:
                 if retained is None:

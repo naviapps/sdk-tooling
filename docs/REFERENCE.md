@@ -428,6 +428,9 @@ registry verification streams member digests from each locked archive and matche
 them against Cargo's unpacked sources. Retention copies selected notice bytes
 after matching those digests. It prunes generated registry notice directories
 whose files match the hashes in `registry-notices.json`.
+Applications with their own notice manifests can use the standalone
+`sdk_tooling/registry_sources.py` module at a pinned revision to index the locked
+archive and select original notice bytes.
 The default graph includes both macOS targets and Windows x64. Explicit Windows
 builds select the Windows target from the build, including on ARM64 hosts.
 Use the tooling pinned by an older SDK revision to verify its historical index.
