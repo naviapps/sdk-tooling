@@ -1,11 +1,48 @@
-"""Index a locked Cargo archive and select original upstream license notices."""
+"""Select the Cargo build closure and verify cached registry sources and notices."""
 
 import hashlib
 import io
+import os
 import re
 import tarfile
+import tomllib
 from collections.abc import Callable
-from pathlib import PurePosixPath
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+_CACHE_MARKERS = {".cargo-checksum.json", ".cargo-ok"}
+
+
+def selected_packages(metadata, names):
+    """Return selected descriptors, workspace members, and features from Cargo metadata."""
+    packages = {package["id"]: package for package in metadata["packages"]}
+    members = set(metadata["workspace_members"])
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    pending = []
+    for name in names:
+        roots = [
+            identity
+            for identity in metadata["workspace_members"]
+            if packages[identity]["name"] == name
+        ]
+        if len(roots) != 1:
+            raise ValueError("Missing unambiguous selected workspace package: " + name)
+        pending.extend(roots)
+
+    selected, features = {}, {}
+    while pending:
+        identity = pending.pop()
+        if identity in selected:
+            continue
+        node = nodes[identity]
+        selected[identity] = packages[identity]
+        features[identity] = sorted(node.get("features", []))
+        pending.extend(
+            dependency["pkg"]
+            for dependency in node["deps"]
+            if any(kind["kind"] in (None, "build") for kind in dependency["dep_kinds"])
+        )
+    return selected, members.intersection(selected), features
 
 
 def _relative(name: str) -> PurePosixPath:
@@ -64,6 +101,80 @@ def index_archive(content: bytes, directory: str, checksum: str) -> tuple[dict[s
     if manifest is None:
         raise ValueError("Registry archive has no package manifest")
     return dict(sorted(digests.items())), manifest
+
+
+def _ordinary_file(path: Path):
+    if path.is_symlink() or not path.is_file() or path.resolve() != path:
+        raise ValueError("Registry source or archive must be a regular file without links")
+    return path.open("rb")
+
+
+def _tree_hashes(root: Path) -> dict[str, str]:
+    if root.is_symlink() or not root.is_dir() or root.resolve() != root:
+        raise ValueError("Registry source directory must not be a link")
+
+    def fail(error):
+        raise error
+
+    files = {}
+    for directory, directories, names in os.walk(root, onerror=fail, followlinks=False):
+        parent = Path(directory)
+        for name in directories:
+            path = parent / name
+            if path.is_symlink() or path.resolve() != path:
+                raise ValueError("Registry source directory contains a link")
+        directories[:] = [name for name in directories if name not in _CACHE_MARKERS]
+        for name in names:
+            if name not in _CACHE_MARKERS:
+                path = parent / name
+                with _ordinary_file(path) as source:
+                    files[path.relative_to(root).as_posix()] = hashlib.file_digest(
+                        source, "sha256"
+                    ).hexdigest()
+    return files
+
+
+@dataclass(frozen=True)
+class RegistrySource:
+    crate: Path
+    archive: Path
+    checksum: str
+    files: dict[str, str]
+
+    def _verify_tree(self):
+        if _tree_hashes(self.crate) != self.files:
+            raise ValueError("Registry source differs from its verified locked archive")
+
+    def reverify(self):
+        """Check the previously indexed compressed archive and expanded source again."""
+        with _ordinary_file(self.archive) as source:
+            verify_checksum(source.read(), self.checksum)
+        self._verify_tree()
+
+    def read(self, name: str) -> bytes:
+        with _ordinary_file(self.crate / _relative(name)) as source:
+            return source.read()
+
+
+def inspect_registry_source(crate: Path, name: str, version: str, checksum: str):
+    """Verify one locked Cargo source cache entry and return its original package manifest."""
+    directory = f"{name}-{version}"
+    if crate.name != directory or crate.parent.parent.name != "src":
+        raise ValueError("Registry dependency is not in its Cargo source cache")
+    # The configured Cargo home can be reached through a user-owned alias.
+    # From the registry root onward, source and archive paths must be ordinary.
+    root = crate.parents[2]
+    registry_root = root.resolve()
+    crate = registry_root / crate.relative_to(root)
+    archive = registry_root / "cache" / crate.parent.name / f"{directory}.crate"
+    with _ordinary_file(archive) as source:
+        digests, manifest_bytes = index_archive(source.read(), directory, checksum)
+    manifest = tomllib.loads(manifest_bytes.decode())["package"]
+    if (manifest.get("name"), manifest.get("version")) != (name, version):
+        raise ValueError("Registry archive package identity differs")
+    registry = RegistrySource(crate, archive, checksum, digests)
+    registry._verify_tree()
+    return registry, manifest
 
 
 def select_notices(

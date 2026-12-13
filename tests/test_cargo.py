@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sdk_tooling import cargo as cargo_module
+from sdk_tooling import registry_sources
 from sdk_tooling.cargo import (
     REGISTRY_NOTICE_INDEX,
     CargoDependencies,
@@ -409,6 +410,54 @@ class CargoTests(unittest.TestCase):
         archive.write_bytes(archive.read_bytes() + b"changed")
         with self.assertRaisesRegex(RuntimeError, "locked checksum"):
             dependencies.provenance()
+
+    def test_registry_reverification_checks_original_archive_and_expanded_tree(self):
+        crate = Path(self.registry["manifest_path"]).parent
+        archive = self.cache / "cache/index-id/public-dep-1.2.3.crate"
+        contents = archive.read_bytes()
+        registry, manifest = registry_sources.inspect_registry_source(
+            crate, "public-dep", "1.2.3", sha(contents)
+        )
+        self.assertEqual(manifest["name"], "public-dep")
+        self.assertEqual(registry.archive, archive)
+        registry.reverify()
+
+        source = crate / "src/lib.rs"
+        source_contents = source.read_bytes()
+        source.write_bytes(source_contents + b"changed")
+        with self.assertRaisesRegex(ValueError, "verified locked archive"):
+            registry.reverify()
+        source.write_bytes(source_contents)
+
+        archive.write_bytes(contents + b"changed")
+        with self.assertRaisesRegex(ValueError, "locked checksum"):
+            registry.reverify()
+
+    def test_registry_cache_accepts_cargo_home_alias_but_rejects_source_and_archive_links(self):
+        crate = Path(self.registry["manifest_path"]).parent
+        archive = self.cache / "cache/index-id/public-dep-1.2.3.crate"
+        cache_alias = self.base / "alias"
+        symlink_or_skip(self, cache_alias, self.cache.parent, target_is_directory=True)
+        aliased_crate = cache_alias / crate.relative_to(self.cache.parent)
+        checksum = sha(archive.read_bytes())
+        registry, _ = registry_sources.inspect_registry_source(
+            aliased_crate, "public-dep", "1.2.3", checksum
+        )
+        self.assertEqual((registry.crate, registry.archive), (crate, archive))
+
+        outside = self.base / "source"
+        crate.rename(outside)
+        symlink_or_skip(self, crate, outside, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "directory must not be a link"):
+            registry.reverify()
+        crate.unlink()
+        outside.rename(crate)
+
+        outside = self.base / "archive"
+        archive.rename(outside)
+        symlink_or_skip(self, archive, outside)
+        with self.assertRaisesRegex(ValueError, "regular file without links"):
+            registry.reverify()
 
     def test_changed_cached_source_bytes_are_rejected(self):
         dependencies = self.dependencies()
@@ -821,17 +870,17 @@ class CargoTests(unittest.TestCase):
     ):
         package, _, _, _ = self.upstream_notice_fixture()
         crate = Path(package["manifest_path"]).parent
-        tree_hashes = cargo_module._tree_hashes
+        tree_hashes = registry_sources._tree_hashes
 
-        def replace_metadata(root, **options):
-            digests = tree_hashes(root, **options)
+        def replace_metadata(root):
+            digests = tree_hashes(root)
             if root == crate:
                 (crate / ".cargo_vcs_info.json").write_text("{}")
             return digests
 
         dependencies = self.dependencies()
         with (
-            patch.object(cargo_module, "_tree_hashes", side_effect=replace_metadata),
+            patch.object(registry_sources, "_tree_hashes", side_effect=replace_metadata),
             self.assertRaisesRegex(
                 RuntimeError, "Git provenance differs from its verified locked archive"
             ),
@@ -858,17 +907,17 @@ class CargoTests(unittest.TestCase):
 
     def test_notice_reread_rejects_bytes_changed_after_registry_verification(self):
         crate = Path(self.registry["manifest_path"]).parent
-        tree_hashes = cargo_module._tree_hashes
+        tree_hashes = registry_sources._tree_hashes
 
-        def replace_notice(root, **options):
-            digests = tree_hashes(root, **options)
+        def replace_notice(root):
+            digests = tree_hashes(root)
             if root == crate:
                 (crate / "LICENSE-MIT").write_bytes(b"Unverified notice")
             return digests
 
         dependencies = self.dependencies()
         with (
-            patch.object(cargo_module, "_tree_hashes", side_effect=replace_notice),
+            patch.object(registry_sources, "_tree_hashes", side_effect=replace_notice),
             self.assertRaisesRegex(RuntimeError, "verified locked archive"),
         ):
             dependencies.registry_notices()

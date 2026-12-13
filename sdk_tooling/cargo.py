@@ -20,7 +20,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from .git_context import inspection_environment, repository_environment, source_url
-from .registry_sources import index_archive, select_notices
+from .registry_sources import inspect_registry_source, select_notices, selected_packages
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _GENERATED = re.compile(r"[A-Za-z0-9_-]+-[0-9][A-Za-z0-9.+-]*")
@@ -132,16 +132,6 @@ def _files(root, *, exclude=()):
             for path in _file_paths(root, exclude=exclude)
         )
     )
-
-
-def _tree_hashes(root, *, exclude=()):
-    result = {}
-    for path in _file_paths(root, exclude=exclude):
-        with _open_source(path) as source:
-            result[path.relative_to(root).as_posix()] = hashlib.file_digest(
-                source, "sha256"
-            ).hexdigest()
-    return result
 
 
 def _hashes(files):
@@ -447,35 +437,18 @@ class CargoDependencies:
         for target in self.targets:
             if target not in target_metadata:
                 target_metadata[target] = _locked_metadata(self.root, target, self.env)
-            metadata = target_metadata[target]
-            descriptors = {p["id"]: p for p in metadata["packages"]}
-            members = set(metadata["workspace_members"])
-            nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-            pending, reached = [], set()
-            for name in self.roots:
-                roots = [
-                    p["id"]
-                    for p in descriptors.values()
-                    if p["name"] == name and p["id"] in members
-                ]
-                if len(roots) != 1:
-                    raise RuntimeError("Missing unambiguous selected workspace package: " + name)
-                pending.extend(roots)
-            while pending:
-                identity = pending.pop()
-                if identity in reached:
-                    continue
-                reached.add(identity)
-                node, package = nodes[identity], descriptors[identity]
+            try:
+                packages, members, target_features = selected_packages(
+                    target_metadata[target], self.roots
+                )
+            except ValueError as error:
+                raise RuntimeError(str(error)) from error
+            workspace.update(members)
+            for identity, package in packages.items():
                 if identity in selected and selected[identity] != package:
                     raise RuntimeError("Cargo package descriptor changed between targets")
                 selected[identity] = package
-                if identity in members:
-                    workspace.add(identity)
-                features.setdefault(identity, {})[target] = sorted(node.get("features", []))
-                for dependency in node["deps"]:
-                    if any(kind["kind"] in (None, "build") for kind in dependency["dep_kinds"]):
-                        pending.append(dependency["pkg"])
+                features.setdefault(identity, {})[target] = target_features[identity]
         order = lambda p: (p["name"], p["version"], p.get("source") or "")
         self.packages = sorted(selected.values(), key=order)
         self.workspace_packages = [p for p in self.packages if p["id"] in workspace]
@@ -484,22 +457,12 @@ class CargoDependencies:
 
     def _registry(self, package, record):
         crate = Path(package["manifest_path"]).parent
-        directory = package["name"] + "-" + package["version"]
-        if crate.name != directory or crate.parent.parent.name != "src":
-            raise RuntimeError("Registry dependency is not in its Cargo source cache")
-        archive = crate.parents[2] / "cache" / crate.parent.name / (directory + ".crate")
         try:
-            digests, manifest_bytes = index_archive(
-                _read(archive), directory, record.get("checksum", "")
+            return inspect_registry_source(
+                crate, package["name"], package["version"], record.get("checksum", "")
             )
         except ValueError as error:
             raise RuntimeError(str(error)) from error
-        if _tree_hashes(crate, exclude={".cargo-checksum.json", ".cargo-ok"}) != digests:
-            raise RuntimeError("Registry source differs from its verified locked archive")
-        manifest = tomllib.loads(manifest_bytes.decode())["package"]
-        if (manifest["name"], manifest["version"]) != (package["name"], package["version"]):
-            raise RuntimeError("Registry archive package identity differs")
-        return digests, manifest
 
     def _git(self, package):
         source = _source(package["source"])
@@ -619,8 +582,8 @@ class CargoDependencies:
             elif source and source.startswith(("registry+", "sparse+")):
                 _source(source)
                 locked = _locked_package(locked_packages, package)
-                digests, _ = self._registry(package, locked)
-                record.update(source=source, checksum=locked["checksum"], inputs=digests)
+                registry, _ = self._registry(package, locked)
+                record.update(source=source, checksum=locked["checksum"], inputs=registry.files)
                 remaps.add(
                     (
                         Path(package["manifest_path"]).parent,
@@ -690,25 +653,22 @@ class CargoDependencies:
         for package in packages:
             _source(package["source"])
             locked = _locked_package(locked_packages, package)
-            digests, manifest = self._registry(package, locked)
+            registry, manifest = self._registry(package, locked)
             name = package["name"] + "-" + package["version"]
             if not _GENERATED.fullmatch(name):
                 raise RuntimeError("Invalid generated registry notice directory")
             if name in selected:
                 raise RuntimeError("Registry notice directory has conflicting package sources")
             selected.add(name)
-            crate = Path(package["manifest_path"]).parent
             try:
-                files = select_notices(
-                    digests, manifest, lambda name: _source_file(crate / name, crate)
-                )
+                files = select_notices(registry.files, manifest, registry.read)
             except ValueError as error:
                 raise RuntimeError(str(error)) from error
             retained = upstream.pop(name, None)
             if not files:
                 if retained is None:
                     raise RuntimeError(f"Missing upstream license notices for {name}")
-                _verify_upstream_notice(crate, digests, locked, retained)
+                _verify_upstream_notice(registry.crate, registry.files, locked, retained)
                 continue
             if retained is not None:
                 raise RuntimeError(f"Registry archive already contains license notices for {name}")
