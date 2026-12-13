@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import macos_framework, rust_tools
+from . import c_abi, macos_framework, rust_tools
 from .artifacts import (
     build_lock,
     canonical_relative,
@@ -298,8 +298,8 @@ class XcframeworkBuilder(FfiProduct):
         return self._input_snapshot(production_sources, build_script_roots=build_script_roots)[0]
 
     def public_symbols(self):
-        text = "\n".join(p.read_text() for p in self.headers)
-        symbols = set(re.findall(r"\b(" + re.escape(self.symbol_prefix) + r"\w*)\s*\(", text))
+        header = b"\n".join(path.read_bytes() for path in self.headers)
+        symbols = c_abi.function_names(header, self.symbol_prefix)
         if not symbols:
             raise ValueError("No public C functions match the SDK's declared prefix")
         return {"_" + name for name in symbols}

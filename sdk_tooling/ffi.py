@@ -5,6 +5,7 @@ import subprocess
 import tomllib
 from pathlib import Path, PurePosixPath
 
+from . import c_abi
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
@@ -28,7 +29,9 @@ def tool_input_hashes(*platform_sources):
     shared_sources = (
         Path(__file__),
         package / "artifacts.py",
+        package / "c_abi.py",
         package / "c_compiler.py",
+        package / "c_headers.py",
         package / "cargo.py",
         package / "cargo_build.py",
         package / "git_context.py",
@@ -101,27 +104,13 @@ class FfiProduct:
 
     def abi_versions(self, *, windows=False):
         """Read the public header's expected version for each ABI entry point."""
-        text = "\n".join(
-            path.read_text(encoding="utf-8") for path in self.abi_headers(windows=windows)
-        )
+        header = b"\n".join(path.read_bytes() for path in self.abi_headers(windows=windows))
         portable = self.symbol_prefix + "abi_version"
         windows_getter = self.symbol_prefix + "windows_abi_version"
         getters = [portable]
-        if windows and re.search(r"\b" + re.escape(windows_getter) + r"\s*\(", text):
+        if windows and windows_getter in c_abi.function_names(header, self.symbol_prefix):
             getters.append(windows_getter)
-        versions = {}
-        for getter in getters:
-            macro = getter.upper()
-            values = re.findall(
-                rf"^[ \t]*#[ \t]*define[ \t]+{re.escape(macro)}[ \t]+"
-                r"([1-9][0-9]{0,9})[uU]?[ \t]*$",
-                text,
-                flags=re.MULTILINE,
-            )
-            if len(values) != 1 or int(values[0]) > 0xFFFF_FFFF:
-                raise ValueError(f"Declare one positive uint32 ABI version in {macro}")
-            versions[getter] = int(values[0])
-        return versions
+        return {getter: c_abi.abi_version(header, getter.upper()) for getter in getters}
 
     def compile_abi_probe(self, output, *, compiler, libraries, env, windows=False, flags=()):
         """Link a C caller against the named artifact and compile its ABI assertions."""

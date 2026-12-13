@@ -10,7 +10,7 @@ from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 
-from . import rust_tools, windows_msvc, workspaces
+from . import c_abi, rust_tools, windows_msvc, workspaces
 from .artifacts import build_lock, file_sha256, files, hashes, publish, stage_native, write_json
 from .cargo_build import compile_units, rustflags, verify_units
 from .ffi import tool_input_hashes
@@ -118,10 +118,8 @@ def inspect_pe(
 
 def public_exports(headers, symbol_prefix):
     """Read the declared C function names from the published headers."""
-    text = "\n".join(Path(header).read_text() for header in headers)
-    if not re.fullmatch(r"[A-Za-z_]\w*", symbol_prefix):
-        raise ValueError("A C identifier prefix is required")
-    expected = set(re.findall(r"\b(" + re.escape(symbol_prefix) + r"\w*)\s*\(", text))
+    header = b"\n".join(Path(path).read_bytes() for path in headers)
+    expected = c_abi.function_names(header, symbol_prefix)
     if not expected:
         raise ValueError("The SDK's C header must declare public exports")
     return expected

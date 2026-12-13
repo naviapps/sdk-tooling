@@ -313,6 +313,11 @@ It builds offline, admits the expected dylibs from Cargo's compiler-artifact
 messages and returns the library paths in target order and the recorded Cargo
 units per target. Callers provide their own dependency provenance and remaps.
 
+Use `sdk_tooling/c_abi.py` to render cbindgen output and module declarations,
+read ABI version macros, and derive exported function names from uncommented C
+declarations. The caller supplies the selected cbindgen executable and any
+locked Cargo metadata needed for dependency parsing.
+
 Pass the two dylib paths, relative header names and bytes, the module map and
 notice bytes to `create_xcframework`. It stages a versioned framework, checks the
 Mach-O slices and signs the bundle ad hoc before running Xcode's XCFramework

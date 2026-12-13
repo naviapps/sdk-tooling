@@ -7,9 +7,33 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sdk_tooling import c_headers
+from sdk_tooling import c_abi, c_headers
 from sdk_tooling.__main__ import main
 from sdk_tooling.xcframework import xcframework
+
+
+class CAbiTests(unittest.TestCase):
+    def test_abi_version_requires_one_uint32_literal(self):
+        macro = "FIXTURE_ABI_VERSION"
+        header = b"\t# define\tFIXTURE_ABI_VERSION\t4294967295u\t\r\n"
+        self.assertEqual(c_abi.abi_version(header, macro), 0xFFFF_FFFF)
+        for invalid in (
+            b"#define FIXTURE_ABI_VERSION 4294967296\n",
+            b"#define FIXTURE_ABI_VERSION 0\n",
+            b'#define FIXTURE_ABI_VERSION 7 "string"\n',
+            header + b"#define FIXTURE_ABI_VERSION expression\n",
+            b"/*\n#define FIXTURE_ABI_VERSION 7\n*/\n",
+        ):
+            with self.subTest(header=invalid), self.assertRaisesRegex(ValueError, macro):
+                c_abi.abi_version(invalid, macro)
+
+    def test_export_requires_a_nonempty_suffix_and_ignores_literals(self):
+        header = (
+            b'#define URL "https://example.test/fixture_hidden()"\n'
+            b"void fixture_(void);\n"
+            b"void fixture_public(void);\n"
+        )
+        self.assertEqual(c_abi.function_names(header, "fixture_"), {"fixture_public"})
 
 
 class CHeaderTests(unittest.TestCase):
@@ -20,7 +44,7 @@ class CHeaderTests(unittest.TestCase):
         self.tool = self.enterContext(
             patch.object(c_headers.quality, "tool", return_value="pinned-cbindgen")
         )
-        self.generator = self.enterContext(patch.object(c_headers.subprocess, "check_output"))
+        self.generator = self.enterContext(patch.object(c_abi.subprocess, "check_output"))
         self.metadata = self.enterContext(
             patch.object(
                 c_headers.subprocess,

@@ -7,7 +7,7 @@ import tomllib
 from contextlib import ExitStack
 from functools import cache, partial
 
-from . import quality
+from . import c_abi, quality
 from .artifacts import build_lock, stage_file
 from .manifest import DEFAULT_FFI, macos_module, product_options
 from .manifest import c_bindings as _package
@@ -78,25 +78,16 @@ def _render_header(executable, config, source, package, *, process, dependency_m
     config = _ordinary_path(config)
     _ordinary_path(source)
     settings = tomllib.loads(config.read_text(encoding="utf-8"))
-    command = [executable, "--config", str(config)]
-    if settings.get("parse", {}).get("parse_deps", False):
-        if source.name != "lib.rs":
-            raise ValueError(f"Dependency parsing requires the crate entry point: {config}")
-        target = None
-        if settings.get("only_target_dependencies", False) is True:
-            target = process.get("env", os.environ).get("TARGET", "host-tuple")
-        command.extend(("--crate", package, "--metadata", str(dependency_metadata(target))))
-    else:
-        command.append(str(source))
-    relative_config = config.relative_to(process["cwd"])
-    try:
-        raw = subprocess.check_output(command, **process)
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"cbindgen failed for {relative_config}") from error
-    data = raw.decode("utf-8").replace("\r\n", "\n")
-    if not data.strip() or not data.endswith("\n") or "\r" in data or "\0" in data:
-        raise ValueError(f"cbindgen returned invalid header text for {relative_config}")
-    return data.encode("utf-8")
+    if not settings.get("parse", {}).get("parse_deps", False):
+        return c_abi.render_header(executable, config, source, **process)
+    if source.name != "lib.rs":
+        raise ValueError(f"Dependency parsing requires the crate entry point: {config}")
+    target = None
+    if settings.get("only_target_dependencies", False) is True:
+        target = process.get("env", os.environ).get("TARGET", "host-tuple")
+    return c_abi.render_header(
+        executable, config, source, crate=package, metadata=dependency_metadata(target), **process
+    )
 
 
 def _render(root, packages, executable=None, env=None):
@@ -135,9 +126,8 @@ def _render(root, packages, executable=None, env=None):
             if module_map in outputs:
                 raise ValueError(f"C header generation requires distinct FFI crates: {ffi}")
             name = prefix.removesuffix("_") + ".h"
-            keyword = "umbrella header" if settings.get("umbrella", True) else "header"
             files = {
-                module_map: f'framework module {module} {{\n  {keyword} "{name}"\n  export *\n}}\n'.encode(),
+                module_map: c_abi.module_map(module, name, umbrella=settings.get("umbrella", True))
             }
             if executable is None:
                 outputs.update(files)

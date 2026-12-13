@@ -426,7 +426,9 @@ class NativeInputsTests(unittest.TestCase):
         package.mkdir(parents=True)
         expected_shared = {
             "artifacts.py",
+            "c_abi.py",
             "c_compiler.py",
+            "c_headers.py",
             "cargo.py",
             "cargo_build.py",
             "ffi.py",
@@ -513,6 +515,8 @@ class NativeInputsTests(unittest.TestCase):
                 windows.verify_artifact(product, "x64")
             (package / "workspaces.py").write_text("workspaces.py", encoding="utf-8")
             for name in (
+                "c_abi.py",
+                "c_headers.py",
                 "git_context.py",
                 "git_sources.py",
                 "registry_sources.py",
@@ -883,6 +887,18 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(self.builder.configuration["module"], "CFixture")
         self.assertEqual(self.builder.configuration["bundleIdentifier"], "org.example.fixture")
         self.assertEqual(self.builder.public_symbols(), {"_fixture_abi_version"})
+
+    def test_commented_declarations_are_not_exports_or_abi_getters(self):
+        path = self.write(
+            "crates/ffi/include/fixture.h",
+            "#define FIXTURE_ABI_VERSION 4U\n"
+            "uint32_t fixture_abi_version(void);\n"
+            "// uint32_t fixture_windows_abi_version(void);\n"
+            "/* uint32_t fixture_undelivered(void); */\n",
+        )
+        self.assertEqual(self.builder.public_symbols(), {"_fixture_abi_version"})
+        self.assertEqual(windows.public_exports([path], "fixture_"), {"fixture_abi_version"})
+        self.assertEqual(self.builder.abi_versions(windows=True), {"fixture_abi_version": 4})
 
     def test_sdk_bundle_identifier_must_match_even_when_output_hashes_match(self):
         receipt = self.accept([])
