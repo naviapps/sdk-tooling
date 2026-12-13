@@ -174,6 +174,10 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.imports = self.built / "fixture.dll.lib"
         self.dll.write_bytes(b"accepted DLL")
         self.imports.write_bytes(b"accepted import lib")
+        ffi = self.root / "ffi"
+        self.public_header = ffi / "include" / "windows" / "fixture.h"
+        self.public_header.parent.mkdir(parents=True)
+        self.public_header.write_bytes(b"accepted nested header")
         self.native_receipt = {
             "toolchain": {
                 "backend": "msvc",
@@ -182,6 +186,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             },
             "exports": ["fixture_abi_version"],
             "outputs": artifacts.hashes((self.dll, self.imports), self.built),
+            "inputs": artifacts.hashes([self.public_header], self.root),
         }
         self.native_record = self.built / "native-build.json"
         artifacts.write_json(self.native_record, self.native_receipt)
@@ -199,7 +204,12 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.windows["native_msvc_environment"].return_value = self.env, self.tools
         self.windows["host_architecture"].return_value = "arm64"
         self.windows["build_library"].return_value = self.built
-        self.native = SimpleNamespace(library="fixture", ffi=self.root / "ffi")
+        self.native = SimpleNamespace(
+            library="fixture",
+            ffi=ffi,
+            root=self.root,
+            abi_headers=lambda *, windows: [self.public_header],
+        )
         stack.enter_context(patch.object(windows_delivery, "ffi_product", return_value=self.native))
         self.headers = stack.enter_context(
             patch.object(windows_delivery.c_headers, "prepare_generated")
@@ -243,7 +253,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             compiler=[self.tools / "cl.exe"],
             output=candidate / "abi.exe",
             libraries=[candidate / self.imports.name],
-            include_dirs=[self.native.ffi / "include"],
+            include_dirs=[candidate / "include"],
             style="msvc",
             standard="c17",
             flags=("/MT",),
@@ -311,6 +321,70 @@ class WindowsAcceptanceTests(unittest.TestCase):
             self.command.call_args_list[0].args[0], windows_delivery.locked_fetch_args()
         )
         self.assertFalse(self.evidence.exists())
+
+    def test_multiple_fixtures_share_verified_headers_and_run_in_separate_directories(self):
+        consumer = self.root / "independent.c"
+        consumer.write_bytes(b"independent fixture")
+        working_dirs = []
+
+        def arguments(source, work):
+            self.assertTrue(work.is_dir())
+            working_dirs.append(work)
+            return (work / "store",) if source == self.c_fixture else (work,)
+
+        def compile_c(source, *, include_dirs, libraries, env, cwd, **kwargs):
+            self.assertEqual(
+                include_dirs[0].joinpath("windows/fixture.h").read_bytes(),
+                self.public_header.read_bytes(),
+            )
+            self.assertEqual(libraries[0].read_bytes(), self.imports.read_bytes())
+            self.assertEqual(env["SQLITE_MODE"], "bundled")
+            self.assertTrue(cwd.is_dir())
+
+        self.compile_c.side_effect = compile_c
+        self.accept(
+            additional_c_fixtures=(consumer.name,),
+            c_arguments=arguments,
+            configure_environment=lambda env: env | {"SQLITE_MODE": "bundled"},
+            workspace_checks=False,
+        )
+        self.assertEqual(
+            [call.args[0] for call in self.compile_c.call_args_list], [self.c_fixture, consumer]
+        )
+        first, second = working_dirs
+        self.assertNotEqual(first, second)
+        self.assertEqual(
+            [call.kwargs["cwd"] for call in self.compile_c.call_args_list], [first, second]
+        )
+        self.assertEqual(
+            [call.args[0] for call in self.command.call_args_list[1:]],
+            [(first.parent / "abi.exe", first / "store"), (second.parent / "abi-2.exe", second)],
+        )
+        self.assertFalse(first.exists() or second.exists())
+
+    def test_rejects_fixture_duplicates(self):
+        with self.assertRaisesRegex(ValueError, "distinct C fixtures"):
+            self.accept(additional_c_fixtures=(self.c_fixture.name,))
+        self.windows["build_library"].assert_not_called()
+
+    def test_does_not_compile_against_wrong_receipt_header(self):
+        self.public_header.write_bytes(b"different header")
+        with self.assertRaisesRegex(ValueError, "Native staging changed"):
+            self.accept()
+        self.compile_c.assert_not_called()
+
+    def test_c_fixture_cannot_introduce_an_unverified_header_for_the_next_fixture(self):
+        consumer = self.root / "independent.c"
+        consumer.write_bytes(b"independent fixture")
+
+        def inject_header(command, *, cwd, **kwargs):
+            if isinstance(command[0], Path):
+                (cwd.parent / "include" / "surprise.h").write_bytes(b"unverified header")
+
+        self.command.side_effect = inject_header
+        with self.assertRaisesRegex(ValueError, "Staged Windows files changed"):
+            self.accept(additional_c_fixtures=(consumer.name,))
+        self.compile_c.assert_called_once()
 
     def test_capture_requires_fingerprint_by_default_and_checks_captured_run_commit(self):
         del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]

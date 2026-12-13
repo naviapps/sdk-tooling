@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import artifacts, c_compiler, c_headers, vm_environment, windows
 from .adapters import support_inputs
+from .distribution import ordinary_file
 from .ffi import NOTICE_TARGETS
 from .git_context import checkout_status
 from .native_plan import ffi_product, sdk_relative_path
@@ -88,10 +89,27 @@ def export_native(built, inventory, artifact_root):
         stage.rename(destination)
 
 
+def _stage_c_headers(native, candidate, inputs):
+    include = native.ffi / "include"
+    staged = {}
+    for source in native.abi_headers(windows=True):
+        relative = source.relative_to(native.root).as_posix()
+        digest = inputs.get(relative)
+        header = candidate / "include" / source.relative_to(include)
+        if not isinstance(digest, str):
+            raise ValueError(f"Windows native receipt is missing a C header: {relative}")
+        artifacts.stage_native(ordinary_file(native.root, relative), header, expected_sha256=digest)
+        staged[header.relative_to(candidate).as_posix()] = digest
+    return staged
+
+
 def accept_x64(
     root,
     *,
     c_fixture,
+    additional_c_fixtures=(),
+    c_arguments=None,
+    configure_environment=None,
     receipt_name=None,
     sdk_fixture=None,
     workspace_checks=True,
@@ -102,14 +120,17 @@ def accept_x64(
 ):
     """Build one SDK and run its Windows x64 acceptance on a native Windows host.
 
-    The C caller loads a separately staged DLL. The optional SDK fixture receives
-    the disposable candidate directory and a command runner using the same tools.
-    It returns a dict of extra receipt fields. Build-only mode ends before tests.
-    Return the host architecture.
+    C callers share the verified staged library and headers. Each C fixture in a
+    multi-fixture check has a separate working directory. c_arguments receives the
+    source and working directory. configure_environment can set SDK build options.
+    The SDK fixture receives the candidate and command runner and returns extra
+    receipt fields. Build-only mode ends before tests. Return the host architecture.
     """
     root = Path(root).resolve(strict=True)
     host = windows.host_architecture()
     env, tools = windows.native_msvc_environment(host, target_architecture="x64")
+    if configure_environment is not None:
+        env = configure_environment(env)
     env["RUSTUP_AUTO_INSTALL"] = "0"
 
     def run(*command, cwd=root, timeout=None):
@@ -121,16 +142,24 @@ def accept_x64(
         )
 
     if not build_only:
-        source, fingerprint = source_identity()
+        source_commit, fingerprint = source_identity()
         if receipt_name is not None:
             name = artifacts.canonical_relative(receipt_name)
             if name is None or len(name.parts) != 1 or name.suffix != ".json":
                 raise ValueError("Windows acceptance receipt must be a JSON filename")
 
-        def fixture_path():
-            return root / sdk_relative_path(root, c_fixture, "C ABI fixture")
+        fixture_names = (c_fixture, *additional_c_fixtures)
 
-        fixture_digest = artifacts.file_sha256(fixture_path())
+        def c_inputs():
+            sources = (
+                ordinary_file(root, sdk_relative_path(root, name, "C ABI fixture"))
+                for name in fixture_names
+            )
+            return {source: artifacts.file_sha256(source) for source in sources}
+
+        fixture_inputs = c_inputs()
+        if len(fixture_inputs) != len(fixture_names):
+            raise ValueError("Windows acceptance requires distinct C fixtures")
 
     support = support_inputs(root)
     run(*locked_fetch_args())
@@ -158,51 +187,64 @@ def accept_x64(
             raise ValueError("Windows x64 library differs from the selected host build")
 
         dll, import_library = stage_verified_library(native, built, candidate, native_receipt)
+        include_dir = candidate / "include"
         outputs = native_receipt["outputs"]
         staged = {path.name: outputs[path.name] for path in (dll, import_library)}
+        staged.update(_stage_c_headers(native, candidate, native_receipt["inputs"]))
         native_receipt_digest = artifacts.file_sha256(built / "native-build.json")
         inventory = outputs | {"native-build.json": native_receipt_digest}
 
         def verify_inputs():
             if (
-                source_identity() != (source, fingerprint)
+                source_identity() != (source_commit, fingerprint)
                 or support_inputs(root) != support
-                or artifacts.file_sha256(fixture_path()) != fixture_digest
+                or c_inputs() != fixture_inputs
             ):
                 raise ValueError("SDK inputs changed during Windows acceptance")
-            if artifacts.hashes((dll, import_library), candidate) != staged:
+            if (
+                not _ordinary_path(include_dir)
+                or artifacts.hashes((dll, import_library, *artifacts.files(include_dir)), candidate)
+                != staged
+            ):
                 raise ValueError("Staged Windows files changed during acceptance")
             if artifacts.hashes(artifacts.files(built), built) != inventory:
                 raise ValueError("The Windows native build changed during acceptance")
 
         verify_inputs()
         windows.require_pe_machine(dll, "x64")
-        executable = candidate / "abi.exe"
-        c_compiler.compile_c(
-            fixture_path(),
-            output=executable,
-            compiler=[tools / "cl.exe"],
-            include_dirs=[native.ffi / "include"],
-            libraries=[import_library],
-            standard=c_standard,
-            flags=c_flags,
-            style="msvc",
-            cwd=candidate,
-            env=env,
-        )
-        windows.require_pe_machine(executable, "x64")
-        run(executable, cwd=candidate)
+        separate_work = len(fixture_inputs) > 1 or c_arguments is not None
+        for index, fixture in enumerate(fixture_inputs, start=1):
+            work = candidate
+            if separate_work:
+                work = candidate / f"c-{index}"
+                work.mkdir()
+            executable = candidate / ("abi.exe" if index == 1 else f"abi-{index}.exe")
+            c_compiler.compile_c(
+                fixture,
+                output=executable,
+                compiler=[tools / "cl.exe"],
+                include_dirs=[include_dir],
+                libraries=[import_library],
+                standard=c_standard,
+                flags=c_flags,
+                style="msvc",
+                cwd=work,
+                env=env,
+            )
+            windows.require_pe_machine(executable, "x64")
+            arguments = c_arguments(fixture, work) if c_arguments is not None else ()
+            run(executable, *arguments, cwd=work)
+            verify_inputs()
         extras = {}
         if sdk_fixture is not None:
-            verify_inputs()
             extras = sdk_fixture(candidate, run)
-        verify_inputs()
+            verify_inputs()
         if windows.verify_artifact(native, "x64", environment=env) != (built, native_receipt):
             raise ValueError("The Windows native build changed during acceptance")
 
         if receipt_name is not None:
             receipt = {
-                "source": source,
+                "source": source_commit,
                 "workspaceFingerprint": fingerprint,
                 "target": TARGET,
                 "runtime": RID,

@@ -498,12 +498,17 @@ SDKs still own native input/rendering fixtures. See
 
 For single-library x64 SDKs, `windows_delivery.accept_x64` builds with native
 MSVC, runs the Rust workspace checks, and compiles and runs an independent C
-fixture against a staged DLL and import library. The SDK passes its fixture
-path and any extra C compiler flags, such as `/MT` for a packaged fixture. A
-callback can run desktop checks with a timeout and return extra receipt fields.
-The helper verifies the inputs and artifact bytes around those checks. A named
-receipt enables evidence export. SDKs can select build-only mode or run the
-workspace checks in a separate step.
+fixture against the staged headers, DLL and import library. The SDK passes its
+fixture path and any extra C compiler flags, such as `/MT` for a packaged fixture.
+`additional_c_fixtures` selects more C callers, each run in its own working
+directory. `c_arguments` can supply arguments derived from each source file
+and its working directory. `configure_environment` can select SDK-specific
+build options after MSVC detection.
+
+A callback can run desktop checks with a timeout and return extra receipt
+fields. The helper verifies the inputs and artifact bytes around those checks.
+A named receipt enables evidence export. SDKs can select build-only mode or
+run the workspace checks in a separate step.
 
 Custom x64 drivers can use `windows_delivery.locked_fetch_args` to select locked
 dependencies, `stage_verified_library` to stage the DLL and MSVC import library,
