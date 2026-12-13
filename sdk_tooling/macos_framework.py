@@ -1,11 +1,73 @@
 """Assemble and inspect macOS frameworks from caller-supplied build products."""
 
+import hashlib
+import os
 import plistlib
 import re
+import stat
 import subprocess
+import unicodedata
 from pathlib import Path, PurePosixPath
 
 ARCHITECTURES = {"arm64", "x86_64"}
+
+
+def framework_members(bundle):
+    """Yield validated paths, ZIP names, modes, and literal symlink bytes."""
+    bundle = Path(bundle).absolute()
+    if not bundle.is_dir() or bundle.resolve(strict=True) != bundle:
+        raise ValueError(f"Expected an ordinary XCFramework directory: {bundle}")
+    pending, seen = [bundle], set()
+    while pending:
+        path = pending.pop()
+        name = path.relative_to(bundle.parent).as_posix()
+        key = unicodedata.normalize("NFC", name).casefold()
+        if (
+            key in seen
+            or path.name.endswith((".", " "))
+            or any(char in path.name for char in ("\\", ":"))
+            or any(ord(char) < 32 for char in path.name)
+        ):
+            raise ValueError(f"Invalid or aliased framework input: {name!r}")
+        seen.add(key)
+        mode = path.lstat().st_mode
+        if mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX):
+            raise ValueError(f"Unexpected framework permissions: {name!r}")
+        link = None
+        if stat.S_ISDIR(mode):
+            pending.extend(sorted(path.iterdir(), reverse=True))
+        elif stat.S_ISLNK(mode):
+            target = os.readlink(path)
+            if Path(target).is_absolute():
+                raise ValueError(f"Framework link escapes its bundle: {name!r}")
+            try:
+                resolved = (path.parent / target).resolve(strict=True)
+            except (OSError, RuntimeError) as error:
+                raise ValueError(f"Cannot resolve framework link: {name!r}") from error
+            if not resolved.is_relative_to(bundle):
+                raise ValueError(f"Framework link escapes its bundle: {name!r}")
+            link = os.fsencode(target)
+        elif not stat.S_ISREG(mode):
+            raise ValueError(f"Unexpected framework input: {name!r}")
+        yield path, name, mode, link
+
+
+def framework_link_sha256(link):
+    return hashlib.sha256(b"symlink:" + link).hexdigest()
+
+
+def framework_inventory(bundle, *, relative_to):
+    """Hash file bytes and literal links with keys relative to the caller's receipt root."""
+    relative_to = Path(relative_to).absolute()
+    inventory = {}
+    for path, _, mode, link in framework_members(bundle):
+        name = path.relative_to(relative_to).as_posix()
+        if link is not None:
+            inventory[name] = framework_link_sha256(link)
+        elif stat.S_ISREG(mode):
+            with path.open("rb") as stream:
+                inventory[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return inventory
 
 
 def _run(*arguments, env):

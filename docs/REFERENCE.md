@@ -310,7 +310,10 @@ notice bytes to `create_xcframework`. It stages a versioned framework, checks th
 Mach-O slices and signs the bundle ad hoc before running Xcode's XCFramework
 packager. `verify_library` checks the architecture, minimum OS, install name and
 public symbols. `verify_signature` checks the staged framework's signature.
-The caller owns its input provenance, receipt and final publication.
+Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
+SHA-256 digests of regular files and literal in-bundle symlinks. It checks the
+same member paths and modes as the ZIP writer. The caller owns its input
+provenance, receipt and final publication.
 
 See [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
 

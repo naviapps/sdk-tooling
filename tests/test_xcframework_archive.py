@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from sdk_tooling.artifacts import files, hashes
+from sdk_tooling.macos_framework import framework_inventory
 from sdk_tooling.xcframework_archive import archive_xcframeworks
 from tests.git_fixtures import fixture_git
 
@@ -54,6 +55,38 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.receipt.write_text(
             json.dumps({"outputs": hashes(files(self.artifact), self.sdk)}), encoding="utf-8"
         )
+
+    def test_framework_inventory_matches_existing_digests_from_both_receipt_roots(self):
+        self.assertEqual(
+            framework_inventory(self.artifact, relative_to=self.sdk),
+            json.loads(self.receipt.read_bytes())["outputs"],
+        )
+        self.assertEqual(
+            framework_inventory(self.artifact, relative_to=self.artifact),
+            {
+                "CFixture.framework/CFixture": hashlib.sha256(
+                    b"symlink:Versions/A/CFixture"
+                ).hexdigest(),
+                "CFixture.framework/Versions/A/CFixture": hashlib.sha256(
+                    self.library.read_bytes()
+                ).hexdigest(),
+            },
+        )
+
+    def test_framework_inventory_rejects_invalid_paths_and_unresolved_links(self):
+        invalid = self.artifact / "invalid."
+        invalid.mkdir()
+        with self.assertRaisesRegex(ValueError, "Invalid or aliased framework input"):
+            framework_inventory(self.artifact, relative_to=self.sdk)
+        invalid.rmdir()
+        self.alias.unlink()
+        self.alias.symlink_to("Missing")
+        with self.assertRaisesRegex(ValueError, "Cannot resolve framework link"):
+            framework_inventory(self.artifact, relative_to=self.sdk)
+        self.alias.unlink()
+        self.alias.symlink_to(self.alias.name)
+        with self.assertRaisesRegex(ValueError, "Cannot resolve framework link"):
+            framework_inventory(self.artifact, relative_to=self.sdk)
 
     def test_archives_ignore_timestamps_and_preserve_links_and_modes(self):
         fixture_git(self.sdk, "checkout", "--quiet", "--detach", self.revision)

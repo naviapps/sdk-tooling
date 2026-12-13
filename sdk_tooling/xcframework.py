@@ -331,7 +331,9 @@ class XcframeworkBuilder(FfiProduct):
             self.package,
             self.library,
         )
-        if receipt["outputs"] != hashes(files(self.artifact), self.root):
+        if receipt["outputs"] != macos_framework.framework_inventory(
+            self.artifact, relative_to=self.root
+        ):
             raise ValueError("Native artifact differs from its receipt")
         if (
             type(receipt.get("abiVersion")) is not int
@@ -501,7 +503,7 @@ class XcframeworkBuilder(FfiProduct):
                 buildScriptInputRoots=script_roots,
                 buildScriptInputDirectories=script_directories,
                 inputs=source_inputs,
-                outputs=hashes(files(output), work),
+                outputs=macos_framework.framework_inventory(output, relative_to=work),
             )
             receipt = stage / self.receipt.name
             write_json(receipt, record)

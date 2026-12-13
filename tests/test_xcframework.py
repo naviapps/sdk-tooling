@@ -728,6 +728,7 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.xcframework.publish_framework") as publish,
             self.assertRaisesRegex(ValueError, "Third-party notices changed"),
         ):
+            assemble.side_effect = lambda output, *args, **kwargs: output.mkdir()
             self.builder.build()
         self.assertIn(
             b"ThirdParty/fixture-registry-1.0.0/LICENSE =====\n" + original,
@@ -885,6 +886,16 @@ class NativeInputsTests(unittest.TestCase):
         receipt["abiVersion"] = 2
         self.builder.receipt.write_text(json.dumps(receipt))
         with self.assertRaisesRegex(ValueError, "ABI receipt"):
+            self.verify_without_tools()
+
+    @unittest.skipIf(os.name == "nt", "Requires Unix file modes")
+    def test_receipt_verification_checks_permissions_even_when_output_hashes_match(self):
+        receipt = self.accept([])
+        library = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework/CFixture"
+        library.chmod(0o4755)
+        name = library.relative_to(self.root).as_posix()
+        self.assertEqual(self.builder._installed_product()[1][name], receipt["outputs"][name])
+        with self.assertRaisesRegex(ValueError, "Unexpected framework permissions"):
             self.verify_without_tools()
 
     def test_windows_abi_checks_the_optional_extension_with_the_portable_version(self):
