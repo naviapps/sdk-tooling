@@ -23,7 +23,14 @@ select = ["E4", "E7", "E9", "F", "I", "RUF100", "B006"]
 ignore = ["E731"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/sdk_tooling", "/ci/run_sdk_tooling.py"]
+include = ["/sdk_tooling", "/ci/run_sdk_tooling.py", "/.dprint.json", "/.swiftlint.yml"]
+
+[tool.hatch.build.targets.wheel]
+include = ["/sdk_tooling", "/crates/*/src/main.rs"]
+
+[tool.hatch.build.targets.wheel.force-include]
+".dprint.json" = "sdk_tooling/policies/dprint.json"
+".swiftlint.yml" = "sdk_tooling/policies/swiftlint.yml"
 
 [tool.hatch.build.force-include]
 "crates/cargo-consumer-identity/src/main.rs" = "crates/cargo-consumer-identity/src/main.rs"

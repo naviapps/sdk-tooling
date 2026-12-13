@@ -64,21 +64,17 @@ defaults for layout and identifier style, plus SourceKit-independent bug checks
 selected from SwiftLint's built-in rules, including unused parameters. SwiftLint
 does not add metrics, TODO policy or encoding preferences.
 
-An SDK can point its `.swiftlint.yml` at the [shared rules](../.swiftlint.yml)
-or supply local rules. Direct SwiftLint commands and the quality check use the
-configuration selected by the SDK. Keep `strict: true` in the SDK config because
-SwiftLint reads strict mode from the local file. SwiftLint tries to fetch the
-rules on each run and can use a cached copy when the server is unreachable.
-A cold cache needs network access. Add `/.swiftlint/RemoteConfigCache/` to the
-SDK's `.gitignore` to keep the cache out of Git. For a direct offline run, pass
-`--config` with the path to the shared rules in a local SDK Tooling checkout.
+The quality gate uses the [shared SwiftLint rules](../.swiftlint.yml) included in
+its pinned SDK Tooling revision. A checkout can supply its own `.swiftlint.yml`
+when it needs different rules. To run SwiftLint directly with the shared rules,
+pass `--config` with the path to the rules in the matching SDK Tooling checkout.
 
 Whole-program unused Swift declarations require separate clean-build analysis and
 are not an incremental gate. The configured SwiftLint analyzer rules can inspect a
 complete verbose compiler log:
 
 ```sh
-swiftlint analyze --config .swiftlint.yml --compiler-log-path BUILD_LOG --reporter json
+swiftlint analyze --config /path/to/sdk-tooling/.swiftlint.yml --compiler-log-path BUILD_LOG --reporter json
 ```
 
 Use the same source, build configuration and Xcode as the log. Keep its referenced
@@ -104,11 +100,11 @@ check.
 #### Markdown and structured data
 
 Dprint formats owned Markdown, JSON, JSONC, TOML and YAML with version-pinned
-Wasm plugins from the npm registry. The quality gate selects the checkout's
-standard dprint configuration in dprint's search order. It accepts `dprint.json`
-and `dprint.jsonc` at the root or in `.config/`, and their hidden forms at the
-root. Declare fixture exclusions there to share policy with editors and direct
-dprint commands.
+Wasm plugins from the npm registry. The quality gate uses the [shared dprint
+rules](../.dprint.json) included in its pinned SDK Tooling revision. An SDK can
+override them with `dprint.json` or `dprint.jsonc` at the root or in `.config/`,
+or their hidden forms at the root. Tools that run dprint directly can point to
+the matching SDK Tooling checkout's config.
 
 #### Rust checks
 
@@ -119,13 +115,14 @@ Clippy and workspace tests run in the SDK's acceptance gates.
 
 ## Shared source workflow
 
-Reference `.github/workflows/check-sdk.yml@main` from the SDK repository's check
-workflow to follow routine CI changes. Use a full commit SHA to select a specific
-workflow revision. The SDK owns triggers, Make targets and acceptance fixtures.
-The called workflow selects the checks and configures GitHub-hosted runners.
-For a local source-only check, `uvx` can also select `@main` in the CLI's Git URL.
-Keep the SDK's mise task on a specific Tooling commit for distribution.
-Rebuild a retained native artifact when its recorded Tooling inputs change.
+Reference `.github/workflows/check-sdk.yml` by its full SDK Tooling commit SHA.
+Use the same commit for `[tooling].revision` in `sdk-tooling.toml` to select a
+matching CLI and formatting policy. GitHub requires a literal workflow
+reference, so update it with the Tooling pin.
+The SDK owns triggers, Make targets and acceptance fixtures. The called workflow
+selects the checks and configures GitHub-hosted runners. The Markdown check uses
+the policy at its own workflow commit when no checkout override is present.
+Rebuild retained native artifacts when their recorded Tooling inputs change.
 
 The default runs the same Swift tests and standalone consumer on macOS 26
 and 27. The source job runs the SDK's `make check-source` on macOS 27.

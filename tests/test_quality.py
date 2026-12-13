@@ -313,9 +313,102 @@ class QualityTests(QualityFixture):
             self.assertEqual(quality.check(self.root, languages=["data"]), 0)
         run.assert_not_called()
 
+    def test_default_policy_uses_packaged_file_or_canonical_source(self):
+        script = self.write("sdk_tooling/quality.py")
+        source = self.write(".dprint.json", "{}\n")
+        with patch.object(quality, "__file__", str(script)):
+            self.assertEqual(quality._default_policy("dprint.json"), source)
+            packaged = self.write("sdk_tooling/policies/dprint.json", "{}\n")
+            self.assertEqual(quality._default_policy("dprint.json"), packaged)
+
+    def test_data_with_a_tool_pin_uses_packaged_default_without_nested_discovery(self):
+        self.write("mise.toml", '[tools]\ndprint = "0.65.0"\n')
+        self.write("README.md", "# SDK\n")
+        self.write("CHANGELOG.md")
+        self.write("vendor/README.md")
+        with (
+            patch.object(quality._DevelopmentTools, "require", return_value="dprint"),
+            patch.object(quality, "run") as run,
+        ):
+            quality.check(self.root, languages=["data"])
+            run.assert_called_once_with(
+                self.root,
+                [
+                    "dprint",
+                    "check",
+                    "--config",
+                    quality._default_policy("dprint.json"),
+                    "--config-discovery=false",
+                    "./README.md",
+                    "./mise.toml",
+                ],
+            )
+
+    def test_no_data_files_do_not_probe_the_formatter(self):
+        with (
+            patch.object(quality._DevelopmentTools, "require") as require,
+            patch.object(quality, "run") as run,
+        ):
+            quality.check(self.root, languages=["data"])
+            require.assert_not_called()
+            run.assert_not_called()
+
+    def test_swiftlint_uses_matching_policy_with_strict_first_party_inputs(self):
+        self.write("Source.swift", "import Foundation\n")
+        for local in (False, True):
+            config = quality._default_policy("swiftlint.yml")
+            if local:
+                config = self.write(".swiftlint.yml", "only_rules: [duplicate_imports]\n")
+            with (
+                self.subTest(local=local),
+                patch.object(quality.sys, "platform", "darwin"),
+                patch.object(quality._DevelopmentTools, "require", return_value="swiftlint"),
+                patch.object(quality, "run") as run,
+            ):
+                quality.check(self.root, languages=["swift"])
+                invocation = run.call_args_list[1]
+                self.assertEqual(
+                    invocation.args[1],
+                    [
+                        "swiftlint",
+                        "lint",
+                        "--strict",
+                        "--quiet",
+                        "--disable-sourcekit",
+                        "--config",
+                        str(config),
+                        "--use-script-input-files",
+                    ],
+                )
+                self.assertEqual(invocation.kwargs["env"]["SCRIPT_INPUT_FILE_COUNT"], "1")
+                self.assertEqual(
+                    invocation.kwargs["env"]["SCRIPT_INPUT_FILE_0"], str(self.root / "Source.swift")
+                )
+
     @unittest.skipIf(os.name == "nt", "Shell files are not checked on Windows")
-    def test_shell_source_requires_a_pinned_formatter(self):
+    def test_shell_without_local_config_is_linted_without_a_formatter(self):
+        self.write("mise.toml", '[tools]\nshellcheck = "0.11.0"\n')
+        self.write("tools/check.sh", "exit 0\n")
+        with (
+            patch.object(
+                quality._DevelopmentTools, "require", return_value="shellcheck"
+            ) as require,
+            patch.object(quality, "run") as run,
+        ):
+            quality.check(self.root, languages=["shell"])
+            require.assert_called_once_with("shellcheck")
+            self.assertEqual(
+                [call.args[1] for call in run.call_args_list],
+                [["bash", "-n", "./tools/check.sh"], ["shellcheck", "./tools/check.sh"]],
+            )
+            run.reset_mock()
+            quality.check(self.root, write=True, languages=["shell"])
+            run.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "Shell files are not checked on Windows")
+    def test_shell_with_local_config_still_requires_a_pinned_formatter(self):
         self.write("mise.toml", "[tools]\n")
+        self.write(".dprint.json", "{}\n")
         with (
             patch.object(quality.shutil, "which", return_value="/host/dprint"),
             patch.object(quality, "run") as run,

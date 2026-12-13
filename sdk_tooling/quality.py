@@ -189,6 +189,17 @@ def run(root, arguments, *, env=None):
     subprocess.run(list(map(str, arguments)), cwd=root, env=env, check=True)
 
 
+def _default_policy(filename):
+    package = Path(__file__).resolve().parent
+    packaged = package / "policies" / filename
+    if packaged.is_file():
+        return packaged
+    source = package.parent / f".{filename}"
+    if source.is_file():
+        return source
+    raise RuntimeError(f"SDK Tooling is missing its bundled {filename} policy")
+
+
 def format_with_dprint(root, paths, *, write, config=None, executable=None):
     run(
         root,
@@ -196,7 +207,8 @@ def format_with_dprint(root, paths, *, write, config=None, executable=None):
             executable or tool(root, "dprint"),
             "fmt" if write else "check",
             "--config",
-            config or ".dprint.json",
+            config if config is not None else _default_policy("dprint.json"),
+            *([] if config is not None else ["--config-discovery=false"]),
             *paths,
         ],
     )
@@ -207,7 +219,7 @@ def check(root, *, write=False, languages=None):
     files = source_files(root)
     tools = _DevelopmentTools(root)
     chosen = set(languages or ("python", "swift", "rust", "shell", "data"))
-    configuration = next((name for name in _DPRINT_CONFIGS if name in files), None)
+    dprint_configuration = next((name for name in _DPRINT_CONFIGS if name in files), None)
 
     def by_suffix(*suffixes):
         return ["./" + name for name in files if Path(name).suffix in suffixes]
@@ -218,20 +230,27 @@ def check(root, *, write=False, languages=None):
             run(root, [executable, "check", *paths])
         run(root, [executable, "format", *([] if write else ["--check"]), *paths])
     data_paths = []
-    if "data" in chosen and configuration:
+    if "data" in chosen:
         data_paths = [
             "./" + name
             for name in files
             if Path(name).suffix in {".json", ".jsonc", ".toml", ".yml", ".yaml", ".md"}
             and not Path(name).name.upper().startswith(("CHANGELOG", "HISTORY"))
         ]
+        if (
+            data_paths
+            and dprint_configuration is None
+            and (not (root / "mise.toml").is_file() or "dprint" not in tools.pins)
+        ):
+            data_paths = []
     shell_paths = by_suffix(".sh") if "shell" in chosen and os.name != "nt" else []
-    if data_paths or shell_paths:
+    format_paths = [*data_paths, *(shell_paths if dprint_configuration is not None else [])]
+    if format_paths:
         format_with_dprint(
             root,
-            [*data_paths, *shell_paths],
+            format_paths,
             write=write,
-            config=configuration,
+            config=dprint_configuration,
             executable=tools.require("dprint"),
         )
     if shell_paths and not write:
@@ -251,6 +270,9 @@ def check(root, *, write=False, languages=None):
             ],
         )
         if not write:
+            swiftlint_configuration = root / ".swiftlint.yml"
+            if not swiftlint_configuration.is_file():
+                swiftlint_configuration = _default_policy("swiftlint.yml")
             env = dict(os.environ, SCRIPT_INPUT_FILE_COUNT=str(len(paths)))
             env.update({f"SCRIPT_INPUT_FILE_{i}": str(root / path) for i, path in enumerate(paths)})
             run(
@@ -262,7 +284,7 @@ def check(root, *, write=False, languages=None):
                     "--quiet",
                     "--disable-sourcekit",
                     "--config",
-                    str(root / ".swiftlint.yml"),
+                    str(swiftlint_configuration),
                     "--use-script-input-files",
                 ],
                 env=env,
