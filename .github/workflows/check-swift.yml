@@ -1,9 +1,9 @@
-name: Swift SDK checks
+name: macOS SDK checks
 on:
   workflow_call:
     inputs:
       source-macos:
-        description: macOS version that also runs the SDK's source checks.
+        description: macOS version that runs the SDK's source checks.
         type: string
         default: "27"
       prepare-native:
@@ -11,22 +11,18 @@ on:
         type: boolean
         default: false
       swift:
-        description: Test the Swift package on both supported macOS toolchains.
+        description: Swift checks require an SDK workflow revision that supports its Swift tasks.
         type: boolean
-        default: true
+        default: false
 permissions:
   contents: read
 jobs:
-  swift:
-    name: macOS ${{ matrix.macos }}
-    strategy:
-      fail-fast: false
-      matrix:
-        macos: ${{ fromJSON(inputs.swift && '["26", "27"]' || inputs.source-macos == '26' && '["26"]' || '["27"]') }}
-    runs-on: ${{ matrix.macos == '26' && 'macos-26' || 'xcode-27' }}
-    timeout-minutes: ${{ (matrix.macos == inputs.source-macos || inputs.prepare-native) && 65 || 20 }}
+  native:
+    name: macOS ${{ inputs.source-macos }}
+    runs-on: ${{ inputs.source-macos == '26' && 'macos-26' || 'xcode-27' }}
+    timeout-minutes: 65
     env:
-      DEVELOPER_DIR: ${{ matrix.macos == '26' && '/Applications/Xcode_26.6.app/Contents/Developer' || '/Applications/Xcode_27.2.app/Contents/Developer' }}
+      DEVELOPER_DIR: ${{ inputs.source-macos == '26' && '/Applications/Xcode_26.6.app/Contents/Developer' || '/Applications/Xcode_27.2.app/Contents/Developer' }}
       GIT_TERMINAL_PROMPT: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,44 +31,40 @@ jobs:
       - name: Check selected macOS toolchain
         env:
           SOURCE_MACOS: ${{ inputs.source-macos }}
+          CHECK_SWIFT: ${{ inputs.swift }}
         run: |
           case "$SOURCE_MACOS" in
             26|27) ;;
             *) echo "source-macos must be 26 or 27" >&2; exit 1 ;;
           esac
+          if [ "$CHECK_SWIFT" = true ]; then
+            echo "Use an SDK workflow revision that supports the SDK's Swift tasks" >&2
+            exit 1
+          fi
           sw_vers
           xcodebuild -version
       - name: Install SDK tools
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: "2026.11.14"
-          cache: ${{ matrix.macos == inputs.source-macos }}
+          cache: true
           cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-          cache_key: "{{default}}-${{ matrix.macos }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('rust-toolchain.toml') }}"
-          install_args: ${{ !inputs.prepare-native && matrix.macos != inputs.source-macos && 'uv python' || '' }}
+          cache_key: "{{default}}-${{ inputs.source-macos }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('rust-toolchain.toml') }}"
           add_shims_to_path: false
-      - name: Check SDK source and bindings
+      - name: Prepare Rust targets and dependencies
+        id: cargo
         env:
           PREPARE_NATIVE: ${{ inputs.prepare-native }}
-          CHECK_SOURCE: ${{ matrix.macos == inputs.source-macos }}
-          CHECK_SWIFT: ${{ inputs.swift }}
           MISE_AUTO_INSTALL: "0"
         run: |
-          targets=()
-          if [ "$CHECK_SOURCE" = true ]; then
-            targets+=(check-source)
-          fi
           if [ "$PREPARE_NATIVE" = true ]; then
             mise exec -- rustup target add aarch64-apple-darwin x86_64-apple-darwin
-            targets+=(prepare-native)
           fi
-          if [[ -f Cargo.toml && ( "$PREPARE_NATIVE" == true || "$CHECK_SOURCE" == true ) ]]; then
+          if [ -f Cargo.toml ]; then
             mise exec -- cargo fetch --locked
           fi
-          if [ "$CHECK_SWIFT" = true ]; then
-            targets+=(test test-consumer)
-          fi
-          if [[ "$CHECK_SOURCE" == true && "$PREPARE_NATIVE" == true ]]; then
-            targets+=(check-bindings)
-          fi
-          mise exec -- make -k "${targets[@]}"
+      - name: Check SDK source
+        run: MISE_AUTO_INSTALL=0 mise run check-source
+      - name: Check native bindings
+        if: ${{ !cancelled() && inputs.prepare-native && steps.cargo.outcome == 'success' }}
+        run: MISE_AUTO_INSTALL=0 mise run check-bindings

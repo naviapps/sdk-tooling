@@ -117,7 +117,7 @@ Clippy and workspace tests run in the SDK's acceptance gates.
 
 Reference `.github/workflows/check-sdk.yml` by its full SDK Tooling commit SHA.
 For native SDKs, update that reference and the producer CLI pin in
-`sdk-tooling.toml` independently. The SDK owns triggers, Make targets and
+`sdk-tooling.toml` independently. The SDK owns triggers, tasks and
 acceptance fixtures. The called workflow selects the checks and configures
 GitHub-hosted runners.
 With `prepare-native: true`, the SDK's `check-bindings` runs lint with the
@@ -126,12 +126,11 @@ The default documentation job also checks formatting, using the policy at its
 own workflow commit when the checkout has no override.
 Rebuild retained native artifacts when their recorded Tooling inputs change.
 
-The default runs the same Swift tests and standalone consumer on macOS 26 and
-27. The workflow runs `make check-source` on macOS 27, or macOS 26 when selected
-by `source-macos`. Rust SDKs can run that target with Cargo alone.
-With `prepare-native: true`, provide `make check-bindings` for the SDK's native
-source checks and lint. On the source runner it runs alongside `check-source`.
-Make runs the selected targets together so they share native prerequisites.
+This workflow runs `mise run check-source` on macOS 27, or macOS 26 when selected
+by `source-macos`. Rust SDKs can run that task with Cargo alone.
+With `prepare-native: true`, provide a `check-bindings` task that depends on
+`prepare-native`. The workflow runs bindings independently of the source check.
+Swift SDKs use a workflow revision that supports their Swift tests and consumers.
 
 Set `windows` to `rust` to run x64 workspace tests. Use `platform` to select
 `all`, `macos`, or `windows`.
@@ -701,7 +700,7 @@ commits together. Use distribution checks for changes to package contents,
 packaging or installation.
 
 The [shared source workflow](#shared-source-workflow) calls the
-[Swift matrix](../.github/workflows/check-swift.yml) and the
+[macOS source and binding checks](../.github/workflows/check-swift.yml) and the
 [Windows x64 check step](../.github/actions/test-rust-windows/action.yml).
 
 ### C ABI checks
