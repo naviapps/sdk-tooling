@@ -143,7 +143,7 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
         run(source, env, "mise", "trust", "mise.toml")
         run(source, env, "mise", "install")
         prefix = ("mise", "exec", "--")
-        # Set it for the run environment so Make still sees it inside mise tasks.
+        # Historical Make targets select this checked-out producer.
         env = dict(env, SDK_TOOLING=adapters.make_tooling_command(sdk_cli))
 
     # Host setup may have changed the manifest. Check the producer's interpretation
@@ -158,27 +158,38 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
 
     # Historical SDKs test the pristine tracked frameworks before a fresh build.
     # Source-only SDKs can reuse any verified build produced by the distribution plan.
-    tracked_artifacts = run(
-        source,
-        env,
-        "git",
-        "ls-tree",
-        "--name-only",
-        env["GITHUB_SHA"],
-        "--",
-        "Artifacts",
-        stdout=subprocess.PIPE,
-    ).strip()
+    makefiles = {"GNUmakefile", "Makefile", "makefile"}
+    tracked = set(
+        run(
+            source,
+            env,
+            "git",
+            "ls-tree",
+            "--name-only",
+            env["GITHUB_SHA"],
+            "--",
+            "Artifacts",
+            "Package.swift",
+            "mise.toml",
+            *sorted(makefiles),
+            stdout=subprocess.PIPE,
+        ).splitlines()
+    )
     targets = ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]
     if targets not in plan[platform]:
         run(source, env, *prefix, *targets)
     fetch = ["cargo", "fetch", "--locked"]
     if fetch not in plan[platform]:
         run(source, env, *prefix, *fetch)
-    build = () if tracked_artifacts else ("--ensure",)
+    build = () if "Artifacts" in tracked else ("--ensure",)
     run(source, env, *prefix, *sdk_cli, "xcframework", *build)
-    if (source / "Package.swift").is_file():
-        run(source, env, *prefix, "make", "test")
+    if "Package.swift" in tracked:
+        if tracked & makefiles:
+            run(source, env, *prefix, "make", "test")
+        elif "mise.toml" in tracked:
+            run(source, env, "mise", "run", "--skip-deps", "test")
+        else:
+            raise ValueError("Swift distribution requires a checked-in mise.toml or Makefile")
         run(source, env, *prefix, *sdk_cli, "swift-consumer", "--distribution")
 
     # Older producer revisions need the explicit generated-header check.

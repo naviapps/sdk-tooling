@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
       swift:
-        description: Swift checks require an SDK workflow revision that supports its Swift tasks.
+        description: Test the Swift package on both supported macOS toolchains.
         type: boolean
         default: false
       windows:
@@ -34,7 +34,7 @@ jobs:
       format: ${{ !inputs.prepare-native }}
 
   native:
-    name: Native
+    name: ${{ inputs.swift && 'Swift' || 'Native' }}
     if: ${{ inputs.platform != 'windows' }}
     uses: ./.github/workflows/check-swift.yml
     with:

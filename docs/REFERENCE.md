@@ -129,8 +129,12 @@ Rebuild retained native artifacts when their recorded Tooling inputs change.
 This workflow runs `mise run check-source` on macOS 27, or macOS 26 when selected
 by `source-macos`. Rust SDKs can run that task with Cargo alone.
 With `prepare-native: true`, provide a `check-bindings` task that depends on
-`prepare-native`. The workflow runs bindings independently of the source check.
-Swift SDKs use a workflow revision that supports their Swift tests and consumers.
+`prepare-native`. With `swift: true`, provide `test` for the package's strict
+Swift tests and `test-consumer` for its standalone Swift client. Both supported
+macOS runners run these tests. On each runner, the workflow runs
+`prepare-native` once and invokes the tasks that use the framework with
+`--skip-deps` after successful preparation. The workflow reports independent
+source, binding, and Swift failures.
 
 Set `windows` to `rust` to run x64 workspace tests. Use `platform` to select
 `all`, `macos`, or `windows`.
@@ -239,15 +243,18 @@ consumer against the resulting binaries. It uploads
 [framework ZIPs and receipts](#archive-regenerated-xcframeworks). SwiftPM path
 targets still load their artifacts from the SDK checkout.
 
-For a source-only SDK, the macOS plan can prepare frameworks through Make or
-with `["sdk-tooling", "xcframework", "--ensure"]` after installing both Darwin
+For a source-only SDK, the macOS plan can prepare frameworks with
+`["sdk-tooling", "xcframework", "--ensure"]` after installing both Darwin
 Rust targets and fetching locked dependencies. The hosted workflow verifies and
 reuses a matching build for the standalone Swift check and archive. For SDK
 commits with tracked frameworks, it runs the SDK-owned distribution checks
 against the pristine checkout before rebuilding for the archive.
 Set `prepare-native: true` in the SDK source workflow. Provide
-`make prepare-native` to generate the local framework and declare it as a
-prerequisite of Swift and C checks that use the framework.
+`mise run prepare-native` to generate the local framework and declare it as a
+dependency of Swift and C checks that use the framework. If Swift needs other
+local packages or frameworks, prepare those in the macOS plan. The hosted
+workflow runs `mise run --skip-deps test` after the plan and framework build.
+It uses the recorded Make recipe for historical Swift checkouts with a Makefile.
 
 The Windows plan can retain SDK-owned evidence in `VM_RUNNER_ARTIFACTS_DIR`.
 Download the Windows evidence from the successful run with
@@ -778,11 +785,11 @@ Their code owns the public API assertions.
 The producer must be a clean committed SDK tree, including no untracked files.
 `--revision` defaults to that HEAD; an explicit revision must equal HEAD.
 
-With mise-managed tools, start producer verification from the SDK root with
-`mise exec --` before the SDK's check command, for example
-`mise exec -- make test-installed-consumers`. This keeps the selected Rust tools
-on `PATH` when the check enters the external Cargo client's directory. Installing
-or using the SDK does not require this check or mise.
+With mise-managed tools, start producer verification from the SDK root. Use the
+SDK's `mise run check-distribution` task or run the pinned `rust-c-consumers`
+command in the mise environment. This keeps the selected Rust tools on `PATH`
+when the check enters the external Cargo client's directory. Installing or
+using the SDK does not require this check or mise.
 
 #### Git and registry Rust packages
 

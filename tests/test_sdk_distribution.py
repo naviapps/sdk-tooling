@@ -270,12 +270,13 @@ class DistributionTests(unittest.TestCase):
             source = root / "sdk"
             source.mkdir()
             (source / "Package.swift").touch()
+            (source / "Makefile").touch()
             shipped = source / "Artifacts/native-build.json"
             shipped.parent.mkdir()
             shipped.write_text("committed artifact\n", encoding="utf-8")
             git = partial(fixture_git, source)
             git("init", "--quiet", "--initial-branch=main")
-            git("add", "--", "Package.swift", "Artifacts")
+            git("add", "--", "Package.swift", "Makefile", "Artifacts")
             git("commit", "--quiet", "-m", "Track framework")
             revision = git("rev-parse", "HEAD")
             tooling = root / "pinned tooling"
@@ -321,7 +322,19 @@ class DistributionTests(unittest.TestCase):
                     expected = [
                         (*pinned_cli, "distribution", "plan"),
                         (*pinned_cli, "distribution", "check", "--platform", "macos"),
-                        ("git", "ls-tree", "--name-only", revision, "--", "Artifacts"),
+                        (
+                            "git",
+                            "ls-tree",
+                            "--name-only",
+                            revision,
+                            "--",
+                            "Artifacts",
+                            "Package.swift",
+                            "mise.toml",
+                            "GNUmakefile",
+                            "Makefile",
+                            "makefile",
+                        ),
                         ("rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"),
                     ]
                     if not fetch_in_plan:
@@ -395,7 +408,19 @@ class DistributionTests(unittest.TestCase):
                     [
                         (*cli, "distribution", "plan"),
                         (*cli, "distribution", "check", "--platform", "macos"),
-                        ("git", "ls-tree", "--name-only", revision, "--", "Artifacts"),
+                        (
+                            "git",
+                            "ls-tree",
+                            "--name-only",
+                            revision,
+                            "--",
+                            "Artifacts",
+                            "Package.swift",
+                            "mise.toml",
+                            "GNUmakefile",
+                            "Makefile",
+                            "makefile",
+                        ),
                         (*cli, "xcframework", "--ensure"),
                         (
                             *cli,
@@ -407,6 +432,72 @@ class DistributionTests(unittest.TestCase):
                         ),
                     ],
                 )
+
+    def test_source_only_swift_distribution_uses_mise_after_framework_preparation(self):
+        with tempfile.TemporaryDirectory() as disposable:
+            root = Path(disposable).resolve()
+            source = root / "sdk"
+            source.mkdir()
+            git = partial(fixture_git, source)
+            git("init", "--quiet", "--initial-branch=main")
+            (source / "Package.swift").touch()
+            (source / "mise.toml").touch()
+            git("add", "--", "Package.swift", "mise.toml")
+            git("commit", "--quiet", "-m", "Source-only Swift SDK")
+            revision = git("rev-parse", "HEAD")
+            tooling = root / "pinned tooling"
+            runner = tooling / "ci/run_sdk_tooling.py"
+            runner.parent.mkdir(parents=True)
+            runner.touch()
+            cli = (sys.executable, "-I", "-B", str(runner))
+            prefix = ("mise", "exec", "--")
+            plan = {
+                "macos": [
+                    ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"],
+                    ["cargo", "fetch", "--locked"],
+                    ["sdk-tooling", "xcframework", "--ensure"],
+                ]
+            }
+            output = root / "archive"
+            execute = DISPATCH["execute"]
+
+            def run(checkout, _environment, *command, stdout=None):
+                self.assertEqual(checkout, source)
+                if command[:2] == ("git", "ls-tree"):
+                    return git(*command[1:])
+                if stdout == subprocess.PIPE:
+                    return json.dumps(plan)
+                if command[-4:] == ("distribution", "check", "--platform", "macos"):
+                    # A file produced during distribution does not select the historical path.
+                    (source / "Makefile").touch()
+
+            with patch.dict(execute.__globals__) as globals_:
+                checked = globals_["run"] = Mock(side_effect=run)
+                execute(
+                    source,
+                    "macos",
+                    plan,
+                    {"GITHUB_SHA": revision},
+                    tooling,
+                    xcframework_output=output,
+                )
+            self.assertEqual(
+                [call.args[2:] for call in checked.call_args_list][5:],
+                [
+                    (*prefix, *cli, "xcframework", "--ensure"),
+                    ("mise", "run", "--skip-deps", "test"),
+                    (*prefix, *cli, "swift-consumer", "--distribution"),
+                    (
+                        *prefix,
+                        *cli,
+                        "xcframework-archive",
+                        "--output",
+                        str(output),
+                        "--revision",
+                        revision,
+                    ),
+                ],
+            )
 
     def test_sdk_child_identity_replaces_workflow_sha_without_credentials(self):
         environment = {
