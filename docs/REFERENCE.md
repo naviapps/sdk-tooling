@@ -506,7 +506,11 @@ import policy to the portable verifier.
 Windows builds use a shared `FfiProduct` and `windows.build_library` for native
 MSVC compilation. Native selection verifies that the developer shell puts
 the chosen toolchain's `cl.exe` and `link.exe` first on its search path and that
-their PE machine matches the worker architecture. Multi-library SDKs select separate
+their PE machine matches the worker architecture. Cross-target selection also
+checks the first target libraries. An application can use the standalone
+`sdk_tooling/windows_msvc.py` module from a pinned tooling revision. Its
+resource-compiler option also verifies the target libraries and `rc.exe` for
+native builds. Multi-library SDKs select separate
 `output_root` paths under their `.native-build` directory. The lock remains per checkout. SDK callbacks
 supply source-policy fingerprints, portable PE/import inspection and extra package
 layout. Shared code checks compiler pins, static CRT flags, source/dependency drift,

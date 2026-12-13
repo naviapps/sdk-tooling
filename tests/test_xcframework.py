@@ -435,7 +435,7 @@ class NativeInputsTests(unittest.TestCase):
             "registry_sources.py",
             "rust_tools.py",
         }
-        windows_sources = {"windows.py", "workspaces.py"}
+        windows_sources = {"windows.py", "windows_msvc.py", "workspaces.py"}
         for name in expected_shared | windows_sources | {"xcframework.py", "macos_framework.py"}:
             (package / name).write_text(name, encoding="utf-8")
         parser = tooling / DEP_INFO_PARSER

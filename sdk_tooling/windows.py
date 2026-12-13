@@ -1,72 +1,28 @@
 """Native Windows compiler environment and DLL contract verification; no VM effects."""
 
-import ctypes
 import json
 import os
 import re
 import shutil
-import struct
 import subprocess
 import sys
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 
-from . import rust_tools, workspaces
+from . import rust_tools, windows_msvc, workspaces
 from .artifacts import build_lock, file_sha256, files, hashes, publish, stage_native, write_json
 from .cargo import rustflags
 from .cargo_build import compile_units, verify_units
-from .ffi import WINDOWS_X64_TARGET, tool_input_hashes
+from .ffi import tool_input_hashes
+from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
 PE_INSPECTOR = Path("crates/windows-pe/src/main.rs")
-
-MSVC_TARGETS = {
-    "arm64": "aarch64-pc-windows-msvc",
-    "x64": WINDOWS_X64_TARGET,
-}
-MSVC_MACHINES = {"arm64": 0xAA64, "x64": 0x8664}
-MSVC_COMPONENTS = {
-    "arm64": "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
-    "x64": "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-}
-
-
-def _process_machines():
-    from ctypes import wintypes
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    query = getattr(kernel, "IsWow64Process2", None)
-    if query is None:
-        raise ValueError("Windows native acceptance requires IsWow64Process2")
-    kernel.GetCurrentProcess.argtypes = []
-    kernel.GetCurrentProcess.restype = wintypes.HANDLE
-    query.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(wintypes.USHORT),
-        ctypes.POINTER(wintypes.USHORT),
-    ]
-    query.restype = wintypes.BOOL
-    process, native = wintypes.USHORT(), wintypes.USHORT()
-    if not query(kernel.GetCurrentProcess(), ctypes.byref(process), ctypes.byref(native)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    return process.value, native.value
-
-
-def _executable_machine(path):
-    with Path(path).open("rb") as executable:
-        dos = executable.read(64)
-        if len(dos) != 64 or dos[:2] != b"MZ":
-            raise ValueError(f"Invalid Windows DOS header: {path}")
-        executable.seek(struct.unpack_from("<I", dos, 0x3C)[0])
-        header = executable.read(6)
-    if len(header) != 6 or header[:4] != b"PE\0\0":
-        raise ValueError(f"Invalid Windows PE header: {path}")
-    return struct.unpack("<H", header[4:])[0]
 
 
 def require_pe_machine(path, architecture):
     """Require the selected Windows machine before loading or executing a PE image."""
-    if _executable_machine(path) != MSVC_MACHINES[architecture]:
+    if windows_msvc.executable_machine(path) != MSVC_MACHINES[architecture]:
         raise ValueError(f"Expected target-native {architecture} PE image: {path}")
 
 
@@ -78,134 +34,31 @@ def require_rust_target_stdlib(path, target):
         raise ValueError(f"Install the pinned Rust standard library for {target}")
 
 
-def host_architecture():
-    """Require native ARM64 or x64 Windows Python before running SDK fixtures."""
-    if sys.platform != "win32":
-        raise ValueError("Use an explicitly selected target-native Windows worker")
-    process, native = _process_machines()
-    architecture = next(
-        (name for name, machine in MSVC_MACHINES.items() if machine == native), None
-    )
-    # x64 emulation on ARM64 may report an unknown WOW64 process machine.
-    if process or architecture is None or _executable_machine(sys.executable) != native:
-        raise ValueError(
-            "Use an explicitly selected target-native Windows worker with native Python"
-        )
-    return architecture
-
-
-def _verify_msvc_libraries(env, vc, target):
-    sdk = Path(env.get("WINDOWSSDKDIR", ""))
-    version = env.get("WINDOWSSDKVERSION", "").rstrip("\\/")
-    if not sdk.is_absolute() or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", version):
-        raise ValueError("MSVC developer shell did not select a Windows SDK version")
-    directories = [
-        Path(value)
-        for entry in env.get("LIB", "").split(";")
-        if (value := entry.strip().strip('"'))
-    ]
-    if any(not directory.is_absolute() for directory in directories):
-        raise ValueError("Cross-target MSVC requires absolute LIB directories")
-    sdk_lib = sdk / "Lib" / version
-    for name, expected_directory in (
-        ("libcmt.lib", vc / "lib" / target),
-        ("libvcruntime.lib", vc / "lib" / target),
-        ("libucrt.lib", sdk_lib / "ucrt" / target),
-        ("kernel32.lib", sdk_lib / "um" / target),
-    ):
-        first = next(
-            (
-                candidate.resolve()
-                for directory in directories
-                if (candidate := directory / name).is_file()
-            ),
-            None,
-        )
-        expected = (expected_directory / name).resolve()
-        if first != expected:
-            raise ValueError(f"The {target} developer shell must find {name} first at {expected}")
-
-
 def native_msvc_environment(architecture, environment=None, *, target_architecture=None):
     """Select native MSVC host tools for a Windows target."""
-    target_architecture = architecture if target_architecture is None else target_architecture
-    if not isinstance(target_architecture, str) or target_architecture not in MSVC_TARGETS:
+    target = architecture if target_architecture is None else target_architecture
+    if not isinstance(target, str) or target not in MSVC_TARGETS:
         raise ValueError("Select MSVC target arm64 or x64")
     if architecture != host_architecture():
         raise ValueError("Use an explicitly selected target-native Windows worker")
-    env = {key.upper(): value for key, value in (environment or os.environ).items()}
-    env["VSLANG"] = "1033"
-    vswhere = Path(env["PROGRAMFILES(X86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
-    components = dict.fromkeys(
-        MSVC_COMPONENTS[item] for item in (architecture, target_architecture)
+    env, tools, _ = windows_msvc.select_environment(
+        architecture, target, os.environ if environment is None else environment
     )
-    installation = subprocess.check_output(
-        [
-            str(vswhere),
-            "-latest",
-            "-products",
-            "*",
-            "-requires",
-            *components,
-            "-property",
-            "installationPath",
-        ],
-        env=env,
-        text=True,
-    ).strip()
-    if not installation or any(char in installation for char in '"\r\n\0'):
-        raise ValueError("Install the target-native Visual Studio C++ tools")
-    command = (
-        'call "'
-        + installation
-        + '\\Common7\\Tools\\VsDevCmd.bat" -no_logo -arch='
-        + target_architecture
-        + " -host_arch="
-        + architecture
-        + " && set"
-    )
-    for line in subprocess.check_output(command, shell=True, text=True, env=env).splitlines():
-        key, separator, value = line.partition("=")
-        if separator and key:
-            env[key.upper()] = value
-    return env, _selected_msvc_tools(env, architecture, target_architecture)
+    return env, _configure_msvc_target(env, architecture, target, tools)
 
 
-def _selected_msvc_tools(env, architecture, target_architecture):
-    if (
-        env.get("VSCMD_ARG_TGT_ARCH", "").lower() != target_architecture
-        or env.get("VSCMD_ARG_HOST_ARCH", "").lower() != architecture
-    ):
-        raise ValueError("MSVC host/target architecture differs from the selected worker")
-    vc = Path(env.get("VCTOOLSINSTALLDIR", ""))
-    tools = vc / ("bin/Host" + architecture) / target_architecture
-    if not tools.is_absolute():
-        raise ValueError("MSVC developer shell did not supply an absolute tools directory")
-    for name in ("cl.exe", "link.exe"):
-        expected = tools / name
-        selected = shutil.which(name, path=env.get("PATH", ""))
-        if not selected or Path(selected).resolve() != expected.resolve():
-            raise ValueError(
-                f"MSVC developer shell did not select {architecture}-hosted {target_architecture} {name}"
-            )
-        try:
-            actual = _executable_machine(expected)
-        except OSError as error:
-            raise ValueError(f"Cannot read the selected MSVC {name}") from error
-        if actual != MSVC_MACHINES[architecture]:
-            raise ValueError(f"Expected {architecture}-hosted MSVC {name}")
-    triple = MSVC_TARGETS[target_architecture]
-    target = triple.replace("-", "_")
-    if target_architecture != architecture:
-        _verify_msvc_libraries(env, vc, target_architecture)
+def _configure_msvc_target(env, host, target, tools):
+    triple = MSVC_TARGETS[target]
+    variable = triple.replace("-", "_")
+    if target != host:
         # cc-rs checks the literal target triple before the underscore alias.
-        aliases = {"cc_" + triple, "cc_" + target}
+        aliases = {"cc_" + triple, "cc_" + variable}
         for key in tuple(env):
             if key.lower() in aliases:
                 del env[key]
-        env["CC_" + target] = str(tools / "cl.exe")
-    env["CARGO_TARGET_" + target.upper() + "_LINKER"] = str(tools / "link.exe")
-    return tools
+        env["CC_" + variable] = str(tools["cl.exe"])
+    env["CARGO_TARGET_" + variable.upper() + "_LINKER"] = str(tools["link.exe"])
+    return tools["link.exe"].parent
 
 
 def _use_static_crt(env):
@@ -282,7 +135,11 @@ def verify_library(library, headers, symbol_prefix, architecture="arm64", *, ins
 def tool_inputs():
     source = Path(__file__).resolve()
     root = source.parents[1]
-    support = (source.with_name("workspaces.py"), source.with_name("rust_tools.py"))
+    support = (
+        source.with_name("workspaces.py"),
+        source.with_name("rust_tools.py"),
+        source.with_name("windows_msvc.py"),
+    )
     return tool_input_hashes(source, *support) | hashes([root / PE_INSPECTOR], root)
 
 
@@ -429,7 +286,8 @@ def build_library(
             raise ValueError("Select native MSVC for the native Windows target or x64 on ARM64")
         if host_architecture() != native_host:
             raise ValueError(f"Use native {native_host.upper()} Windows to build {architecture}")
-        selected = _selected_msvc_tools(env, native_host, architecture)
+        verified, _ = windows_msvc.verify_msvc_selection(env, None, native_host, architecture)
+        selected = _configure_msvc_target(env, native_host, architecture, verified)
         if tools is not None and Path(tools).resolve() != selected.resolve():
             raise ValueError("MSVC tools differ from the selected Windows host and target")
         tools = selected

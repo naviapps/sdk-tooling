@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock, patch
 
-from sdk_tooling import binding_checks, c_compiler, workspaces
+from sdk_tooling import binding_checks, c_compiler, windows_msvc, workspaces
 from sdk_tooling.artifacts import files, hashes, stage_native
 from sdk_tooling.windows import (
     MSVC_TARGETS,
@@ -23,7 +23,7 @@ from tests.filesystem_fixtures import write_pe
 
 
 def x64_msvc_fixture(root):
-    tools = root / "bin/Hostarm64/x64"
+    tools = root / "bin/HostARM64/x64"
     tools.mkdir(parents=True)
     for name in ("cl.exe", "link.exe"):
         write_pe(tools / name, 0xAA64)
@@ -44,6 +44,7 @@ def x64_msvc_fixture(root):
         "VSCMD_ARG_HOST_ARCH": "arm64",
         "VSCMD_ARG_TGT_ARCH": "x64",
         "VCTOOLSINSTALLDIR": str(root),
+        "PATH": str(tools),
         "WINDOWSSDKDIR": str(sdk),
         "WINDOWSSDKVERSION": version + "\\",
         "LIB": ";".join(map(str, (msvc_lib, ucrt, kernel))),
@@ -99,7 +100,7 @@ class WindowsToolsTests(unittest.TestCase):
     def test_rejects_non_native_worker_before_any_commands(self):
         with (
             patch("sdk_tooling.windows.sys.platform", "darwin"),
-            patch("sdk_tooling.windows.subprocess.check_output") as command,
+            patch.object(windows_msvc.subprocess, "check_output") as command,
         ):
             with self.assertRaisesRegex(ValueError, "target-native"):
                 native_msvc_environment("arm64")
@@ -142,35 +143,37 @@ class WindowsToolsTests(unittest.TestCase):
                     load.assert_called_once_with("kernel32", use_last_error=True)
 
     @contextmanager
-    def mock_msvc(self, root, tools, *, arch="arm64", variables=None, selected=None):
+    def mock_msvc(self, root, tools, *, arch="arm64", variables=None):
+        developer = root / "Common7/Tools/VsDevCmd.bat"
+        developer.parent.mkdir(parents=True, exist_ok=True)
+        developer.touch()
         developer_shell = {
             "VSCMD_ARG_HOST_ARCH": arch,
             "VSCMD_ARG_TGT_ARCH": arch,
-            "VCTOOLSINSTALLDIR": str(root),
-            "PATH": "C:/tools",
+            "VCTOOLSINSTALLDIR": str(tools.parents[2]),
+            "PATH": str(tools),
         }
         developer_shell.update(variables or {})
-        tool_paths = {name: str(tools / name) for name in ("cl.exe", "link.exe")}
-        tool_paths.update(selected or {})
 
         def output(command, **options):
-            if options.get("shell"):
+            if isinstance(command, str):
+                self.assertEqual(options["encoding"], "utf-16-le")
                 return "\n".join(f"{key}={value}" for key, value in developer_shell.items())
-            return "C:/Visual Studio"
+            self.assertEqual(options["encoding"], "utf-8-sig")
+            return str(root)
 
         with (
             patch("sdk_tooling.windows.host_architecture", return_value=arch),
-            patch("sdk_tooling.windows.subprocess.check_output", side_effect=output) as command,
-            patch(
-                "sdk_tooling.windows.shutil.which",
-                side_effect=lambda name, *, path: tool_paths.get(name),
-            ) as lookup,
+            patch.object(windows_msvc.subprocess, "check_output", side_effect=output) as command,
         ):
-            yield command, lookup
+            yield command
+
+    def msvc_environment(self, root):
+        return {"PROGRAMFILES(X86)": str(root), "SYSTEMROOT": str(root / "Windows")}
 
     def msvc_tools(self, architecture):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        tools = root / f"bin/Host{architecture}/{architecture}"
+        tools = root / f"VC/Tools/MSVC/14.0/bin/Host{architecture.upper()}/{architecture}"
         tools.mkdir(parents=True)
         for name in ("cl.exe", "link.exe"):
             write_pe(tools / name, 0xAA64 if architecture == "arm64" else 0x8664)
@@ -184,23 +187,23 @@ class WindowsToolsTests(unittest.TestCase):
             "malformed compiler",
         ):
             root, tools = self.msvc_tools("arm64")
-            selected = {}
+            variables = {}
             if failure == "missing compiler":
-                selected["cl.exe"] = None
+                (tools / "cl.exe").unlink()
             elif failure == "wrong linker machine":
                 write_pe(tools / "link.exe", 0x8664)
             elif failure == "compiler shadowed":
                 substitute = root / "cl.exe"
                 write_pe(substitute, 0xAA64)
-                selected["cl.exe"] = str(substitute)
+                variables["PATH"] = f"{substitute.parent};{tools}"
             else:
                 (tools / "cl.exe").write_bytes(b"MZ")
             with (
                 self.subTest(failure=failure),
-                self.mock_msvc(root, tools, selected=selected) as (command, _),
+                self.mock_msvc(root, tools, variables=variables) as command,
             ):
                 with self.assertRaisesRegex(ValueError, r"cl\.exe|link\.exe"):
-                    native_msvc_environment("arm64", {"PROGRAMFILES(X86)": "P"})
+                    native_msvc_environment("arm64", self.msvc_environment(root))
                 self.assertEqual(command.call_count, 2)
 
     def test_selects_native_linkers_without_artifact_build_flags(self):
@@ -211,22 +214,21 @@ class WindowsToolsTests(unittest.TestCase):
             root, expected = self.msvc_tools(arch)
             with (
                 self.subTest(arch=arch),
-                self.mock_msvc(root, expected, arch=arch) as (command, lookup),
+                self.mock_msvc(root, expected, arch=arch) as command,
             ):
-                env, tools = native_msvc_environment(arch, {"PROGRAMFILES(X86)": "P"})
+                env, tools = native_msvc_environment(arch, self.msvc_environment(root))
             self.assertEqual(tools, expected)
             self.assertEqual(env[f"CARGO_TARGET_{target}_LINKER"], str(tools / "link.exe"))
             self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
             self.assertEqual(command.call_count, 2)
-            self.assertEqual(
-                [call.args[0] for call in lookup.call_args_list], ["cl.exe", "link.exe"]
-            )
+            script = command.call_args_list[1].args[0]
+            self.assertIn(f'/d /u /s /c "call "{root / "Common7/Tools/VsDevCmd.bat"}"', script)
 
     def test_arm64_host_selects_x64_tools_and_first_libraries(self):
         for failure in (None, "wrong linker machine", "shadowed library"):
             root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-            env, expected = x64_msvc_fixture(root)
-            shadow = root / "lib/arm64"
+            env, expected = x64_msvc_fixture(root / "VC/Tools/MSVC/14.0")
+            shadow = expected.parents[2] / "lib/arm64"
             shadow.mkdir()
             if failure == "wrong linker machine":
                 write_pe(expected / "link.exe", 0x8664)
@@ -234,13 +236,13 @@ class WindowsToolsTests(unittest.TestCase):
                 (shadow / "libcmt.lib").touch()
             env["LIB"] = str(shadow) + ";" + env["LIB"]
             initial = {
-                "PROGRAMFILES(X86)": "P",
+                **self.msvc_environment(root),
                 "Cc_x86_64-pc-windows-msvc": "other-cl.exe",
                 "CC_X86_64_PC_WINDOWS_MSVC": "other-cl.exe",
             }
             with (
                 self.subTest(failure=failure),
-                self.mock_msvc(root, expected, variables=env) as (command, _),
+                self.mock_msvc(root, expected, variables=env) as command,
             ):
                 if failure:
                     with self.assertRaisesRegex(ValueError, r"link\.exe|libcmt\.lib"):
@@ -271,23 +273,22 @@ class WindowsToolsTests(unittest.TestCase):
                 self.assertIn("-arch=x64 -host_arch=arm64", command.call_args_list[1].args[0])
 
     def test_rejects_unknown_msvc_target_before_discovery(self):
-        with patch("sdk_tooling.windows.subprocess.check_output") as command:
+        with patch.object(windows_msvc.subprocess, "check_output") as command:
             with self.assertRaisesRegex(ValueError, "MSVC target"):
                 native_msvc_environment("arm64", target_architecture="i686")
             command.assert_not_called()
 
     def test_environment_is_local_and_case_insensitive(self):
-        initial = {
-            "PROGRAMFILES(X86)": "C:/Program Files (x86)",
+        root, expected = self.msvc_tools("arm64")
+        initial = self.msvc_environment(root) | {
             "Path": "old",
             "RUSTFLAGS": '--cfg feature="fixture"',
         }
-        root, expected = self.msvc_tools("arm64")
         with self.mock_msvc(root, expected):
             env, tools = native_msvc_environment("arm64", initial)
         self.assertEqual(initial["Path"], "old")
         self.assertNotIn("Path", env)
-        self.assertEqual(env["PATH"], "C:/tools")
+        self.assertEqual(env["PATH"], str(expected))
         self.assertEqual(env["RUSTFLAGS"], initial["RUSTFLAGS"])
         self.assertEqual(tools, expected)
 
@@ -299,7 +300,63 @@ class WindowsToolsTests(unittest.TestCase):
                 self.mock_msvc(root, tools, variables={variable: "x64"}),
                 self.assertRaisesRegex(ValueError, "MSVC host/target architecture differs"),
             ):
-                native_msvc_environment("arm64", {"PROGRAMFILES(X86)": "P"})
+                native_msvc_environment("arm64", self.msvc_environment(root))
+
+    def test_windows_tool_discovery_rejects_unsafe_paths(self):
+        root, tools = self.msvc_tools("arm64")
+        initial = self.msvc_environment(root)
+        for variable, value in (
+            ("PROGRAMFILES(X86)", "relative"),
+            ("SYSTEMROOT", str(root / "%EXPANDED%")),
+        ):
+            with (
+                self.subTest(variable=variable),
+                self.mock_msvc(root, tools),
+                self.assertRaisesRegex(ValueError, "absolute tool path"),
+            ):
+                native_msvc_environment("arm64", initial | {variable: value})
+        with (
+            self.mock_msvc(root, tools, variables={"PATH": f"relative;{tools}"}),
+            self.assertRaisesRegex(ValueError, "absolute directories"),
+        ):
+            native_msvc_environment("arm64", initial)
+
+    def test_windows_tool_discovery_requires_the_selected_installation(self):
+        root, _ = self.msvc_tools("arm64")
+        other, tools = self.msvc_tools("arm64")
+        with (
+            self.mock_msvc(root, tools),
+            self.assertRaisesRegex(ValueError, "Visual Studio installation"),
+        ):
+            native_msvc_environment("arm64", self.msvc_environment(other))
+
+    def test_resource_selection_proves_all_libraries_on_a_native_host(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        vc = root / "VC/Tools/MSVC/14.0"
+        env, _ = x64_msvc_fixture(vc)
+        tools = vc / "bin/HostX64/x64"
+        for name in ("cl.exe", "link.exe"):
+            write_pe(tools / name, 0x8664)
+        version = env["WINDOWSSDKVERSION"].rstrip("\\")
+        resources = Path(env["WINDOWSSDKDIR"]) / "bin" / version / "x64"
+        resources.mkdir(parents=True)
+        (resources / "rc.exe").touch()
+        env.update(VSCMD_ARG_HOST_ARCH="x64", PATH=f"{tools};{resources}")
+        selected, libraries = windows_msvc.verify_msvc_selection(
+            env, root, "x64", "x64", include_resources=True
+        )
+        self.assertEqual(selected["rc.exe"], resources / "rc.exe")
+        self.assertEqual(
+            set(libraries), {"libcmt.lib", "libvcruntime.lib", "libucrt.lib", "kernel32.lib"}
+        )
+        with self.assertRaisesRegex(ValueError, "kernel32.lib"):
+            windows_msvc.verify_msvc_selection(
+                env | {"LIB": env["LIB"].rsplit(";", 1)[0]},
+                root,
+                "x64",
+                "x64",
+                include_resources=True,
+            )
 
 
 class WindowsCConsumerTests(unittest.TestCase):
