@@ -14,6 +14,20 @@ from .workspaces import temporary_workspace
 
 PLATFORMS = ("macos", "windows", "linux")
 HOSTS = {"darwin": "macos", "win32": "windows", "linux": "linux"}
+PREPARE_RUST_COMMAND = ("sdk-tooling", "distribution", "prepare-rust")
+
+
+def rust_preparation(platform):
+    if platform == "macos":
+        from .ffi import DARWIN_TARGETS
+
+        return (
+            ("rustup", "target", "add", *DARWIN_TARGETS),
+            ("cargo", "fetch", "--locked"),
+        )
+    if platform == "windows":
+        return (("rustup", "install", "--no-self-update"),)
+    raise ValueError("Rust distribution preparation requires macOS or Windows")
 
 
 def ordinary_file(root, value):
@@ -108,7 +122,8 @@ def add_command(commands):
     plan = operations.add_parser("plan", help="Read and print the commands as JSON")
     check = operations.add_parser("check", help="Execute the current host's declared commands")
     check.add_argument("--platform", choices=PLATFORMS, help="Require the selected host platform")
-    for operation in (plan, check):
+    prepare = operations.add_parser("prepare-rust", help="Prepare the current host's Rust inputs")
+    for operation in (plan, check, prepare):
         operation.add_argument("--root", type=Path, help="SDK checkout directory; defaults to cwd")
         operation.set_defaults(handler=run_operation)
 
@@ -116,10 +131,15 @@ def add_command(commands):
 def run_operation(args, *, root):
     try:
         root = (args.root or root).resolve(strict=True)
+        host = HOSTS.get(sys.platform)
+        if args.operation == "prepare-rust":
+            for command in rust_preparation(host):
+                subprocess.run(command, cwd=root, check=True)
+            return
         plan = load_plan(root)
         if args.operation == "plan":
             print(json.dumps(plan, indent=2, sort_keys=True))
         else:
-            execute(plan, root, args.platform or HOSTS.get(sys.platform))
+            execute(plan, root, args.platform or host)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from None

@@ -10,14 +10,19 @@ import unittest
 from functools import partial
 from pathlib import Path
 from textwrap import dedent
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
+from sdk_tooling import distribution
+from sdk_tooling.__main__ import main
 from sdk_tooling.adapters import producer_tooling_revision
 from sdk_tooling.distribution import load_plan
 from tests.git_fixtures import fixture_git
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci/check_distribution.py"
 DISPATCH = runpy.run_path(str(SCRIPT))
+PREPARE_RUST = ["sdk-tooling", "distribution", "prepare-rust"]
+DARWIN_TARGETS = ("rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin")
+LOCKED_FETCH = ("cargo", "fetch", "--locked")
 
 
 class DistributionTests(unittest.TestCase):
@@ -61,6 +66,57 @@ class DistributionTests(unittest.TestCase):
                     f'[distribution.{platform}]\ncommands = [["make", "check"]]'
                 )
                 self.assertEqual(set(plan), {platform})
+
+    def test_distribution_plan_preserves_rust_preparation_without_running_it(self):
+        with patch.object(distribution.subprocess, "run") as run:
+            plan = self.distribution_plan(
+                """
+                [distribution.macos]
+                commands = [["sdk-tooling", "distribution", "prepare-rust"], ["sdk-tooling", "xcframework", "--ensure"]]
+                """
+            )
+        self.assertEqual(
+            plan, {"macos": [PREPARE_RUST, ["sdk-tooling", "xcframework", "--ensure"]]}
+        )
+        run.assert_not_called()
+
+    def test_prepare_rust_uses_platform_requirements_in_the_selected_checkout(self):
+        with tempfile.TemporaryDirectory(prefix="SDK test ") as disposable:
+            root = Path(disposable).resolve()
+            for platform, commands in (
+                ("darwin", (DARWIN_TARGETS, LOCKED_FETCH)),
+                ("win32", (("rustup", "install", "--no-self-update"),)),
+            ):
+                with (
+                    self.subTest(platform=platform),
+                    patch.object(distribution.sys, "platform", platform),
+                    patch.object(distribution.subprocess, "run") as run,
+                ):
+                    self.assertEqual(main(["distribution", "prepare-rust", "--root", str(root)]), 0)
+                    self.assertEqual(
+                        run.call_args_list,
+                        [call(command, cwd=root, check=True) for command in commands],
+                    )
+
+    def test_prepare_rust_refuses_an_unsupported_platform_before_running_commands(self):
+        with (
+            patch.object(distribution.sys, "platform", "linux"),
+            patch.object(distribution.subprocess, "run") as run,
+            self.assertRaises(SystemExit),
+        ):
+            main(["distribution", "prepare-rust"])
+        run.assert_not_called()
+
+    def test_prepare_rust_stops_before_fetching_when_target_installation_fails(self):
+        root = Path.cwd().resolve()
+        failure = subprocess.CalledProcessError(1, DARWIN_TARGETS)
+        with (
+            patch.object(distribution.sys, "platform", "darwin"),
+            patch.object(distribution.subprocess, "run", side_effect=failure) as run,
+            self.assertRaises(SystemExit),
+        ):
+            main(["distribution", "prepare-rust"])
+        run.assert_called_once_with(DARWIN_TARGETS, cwd=root, check=True)
 
     def test_distribution_plan_rejects_unknown_settings_and_invalid_commands(self):
         plans = (
@@ -120,7 +176,12 @@ class DistributionTests(unittest.TestCase):
     def test_hosted_windows_distribution_exposes_only_an_exact_cbindgen_pin(self):
         with tempfile.TemporaryDirectory() as disposable:
             source = Path(disposable).resolve()
-            hosted = {"windows": [["sdk-tooling", "windows", "-m", "distribution.verify_windows"]]}
+            hosted = {
+                "windows": [
+                    PREPARE_RUST,
+                    ["sdk-tooling", "windows", "-m", "distribution.verify_windows"],
+                ]
+            }
             plan = DISPATCH["workflow_plan"]
             for setting, wanted in (
                 ('"0.29.4"', "0.29.4"),
@@ -375,14 +436,17 @@ class DistributionTests(unittest.TestCase):
             cli = (sys.executable, "-I", "-B", str(runner))
             output = root / "archive"
             artifacts = source / "Artifacts"
-            target = ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]
-            fetch = ["cargo", "fetch", "--locked"]
-            for prepare in (
-                ["make", "check-distribution"],
-                ["sdk-tooling", "xcframework", "--ensure"],
+            for commands in (
+                [list(DARWIN_TARGETS), list(LOCKED_FETCH), ["make", "check-distribution"]],
+                [
+                    list(DARWIN_TARGETS),
+                    list(LOCKED_FETCH),
+                    ["sdk-tooling", "xcframework", "--ensure"],
+                ],
+                [PREPARE_RUST, ["sdk-tooling", "xcframework", "--ensure"]],
             ):
-                plan = {"macos": [target, fetch, prepare]}
-                with self.subTest(prepare=prepare), patch.dict(execute.__globals__) as globals_:
+                plan = {"macos": commands}
+                with self.subTest(commands=commands), patch.dict(execute.__globals__) as globals_:
 
                     def run(checkout, _environment, *command, stdout=None):
                         self.assertEqual(checkout, source)

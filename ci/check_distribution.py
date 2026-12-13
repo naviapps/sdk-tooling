@@ -175,12 +175,11 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
             stdout=subprocess.PIPE,
         ).splitlines()
     )
-    targets = ["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]
-    if targets not in plan[platform]:
-        run(source, env, *prefix, *targets)
-    fetch = ["cargo", "fetch", "--locked"]
-    if fetch not in plan[platform]:
-        run(source, env, *prefix, *fetch)
+    commands = plan[platform]
+    if list(distribution.PREPARE_RUST_COMMAND) not in commands:
+        for command in distribution.rust_preparation(platform):
+            if list(command) not in commands:
+                run(source, env, *prefix, *command)
     build = () if "Artifacts" in tracked else ("--ensure",)
     run(source, env, *prefix, *sdk_cli, "xcframework", *build)
     if "Package.swift" in tracked:

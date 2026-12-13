@@ -171,6 +171,13 @@ explicit Make argument can override it.
 `{tooling}` expands to the selected CLI's package root.
 Accepted arguments retain leading and trailing spaces.
 
+Put `["sdk-tooling", "distribution", "prepare-rust"]` before SDK checks that
+need Rust prepared. On macOS it adds the two Darwin targets to the selected
+toolchain and fetches the locked Cargo dependencies. On Windows it installs the
+checkout's Rust toolchain, and the Windows consumer command fetches its locked
+inputs for the selected target. This operation can also run directly from the
+SDK checkout.
+
 ```sh
 sdk-tooling distribution plan --root /path/to/sdk
 sdk-tooling distribution check --root /path/to/sdk
