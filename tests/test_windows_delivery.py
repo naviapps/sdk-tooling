@@ -322,6 +322,26 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
         self.assertFalse(self.evidence.exists())
 
+    def test_dependency_proof_runs_after_fetch_and_stops_an_invalid_build(self):
+        def verify(env):
+            self.command.assert_called_once_with(
+                windows_delivery.locked_fetch_args(),
+                cwd=self.root,
+                env=env,
+                check=True,
+                timeout=None,
+            )
+            self.assertEqual(env["PROOF_MODE"], "test")
+            raise ValueError("Wrong locked dependency")
+
+        with self.assertRaisesRegex(ValueError, "Wrong locked dependency"):
+            self.accept(
+                configure_environment=lambda env: env | {"PROOF_MODE": "test"},
+                validate_dependencies=verify,
+            )
+        self.headers.assert_not_called()
+        self.windows["build_library"].assert_not_called()
+
     def test_multiple_fixtures_share_verified_headers_and_run_in_separate_directories(self):
         consumer = self.root / "independent.c"
         consumer.write_bytes(b"independent fixture")

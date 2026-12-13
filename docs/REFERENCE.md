@@ -503,7 +503,8 @@ fixture path and any extra C compiler flags, such as `/MT` for a packaged fixtur
 `additional_c_fixtures` selects more C callers, each run in its own working
 directory. `c_arguments` can supply arguments derived from each source file
 and its working directory. `configure_environment` can select SDK-specific
-build options after MSVC detection.
+build options after MSVC detection. `validate_dependencies` can verify locked
+dependency sources in that environment after Cargo fetch and before building.
 
 A callback can run desktop checks with a timeout and return extra receipt
 fields. The helper verifies the inputs and artifact bytes around those checks.

@@ -110,6 +110,7 @@ def accept_x64(
     additional_c_fixtures=(),
     c_arguments=None,
     configure_environment=None,
+    validate_dependencies=None,
     receipt_name=None,
     sdk_fixture=None,
     workspace_checks=True,
@@ -123,6 +124,7 @@ def accept_x64(
     C callers share the verified staged library and headers. Each C fixture in a
     multi-fixture check has a separate working directory. c_arguments receives the
     source and working directory. configure_environment can set SDK build options.
+    validate_dependencies can check locked sources after Cargo fetch.
     The SDK fixture receives the candidate and command runner and returns extra
     receipt fields. Build-only mode ends before tests. Return the host architecture.
     """
@@ -163,6 +165,8 @@ def accept_x64(
 
     support = support_inputs(root)
     run(*locked_fetch_args())
+    if validate_dependencies is not None:
+        validate_dependencies(env)
     c_headers.prepare_generated(root, env=env)
     native = ffi_product(root)
     built = windows.build_library(native, env, tools, "x64", native_host=host)
