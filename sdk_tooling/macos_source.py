@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 _PRODUCER = ("mise", "run", "sdk-tooling", "--", "xcframework")
+_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 
 
 class MacOSSourceCheckout:
@@ -101,9 +102,19 @@ class MacOSSourceCheckout:
             return False
         return self._run(*_PRODUCER, "--verify", check=check).returncode == 0
 
-    def prepare(self):
-        """Prepare inputs when online and let the producer reuse or regenerate outputs."""
-        if not self._offline:
+    def _prepare_toolchain(self):
+        selected = self._run(
+            "rustup",
+            "target",
+            "list",
+            "--installed",
+            "--toolchain",
+            self._compiler,
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        if selected.returncode:
             self._run(
                 "rustup",
                 "toolchain",
@@ -113,10 +124,18 @@ class MacOSSourceCheckout:
                 "minimal",
                 "--no-self-update",
                 "--target",
-                "aarch64-apple-darwin",
-                "--target",
-                "x86_64-apple-darwin",
+                ",".join(_TARGETS),
             )
+            return
+        installed = set(selected.stdout.splitlines())
+        missing = [target for target in _TARGETS if target not in installed]
+        if missing:
+            self._run("rustup", "target", "add", "--toolchain", self._compiler, *missing)
+
+    def prepare(self):
+        """Prepare inputs when online and let the producer reuse or regenerate outputs."""
+        if not self._offline:
+            self._prepare_toolchain()
         self._select_compiler(check=True)
         if not self._offline:
             self._run("mise", "install", "python", "uv", "cargo:cbindgen")

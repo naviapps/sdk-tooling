@@ -9,7 +9,14 @@ from sdk_tooling.macos_source import MacOSSourceCheckout
 
 COMPILER = "1.100.0"
 SELECT = ("rustup", "which", "--toolchain", COMPILER, "rustc")
+LIST_TARGETS = ("rustup", "target", "list", "--installed", "--toolchain", COMPILER)
 PRODUCER = ("mise", "run", "sdk-tooling", "--", "xcframework")
+ONLINE_PREPARE = (
+    SELECT,
+    ("mise", "install", "python", "uv", "cargo:cbindgen"),
+    ("mise", "exec", "--", "cargo", "fetch", "--locked"),
+    (*PRODUCER, "--ensure"),
+)
 
 
 class MacOSSourceCheckoutTests(unittest.TestCase):
@@ -34,6 +41,10 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
         self.commands = []
         self.command_environment = {}
         self.return_codes = {}
+        self.stdout = {
+            SELECT: str(self.compiler) + "\n",
+            LIST_TARGETS: "aarch64-apple-darwin\nx86_64-apple-darwin\n",
+        }
 
         def run(command, *, cwd, env, check, **options):
             self.assertEqual(cwd, self.root)
@@ -42,7 +53,7 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
             code = self.return_codes.get(command, 0)
             if check and code:
                 raise subprocess.CalledProcessError(code, command)
-            output = str(self.compiler) + "\n" if command == SELECT and not code else ""
+            output = "" if code else self.stdout.get(command, "")
             return subprocess.CompletedProcess(command, code, stdout=output)
 
         self.enterContext(patch("sdk_tooling.macos_source.subprocess.run", side_effect=run))
@@ -84,11 +95,29 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
             checkout.verify()
         self.assertEqual(self.commands, [SELECT, SELECT])
 
-    def test_online_preparation_installs_only_the_needed_tools_and_fetches_the_lock(self):
+    def test_online_preparation_reuses_an_installed_toolchain_and_targets(self):
+        self.checkout().prepare()
+        self.assertEqual(self.commands, [LIST_TARGETS, *ONLINE_PREPARE])
+
+    def test_online_preparation_installs_only_the_missing_target(self):
+        self.stdout[LIST_TARGETS] = "aarch64-apple-darwin\nwasm32-unknown-unknown\n"
         self.checkout().prepare()
         self.assertEqual(
             self.commands,
             [
+                LIST_TARGETS,
+                ("rustup", "target", "add", "--toolchain", COMPILER, "x86_64-apple-darwin"),
+                *ONLINE_PREPARE,
+            ],
+        )
+
+    def test_online_preparation_installs_an_unavailable_toolchain_with_both_targets(self):
+        self.return_codes[LIST_TARGETS] = 1
+        self.checkout().prepare()
+        self.assertEqual(
+            self.commands,
+            [
+                LIST_TARGETS,
                 (
                     "rustup",
                     "toolchain",
@@ -98,14 +127,9 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
                     "minimal",
                     "--no-self-update",
                     "--target",
-                    "aarch64-apple-darwin",
-                    "--target",
-                    "x86_64-apple-darwin",
+                    "aarch64-apple-darwin,x86_64-apple-darwin",
                 ),
-                SELECT,
-                ("mise", "install", "python", "uv", "cargo:cbindgen"),
-                ("mise", "exec", "--", "cargo", "fetch", "--locked"),
-                (*PRODUCER, "--ensure"),
+                *ONLINE_PREPARE,
             ],
         )
 
