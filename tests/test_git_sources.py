@@ -6,11 +6,23 @@ import unittest
 from pathlib import Path
 
 from sdk_tooling.git_context import INSPECTION_OPTIONS, inspection_environment
-from sdk_tooling.git_sources import verify_checkout
+from sdk_tooling.git_sources import pinned_checkout_root, verify_checkout
 from tests.git_fixtures import fixture_git
 
 
 class GitSourceTests(unittest.TestCase):
+    def test_checkout_identity_requires_a_root_and_the_exact_revision(self):
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary).resolve()
+            self.assertEqual(
+                pinned_checkout_root(f"{repository}\r\n{revision}\r\n".encode(), revision),
+                repository,
+            )
+            for identity in (f"\n{revision}\n", f"{repository}\n{'b' * 40}\n", revision):
+                with self.subTest(identity=identity):
+                    self.assertIsNone(pinned_checkout_root(identity.encode(), revision))
+
     def test_nested_crate_and_explicit_notice_are_bound_to_the_git_commit(self):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary).resolve()

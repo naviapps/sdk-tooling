@@ -27,7 +27,7 @@ from .git_context import (
     repository_environment,
     source_url,
 )
-from .git_sources import verify_checkout
+from .git_sources import pinned_checkout_root, verify_checkout
 from .registry_sources import inspect_registry_source, select_notices, selected_packages
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -313,10 +313,9 @@ def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment
             inspection_environment(env),
             operation="Git checkout identity",
         )
-        location, delimiter, head = identity.decode().rstrip("\r\n").rpartition("\n")
-        if not delimiter or head != revision:
+        checkout = pinned_checkout_root(identity, revision)
+        if checkout is None:
             raise ValueError(f"Cargo checkout for {name} differs from its pinned revision")
-        checkout = Path(location.removesuffix("\r")).resolve(strict=True)
         if not crate.is_relative_to(checkout):
             raise ValueError("Cargo Git dependency manifest is outside its checkout")
         if checkouts.setdefault(url, checkout) != checkout:

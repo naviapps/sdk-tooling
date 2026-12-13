@@ -67,6 +67,14 @@ def _worktree_paths(crate, repository, omit):
                     yield relative
 
 
+def pinned_checkout_root(identity: bytes, revision: str) -> Path | None:
+    """Resolve the repository root only if Git reports the selected revision."""
+    location, separator, head = identity.decode().rstrip("\r\n").rpartition("\n")
+    if location and separator and head == revision:
+        return Path(location.removesuffix("\r")).resolve(strict=True)
+    return None
+
+
 def verify_checkout(
     crate: Path, revision: str, git, *, extra_paths, omit=()
 ) -> tuple[Path, dict[str, bytes]]:
@@ -79,11 +87,12 @@ def verify_checkout(
     if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("Git dependency requires a full immutable commit SHA")
     identity = git("Git checkout identity", "rev-parse", "--show-toplevel", "--verify", "HEAD")
-    location, delimiter, head = identity.decode().rstrip("\r\n").rpartition("\n")
-    if not location or not delimiter or head != revision:
-        raise ValueError("Git dependency differs from its locked revision")
-    repository = Path(location.removesuffix("\r")).resolve(strict=True)
-    if not crate.is_relative_to(repository) or crate.resolve(strict=True) != crate:
+    repository = pinned_checkout_root(identity, revision)
+    if (
+        repository is None
+        or not crate.is_relative_to(repository)
+        or crate.resolve(strict=True) != crate
+    ):
         raise ValueError("Git dependency differs from its locked revision")
 
     status = git("Git worktree status", "status", "--porcelain=v1", "--untracked-files=all", "-z")

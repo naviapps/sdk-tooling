@@ -600,6 +600,25 @@ class CargoTests(unittest.TestCase):
                 self.root, checkout, target=TARGETS[0], environment=self.env
             )
 
+    def test_locked_git_checkout_resolves_nested_manifest_within_reported_root(self):
+        self.add_git()
+        url = "https://github.com/naviapps/LicenseKit.git"
+        checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
+        self.write_lock()
+        self.git_dirty = b" M crates/private/src/lib.rs\0"
+        with patch.object(subprocess, "check_output", side_effect=self.command):
+            self.assertEqual(
+                cargo_module.locked_git_checkouts(
+                    self.root, checkout, target=TARGETS[0], environment=self.env
+                ),
+                {url: self.git_root},
+            )
+            self.git_root = self.root  # The reported checkout does not contain the cached crate.
+            with self.assertRaisesRegex(ValueError, "manifest is outside its checkout"):
+                cargo_module.locked_git_checkouts(
+                    self.root, checkout, target=TARGETS[0], environment=self.env
+                )
+
     def test_git_requires_exact_lock_identity_clean_head_and_source_bytes(self):
         self.add_git()
         dependencies = self.dependencies()
