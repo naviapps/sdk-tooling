@@ -430,6 +430,8 @@ class NativeInputsTests(unittest.TestCase):
             "cargo.py",
             "cargo_build.py",
             "ffi.py",
+            "git_context.py",
+            "git_sources.py",
             "manifest.py",
             "native_plan.py",
             "registry_sources.py",
@@ -510,7 +512,12 @@ class NativeInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
                 windows.verify_artifact(product, "x64")
             (package / "workspaces.py").write_text("workspaces.py", encoding="utf-8")
-            for name in ("registry_sources.py", "runtime_notices.py"):
+            for name in (
+                "git_context.py",
+                "git_sources.py",
+                "registry_sources.py",
+                "runtime_notices.py",
+            ):
                 (package / name).write_text("new shared helper", encoding="utf-8")
                 self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):

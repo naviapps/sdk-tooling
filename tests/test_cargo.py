@@ -262,6 +262,9 @@ class CargoTests(unittest.TestCase):
         if arguments == ["rustc", "--print", "sysroot"]:
             return str(self.sysroot).encode()
         if arguments[0] == "git":
+            inspection = list(cargo_module.INSPECTION_OPTIONS)
+            if arguments[1 : 1 + len(inspection)] == inspection:
+                arguments = ["git", *arguments[1 + len(inspection) :]]
             if arguments[1:4] == ["rev-parse", "--show-toplevel", "--verify"] and arguments[-1] in (
                 "HEAD",
                 "HEAD^{commit}",
@@ -625,7 +628,15 @@ class CargoTests(unittest.TestCase):
         self.assertEqual(dependencies.provenance(), before)
         self.assertTrue(
             any(
-                arguments == ["git", "status", "--porcelain=v1", "--untracked-files=all", "-z"]
+                arguments
+                == [
+                    "git",
+                    *cargo_module.INSPECTION_OPTIONS,
+                    "status",
+                    "--porcelain=v1",
+                    "--untracked-files=all",
+                    "-z",
+                ]
                 for arguments, _ in self.calls
             )
         )
@@ -786,9 +797,13 @@ class CargoTests(unittest.TestCase):
         )
         git_commands = [args for args, _ in self.calls if args[0] == "git"]
         self.assertEqual(len(git_commands), 3)
-        self.assertEqual(git_commands[0][1], "rev-parse")
-        self.assertEqual(git_commands[1][1], "status")
-        self.assertEqual(git_commands[2][2], "ls-tree")
+        prefix = ["git", *cargo_module.INSPECTION_OPTIONS]
+        self.assertTrue(all(args[: len(prefix)] == prefix for args in git_commands))
+        self.assertEqual(git_commands[0][len(prefix)], "rev-parse")
+        self.assertEqual(git_commands[1][len(prefix)], "status")
+        self.assertEqual(
+            git_commands[2][len(prefix) : len(prefix) + 2], ["--literal-pathspecs", "ls-tree"]
+        )
         flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
         self.assertEqual(flags[:3], ["-C", "debuginfo=1", "--cfg"])
         self.assertIn('feature="example"', flags)
@@ -1027,9 +1042,10 @@ class CargoTests(unittest.TestCase):
     def test_git_status_timeout_identifies_the_worktree_check_and_stops_inspection(self):
         self.add_git()
         dependencies = self.dependencies()
+        prefix = ["git", *cargo_module.INSPECTION_OPTIONS]
 
         def command(arguments, **options):
-            if arguments[:2] == ["git", "status"]:
+            if arguments[: len(prefix) + 1] == [*prefix, "status"]:
                 raise subprocess.TimeoutExpired(arguments, 120, stderr=b"fixture-private-path")
             return self.command(arguments, **options)
 
@@ -1042,7 +1058,9 @@ class CargoTests(unittest.TestCase):
             str(error.exception),
             "Offline Cargo dependency inspection failed (Git worktree status): timed out",
         )
-        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["rev-parse", "status"])
+        self.assertEqual(
+            [call.args[0][len(prefix)] for call in run.call_args_list], ["rev-parse", "status"]
+        )
 
 
 class RuntimeRetentionTests(unittest.TestCase):

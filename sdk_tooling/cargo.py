@@ -20,7 +20,13 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from . import runtime_notices
-from .git_context import inspection_environment, repository_environment, source_url
+from .git_context import (
+    INSPECTION_OPTIONS,
+    inspection_environment,
+    repository_environment,
+    source_url,
+)
+from .git_sources import verify_checkout
 from .registry_sources import inspect_registry_source, select_notices, selected_packages
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -181,9 +187,16 @@ def _build_metadata_files(package, boundary):
         path = parent / "Cargo.toml"
         if path.exists() or path.is_symlink():
             files[path.relative_to(boundary).as_posix()] = _source_file(path, boundary)
-    manifest = tomllib.loads(manifest_bytes.decode())
+    for path in _build_script_paths(package, boundary, manifest_bytes=manifest_bytes):
+        files[path.relative_to(boundary).as_posix()] = _source_file(path, boundary)
+    return dict(sorted(files.items()))
+
+
+def _build_script_paths(package, boundary, *, manifest_bytes):
+    crate = Path(package["manifest_path"]).parent
     scripts = build_script_targets(package)
     if not scripts:
+        manifest = tomllib.loads(manifest_bytes.decode())
         build = manifest.get("package", {}).get("build")
         if build is not False:
             path = crate / (build if isinstance(build, str) else "build.rs")
@@ -191,9 +204,9 @@ def _build_metadata_files(package, boundary):
                 scripts.append(path)
     for path in scripts:
         path = Path(os.path.abspath(path))
-        data = _source_file(path, boundary)
-        files[path.relative_to(boundary).as_posix()] = data
-    return dict(sorted(files.items()))
+        if not path.is_relative_to(boundary):
+            raise RuntimeError("Build input escapes its selected source root")
+        yield path
 
 
 def _source(value):
@@ -464,75 +477,47 @@ class CargoDependencies:
     def _git(self, package):
         source = _source(package["source"])
         revision = urlsplit(source.partition("+")[2]).fragment
-        if not re.fullmatch(r"[a-f0-9]{40}", revision):
-            raise RuntimeError("Git dependency requires a full immutable commit SHA")
         crate = Path(package["manifest_path"]).parent
-        run = lambda operation, *args: _command(
-            ["git", *args], crate, self.env, operation=operation
+        env = dict(
+            inspection_environment(repository_environment(self.env)),
+            GIT_ALLOW_PROTOCOL="",
+            GIT_OPTIONAL_LOCKS="0",
         )
-        identity = run("Git checkout identity", "rev-parse", "--show-toplevel", "--verify", "HEAD")
-        location, delimiter, head = identity.decode().rstrip("\r\n").rpartition("\n")
-        if not delimiter or head != revision:
-            raise RuntimeError("Git dependency differs from its locked revision")
-        repository = Path(location.removesuffix("\r")).resolve()
-        if not crate.is_relative_to(repository):
-            raise RuntimeError("Git dependency differs from its locked revision")
-        # Cargo writes one cache-completion marker outside the pinned Git tree.
-        # It is not crate source; every other dirty/untracked path still fails.
-        status = run(
-            "Git worktree status", "status", "--porcelain=v1", "--untracked-files=all", "-z"
-        ).split(b"\0")
-        if any(entry and entry != b"?? .cargo-ok" for entry in status):
-            raise RuntimeError("Git dependency must be clean, including untracked files")
-        metadata = _build_metadata_files(package, repository)
-        # The selected crate's source inventory and inherited manifests belong
-        # to this dependency. Sibling SDKs, tests outside the crate and prebuilt
-        # Artifacts are not compiler inputs of this dependency.
-        worktree_paths = {
-            path.relative_to(repository).as_posix()
-            for path in _file_paths(
-                crate, exclude=_SKIP | ({".cargo-ok"} if crate == repository else set())
+        required = set()
+        manifest = crate / "Cargo.toml"
+        manifest_bytes = None
+
+        def extra_paths(repository):
+            nonlocal manifest_bytes
+            manifest_bytes = _source_file(manifest, repository)
+            required.update(
+                path.relative_to(repository).as_posix()
+                for path in (
+                    manifest,
+                    *_build_script_paths(package, repository, manifest_bytes=manifest_bytes),
+                )
             )
-        }
-        worktree_paths.update(metadata)
-        prefix = PurePosixPath(crate.relative_to(repository).as_posix())
-        scope = ("--", prefix.as_posix(), *metadata) if crate != repository else ()
-        verified = {}
-        git_tree = run(
-            "Git source tree",
-            "--literal-pathspecs",
-            "ls-tree",
-            "-rz",
-            "--full-tree",
-            revision,
-            *scope,
-        )
-        for entry in git_tree.split(b"\0"):
-            if not entry:
-                continue
-            header, name = entry.split(b"\t", 1)
-            mode, kind, digest = header.decode().split()
-            relative = _relative(name.decode()).as_posix()
-            path = PurePosixPath(relative)
-            inside = path.is_relative_to(prefix)
-            if relative not in metadata and (
-                not inside or any(part in _SKIP for part in path.relative_to(prefix).parts)
-            ):
-                continue
-            if kind != "blob" or mode not in ("100644", "100755"):
-                raise RuntimeError("Selected Git source contains unsupported links or submodules")
-            data = (
-                metadata[relative]
-                if relative in metadata
-                else _source_file(repository / relative, repository)
+            return required | {
+                (parent / "Cargo.toml").relative_to(repository).as_posix()
+                for parent in crate.parents
+                if parent.is_relative_to(repository)
+            }
+
+        def git(operation, *args):
+            return _command(["git", *INSPECTION_OPTIONS, *args], crate, env, operation=operation)
+
+        try:
+            repository, verified = verify_checkout(
+                crate, revision, git, extra_paths=extra_paths, omit=_SKIP
             )
-            blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0")
-            blob.update(data)
-            if blob.hexdigest() != digest:
-                raise RuntimeError("Git source bytes differ from the pinned commit")
-            verified[relative] = data
-        if worktree_paths - verified.keys():
-            raise RuntimeError("Git source includes uncommitted build inputs")
+        except (OSError, ValueError) as error:
+            raise RuntimeError(str(error)) from error
+        if not required <= verified.keys():
+            raise RuntimeError("Build input must be a regular file in the pinned Git tree")
+        if verified[manifest.relative_to(repository).as_posix()] != manifest_bytes:
+            raise RuntimeError(
+                "Git source bytes differ from the manifest used to select build inputs"
+            )
         return repository, verified
 
     def provenance(self):

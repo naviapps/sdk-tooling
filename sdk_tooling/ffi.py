@@ -31,6 +31,8 @@ def tool_input_hashes(*platform_sources):
         package / "c_compiler.py",
         package / "cargo.py",
         package / "cargo_build.py",
+        package / "git_context.py",
+        package / "git_sources.py",
         package / "manifest.py",
         package / "native_plan.py",
         package / "registry_sources.py",
