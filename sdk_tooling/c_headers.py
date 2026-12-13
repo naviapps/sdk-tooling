@@ -9,7 +9,9 @@ from functools import cache, partial
 
 from . import quality
 from .artifacts import build_lock, stage_file
-from .native_plan import product_options, select_product
+from .manifest import DEFAULT_FFI, macos_module, product_options
+from .manifest import c_bindings as _package
+from .native_plan import select_product
 from .workspaces import temporary_workspace
 
 
@@ -23,21 +25,6 @@ def _ordinary_path(path, *, allow_missing=False):
     return path
 
 
-def _package(ffi):
-    manifest = tomllib.loads(_ordinary_path(ffi / "Cargo.toml").read_text(encoding="utf-8"))
-    package = manifest["package"]
-    settings = package.get("metadata", {}).get("c-bindings", {})
-    if (
-        not isinstance(settings, dict)
-        or set(settings) - {"module", "umbrella", "generated"}
-        or any(
-            not isinstance(settings.get(flag, False), bool) for flag in ("umbrella", "generated")
-        )
-    ):
-        raise ValueError(f"Invalid Cargo package.metadata.c-bindings in {ffi}")
-    return package["name"], settings
-
-
 def _selected_packages(root, product, *, generated_only=False):
     root, products = product_options(root, required=not generated_only)
     if not products:
@@ -45,7 +32,7 @@ def _selected_packages(root, product, *, generated_only=False):
     selected = [select_product(products, product)] if product is not None else products.values()
     packages = []
     for options in selected:
-        ffi = root / options.get("ffi", "crates/ffi")
+        ffi = root / options.get("ffi", DEFAULT_FFI)
         package, settings = _package(ffi)
         if not generated_only or settings.get("generated", False):
             packages.append((ffi, package, settings, options["symbol_prefix"]))
@@ -141,11 +128,7 @@ def _render(root, packages, executable=None, env=None):
             _render_header, executable, process=process, dependency_metadata=dependency_metadata
         )
         for ffi, package, settings, prefix in packages:
-            module = settings.get("module")
-            if not isinstance(module, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", module):
-                raise ValueError(
-                    f"Declare a Swift module name in {ffi}/Cargo.toml package.metadata.c-bindings"
-                )
+            module = macos_module(ffi, settings)
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix) or not prefix.removesuffix("_"):
                 raise ValueError(f"Invalid C symbol prefix: {prefix}")
             module_map = ffi / "module.modulemap"

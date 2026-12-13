@@ -2,7 +2,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sdk_tooling import c_headers, native_plan
+from filesystem_fixtures import symlink_or_skip
+
+from sdk_tooling import c_headers, manifest, native_plan
 from sdk_tooling.xcframework import xcframework, xcframeworks
 
 
@@ -96,3 +98,86 @@ receipt = "{receipt}"
         self.assertIn("sdk-tooling.toml#native", beta._source_hashes([]))
         with self.assertRaisesRegex(ValueError, "minimum macOS"):
             xcframeworks(self.root)
+
+    def write_snapshot_metadata(self):
+        self.write_specs("beta.json")
+        (self.root / "Cargo.toml").write_text(
+            '[workspace.dependencies]\nrenamed = { package = "core", path = "crates/core" }\n'
+        )
+        core = self.root / "crates/core"
+        core.mkdir()
+        (core / "Cargo.toml").write_text('[package]\nname = "core"\n[lib]\npath = "core.rs"\n')
+        (core / "core.rs").touch()
+        for crate, dependency in (("alpha", "workspace = true"), ("beta", 'path = "../core"')):
+            ffi = self.root / "crates" / crate
+            (ffi / "src").mkdir()
+            (ffi / "src/lib.rs").touch()
+            cargo = ffi / "Cargo.toml"
+            with cargo.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    f'[package.metadata.c-bindings]\nmodule = "C{crate}"\ngenerated = true\n'
+                    f"[dependencies]\nrenamed = {{ {dependency} }}\n"
+                    'optional = { path = "../absent", optional = true }\n'
+                    "[target.'cfg(windows)'.dependencies]\n"
+                    'windows = { path = "../windows" }\n'
+                )
+
+    def test_snapshot_uses_only_committed_declarations_and_crate_sources(self):
+        self.write_snapshot_metadata()
+        for name in ("alpha", "beta"):
+            (self.root / f"crates/{name}/module.modulemap").unlink()
+        products = manifest.macos_artifacts(self.root)
+        self.assertEqual(
+            [(p.module, p.bundle, p.receipt, p.ffi, p.source_paths) for p in products],
+            [
+                (
+                    f"C{name}",
+                    f"C{name}.xcframework",
+                    f"{name}.json",
+                    f"crates/{name}",
+                    (f"crates/{name}/src/lib.rs", "crates/core/core.rs"),
+                )
+                for name in ("alpha", "beta")
+            ],
+        )
+        self.assertFalse((self.root / "Artifacts").exists())
+        self.assertFalse((self.root / ".git").exists())
+
+    def test_snapshot_rejects_unavailable_or_linked_cargo_manifest(self):
+        self.write_snapshot_metadata()
+        cargo = self.root / "crates/alpha/Cargo.toml"
+        sibling = cargo.with_name("saved.toml")
+        cargo.rename(sibling)
+        with self.assertRaisesRegex(ValueError, "Expected an ordinary Cargo.toml"):
+            manifest.macos_artifacts(self.root)
+        symlink_or_skip(self, cargo, sibling)
+        with self.assertRaisesRegex(ValueError, "Expected an ordinary Cargo.toml"):
+            manifest.macos_artifacts(self.root)
+
+    def test_snapshot_rejects_case_aliases_and_unsafe_paths(self):
+        self.write_snapshot_metadata()
+        self.write_specs("ALPHA.json")
+        with self.assertRaisesRegex(ValueError, "distinct receipt"):
+            manifest.macos_artifacts(self.root)
+        self.write_specs("C:beta.json")
+        with self.assertRaisesRegex(ValueError, "receipt filename"):
+            manifest.macos_artifacts(self.root)
+        self.write_specs("beta.json")
+        cargo = self.root / "crates/beta/Cargo.toml"
+        source = cargo.read_text()
+        cargo.write_text(source.replace('"Cbeta"', '"CALPHA"'))
+        with self.assertRaisesRegex(ValueError, "distinct module"):
+            manifest.macos_artifacts(self.root)
+        cargo.write_text(source.replace('"Cbeta"', '"invalid/module"'))
+        with self.assertRaisesRegex(ValueError, "Declare a Swift module name"):
+            manifest.macos_artifacts(self.root)
+        cargo.write_text(source.replace('"../core"', '"../../../outside"'))
+        with self.assertRaisesRegex(ValueError, "Cargo source must be inside the SDK"):
+            manifest.macos_artifacts(self.root)
+
+    def test_producer_rejects_stale_generated_module_names(self):
+        self.write_snapshot_metadata()
+        cargo = self.root / "crates/beta/Cargo.toml"
+        cargo.write_text(cargo.read_text().replace('"Cbeta"', '"CNew"'))
+        with self.assertRaisesRegex(ValueError, "generated XCFramework module map differs"):
+            xcframework(self.root, "beta")

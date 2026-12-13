@@ -23,8 +23,17 @@ from .artifacts import (
 from .cargo import build_script_targets
 from .cargo_build import compile_units, verify_units
 from .ffi import DARWIN_TARGETS, FfiProduct, tool_input_hashes
-from .manifest import MANIFEST
-from .native_plan import product_options, sdk_relative_path, select_product
+from .manifest import (
+    DEFAULT_FFI,
+    DEFAULT_RECEIPT,
+    MANIFEST,
+    c_binding_settings,
+    macos_module,
+    product_options,
+    receipt_filename,
+    sdk_relative_path,
+)
+from .native_plan import select_product
 
 DEP_INFO_PARSER = Path("crates/rustc-dep-info/src/main.rs")
 
@@ -67,11 +76,11 @@ class XcframeworkBuilder(FfiProduct):
     def __init__(
         self,
         root,
-        ffi="crates/ffi",
+        ffi=DEFAULT_FFI,
         *,
         symbol_prefix,
         minimum_macos,
-        receipt="native-build.json",
+        receipt=DEFAULT_RECEIPT,
         target_directory="target/native",
         notice_packages=None,
         notice_directory="ThirdParty",
@@ -85,7 +94,13 @@ class XcframeworkBuilder(FfiProduct):
             notice_directory=notice_directory,
             specification=specification,
         )
-        self.module = re.search(r"\bmodule\s+(\w+)", self.module_map.read_text())[1]
+        module_map = re.search(r"\bmodule\s+(\w+)", self.module_map.read_text())
+        if module_map is None:
+            raise ValueError("The XCFramework module map must declare its module name")
+        self.module = module_map[1]
+        bindings = c_binding_settings(self.ffi, self.manifest["package"])
+        if bindings.get("generated", False) and self.module != macos_module(self.ffi, bindings):
+            raise ValueError("The generated XCFramework module map differs from Cargo metadata")
         settings = self.manifest["package"].get("metadata", {}).get("xcframework", {})
         if not isinstance(settings, dict) or settings.keys() != {"bundle-identifier"}:
             raise ValueError("Declare bundle-identifier under Cargo package.metadata.xcframework")
@@ -98,15 +113,9 @@ class XcframeworkBuilder(FfiProduct):
             )
         if not isinstance(minimum_macos, str) or not re.fullmatch(r"\d+\.\d+", minimum_macos):
             raise ValueError("The minimum macOS version must have major.minor form")
-        if (
-            not isinstance(receipt, str)
-            or Path(receipt).name != receipt
-            or not receipt.endswith(".json")
-        ):
-            raise ValueError("A receipt filename is required")
         self.minimum_macos = minimum_macos
         self.artifact = self.root / "Artifacts" / (self.module + ".xcframework")
-        self.receipt = self.root / "Artifacts" / receipt
+        self.receipt = self.root / "Artifacts" / receipt_filename(receipt)
         self.targets = DARWIN_TARGETS
         if not isinstance(target_directory, str):
             raise ValueError("Native target_directory must be a nonempty string")
@@ -535,9 +544,10 @@ def xcframeworks(root=None, *, product=None):
     if any("minimum_macos" not in options for options in products.values()):
         raise ValueError("XCFramework artifacts require a minimum macOS version")
     builders = {name: XcframeworkBuilder(root, **options) for name, options in products.items()}
-    for key in ("module", "receipt"):
-        if len({getattr(product, key) for product in builders.values()}) != len(builders):
-            raise ValueError(f"Native artifacts must have distinct {key} values")
+    if len({product.module.casefold() for product in builders.values()}) != len(builders):
+        raise ValueError("Native artifacts must have distinct module values")
+    if len({product.receipt.name.casefold() for product in builders.values()}) != len(builders):
+        raise ValueError("Native artifacts must have distinct receipt values")
     if len({product.bundle_identifier.casefold() for product in builders.values()}) != len(
         builders
     ):

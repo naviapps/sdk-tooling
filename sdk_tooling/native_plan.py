@@ -1,67 +1,8 @@
 """Read an SDK's native build declaration and select its Rust C ABI products."""
 
-import re
-from pathlib import Path
-
-from .artifacts import canonical_relative
 from .ffi import FfiProduct
-from .manifest import MANIFEST, read_section
-
-_FFI_OPTIONS = {
-    "ffi",
-    "symbol_prefix",
-    "notice_packages",
-    "notice_directory",
-}
-_PLATFORM_OPTIONS = {"minimum_macos", "receipt", "target_directory"}
-
-
-def sdk_relative_path(root, path, label):
-    relative = canonical_relative(path)
-    if relative is None or not (root / relative).resolve().is_relative_to(root):
-        raise ValueError(f"Native {label} must be a canonical path inside the SDK")
-    return path
-
-
-def product_options(root=None, *, required=True):
-    root = Path(root or Path.cwd()).resolve(strict=True)
-    config = read_section(root, "native", required=required)
-    if config is None:
-        return root, {}
-    if set(config) != {"artifacts"} or not isinstance(config["artifacts"], list):
-        raise ValueError(f"Declare [[native.artifacts]] in {MANIFEST}")
-    products = {}
-    for artifact in config["artifacts"]:
-        if not isinstance(artifact, dict) or set(artifact) - (
-            _FFI_OPTIONS | _PLATFORM_OPTIONS | {"id"}
-        ):
-            raise ValueError("Unknown native artifact setting")
-        name = artifact.get("id")
-        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", name):
-            raise ValueError("Native artifact IDs must be lowercase names")
-        if name in products:
-            raise ValueError("Duplicate native artifact ID: " + name)
-        options = {key: value for key, value in artifact.items() if key != "id"}
-        if "symbol_prefix" not in options:
-            raise ValueError("Native artifacts require a C symbol prefix")
-        for key in options.keys() & _FFI_OPTIONS:
-            value = options[key]
-            if key == "notice_packages":
-                if (
-                    not isinstance(value, list)
-                    or not value
-                    or any(not isinstance(package, str) or not package for package in value)
-                    or len(set(value)) != len(value)
-                ):
-                    raise ValueError("Native notice packages must be distinct Cargo package names")
-            elif not isinstance(value, str) or not value:
-                raise ValueError(f"Native {key} must be a nonempty string")
-            elif key in {"ffi", "notice_directory"}:
-                sdk_relative_path(root, value, key)
-        products[name] = options
-    if not products:
-        raise ValueError("Declare at least one native artifact")
-    return root, products
+from .manifest import FFI_OPTIONS, product_options
+from .manifest import sdk_relative_path as sdk_relative_path
 
 
 def select_product(products, kind):
@@ -77,4 +18,4 @@ def select_product(products, kind):
 def ffi_product(root=None, kind=None, *, factory=FfiProduct):
     root, products = product_options(root)
     options = select_product(products, kind)
-    return factory(root, **{key: value for key, value in options.items() if key in _FFI_OPTIONS})
+    return factory(root, **{key: value for key, value in options.items() if key in FFI_OPTIONS})

@@ -269,7 +269,9 @@ output. Use `--product <id>` for one declaration. Multi-product SDKs also declar
 their FFI paths, receipt filenames and shared retained notice inputs.
 
 SDK-owned native specifications describe the shared `ffi.FfiProduct`.
-Cargo manifests and module maps supply package, library and module names.
+Cargo manifests supply package and library names. For generated bindings,
+`package.metadata.c-bindings.module` supplies the framework's module name.
+Checked-in module maps continue to supply the name for handwritten bindings.
 `xcframework.XcframeworkBuilder` uses the declaration to build the macOS
 artifact. The SDK selects its C symbol prefix, minimum macOS version and
 component receipt. Set the framework's [bundle identifier] in the FFI crate's
@@ -314,6 +316,12 @@ Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
 SHA-256 digests of regular files and literal in-bundle symlinks. It checks the
 same member paths and modes as the ZIP writer. The caller owns its input
 provenance, receipt and final publication.
+
+Use `macos_artifacts(root)` from the standalone `sdk_tooling/manifest.py`
+to locate frameworks and receipts in a captured checkout with explicit Cargo
+module declarations. It reads the committed SDK and Cargo manifests without
+invoking Git, Cargo, or Xcode. Its required source paths include the FFI crate's
+library and direct, unconditional local library dependencies.
 
 See [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
 
