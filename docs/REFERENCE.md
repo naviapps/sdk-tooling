@@ -124,9 +124,12 @@ selects the checks and configures GitHub-hosted runners. The Markdown check uses
 the policy at its own workflow commit when no checkout override is present.
 Rebuild retained native artifacts when their recorded Tooling inputs change.
 
-The default runs the same Swift tests and standalone consumer on macOS 26
-and 27. The source job runs the SDK's `make check-source` on macOS 27.
-Use `source-macos` to select macOS 26 for that job.
+The default runs the same Swift tests and standalone consumer on macOS 26 and
+27. The workflow runs `make check-source` on macOS 27, or macOS 26 when selected
+by `source-macos`. Rust SDKs can run that target with Cargo alone.
+With `prepare-native: true`, provide `make check-bindings` for the SDK's native
+source checks and lint. On the source runner it runs alongside `check-source`.
+Make runs the selected targets together so they share native prerequisites.
 
 Set `windows` to `rust` to run x64 workspace tests. Use `platform` to select
 `all`, `macos`, or `windows`.
@@ -241,9 +244,9 @@ Rust targets and fetching locked dependencies. The hosted workflow verifies and
 reuses a matching build for the standalone Swift check and archive. For SDK
 commits with tracked frameworks, it runs the SDK-owned distribution checks
 against the pristine checkout before rebuilding for the archive.
-Set `prepare-native: true` in the SDK source workflow and provide a
-`make prepare-native` target so both Swift toolchains build the local framework
-before resolving the package.
+Set `prepare-native: true` in the SDK source workflow. Provide
+`make prepare-native` to generate the local framework and declare it as a
+prerequisite of Swift and C checks that use the framework.
 
 The Windows plan can retain SDK-owned evidence in `VM_RUNNER_ARTIFACTS_DIR`.
 Download the Windows evidence from the successful run with

@@ -43,7 +43,6 @@ jobs:
           sw_vers
           xcodebuild -version
       - name: Install SDK tools
-        id: tools
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: "2026.11.14"
@@ -52,27 +51,28 @@ jobs:
           cache_key: "{{default}}-${{ matrix.macos }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('rust-toolchain.toml') }}"
           install_args: ${{ !inputs.prepare-native && matrix.macos != inputs.source-macos && 'uv python' || '' }}
           add_shims_to_path: false
-      - name: Prepare local native framework
-        if: inputs.prepare-native
-        id: native
-        run: |
-          mise exec -- rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          mise exec -- cargo fetch --locked
-          mise exec -- make prepare-native
-      - name: Test Swift SDK
-        if: inputs.swift
-        run: make test
-      - name: Test standalone Swift consumer
-        if: inputs.swift
-        env:
-          MISE_AUTO_INSTALL: "false"
-        run: mise exec -- make test-consumer
-      - name: Check SDK source
-        if: ${{ !cancelled() && steps.tools.outcome == 'success' && (!inputs.prepare-native || steps.native.outcome == 'success') && matrix.macos == inputs.source-macos }}
+      - name: Check SDK source and bindings
         env:
           PREPARE_NATIVE: ${{ inputs.prepare-native }}
+          CHECK_SOURCE: ${{ matrix.macos == inputs.source-macos }}
+          CHECK_SWIFT: ${{ inputs.swift }}
+          MISE_AUTO_INSTALL: "0"
         run: |
-          if [ "$PREPARE_NATIVE" = false ] && [ -f Cargo.toml ]; then
+          targets=()
+          if [ "$CHECK_SOURCE" = true ]; then
+            targets+=(check-source)
+          fi
+          if [ "$PREPARE_NATIVE" = true ]; then
+            mise exec -- rustup target add aarch64-apple-darwin x86_64-apple-darwin
+            targets+=(prepare-native)
+          fi
+          if [[ -f Cargo.toml && ( "$PREPARE_NATIVE" == true || "$CHECK_SOURCE" == true ) ]]; then
             mise exec -- cargo fetch --locked
           fi
-          mise exec -- make check-source
+          if [ "$CHECK_SWIFT" = true ]; then
+            targets+=(test test-consumer)
+          fi
+          if [[ "$CHECK_SOURCE" == true && "$PREPARE_NATIVE" == true ]]; then
+            targets+=(check-bindings)
+          fi
+          mise exec -- make -k "${targets[@]}"
