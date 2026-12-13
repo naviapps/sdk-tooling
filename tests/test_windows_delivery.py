@@ -1,10 +1,12 @@
+import json
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from sdk_tooling import artifacts, windows_delivery
 
@@ -145,3 +147,236 @@ def native_export_fixture(root):
     (built / "Other" / "notice.txt").write_bytes(b"license fixture")
     (built / "native-build.json").write_bytes(b'{"schema":2}\r\n')
     return built, root / "accepted outputs", artifacts.hashes(artifacts.files(built), built)
+
+
+class WindowsAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.source = "a" * 40
+        self.fingerprint = "b" * 64
+        self.output = self.root / ".native-build"
+        self.evidence = self.root / "accepted"
+        self.tools = self.root / "msvc"
+        self.env = {
+            "VM_RUNNER_SOURCE_COMMIT": self.source,
+            "VM_RUNNER_SOURCE_FINGERPRINT": self.fingerprint,
+            "VM_RUNNER_ARTIFACTS_DIR": str(self.evidence),
+            "GITHUB_SHA": self.source,
+            "GITHUB_RUN_ID": "42",
+            "GITHUB_RUN_ATTEMPT": "3",
+        }
+        self.c_fixture = self.root / "abi.c"
+        self.c_fixture.write_bytes(b"fixture source")
+        self.built = self.output / "windows" / windows_delivery.RID
+        self.built.mkdir(parents=True)
+        self.dll = self.built / "fixture.dll"
+        self.imports = self.built / "fixture.dll.lib"
+        self.dll.write_bytes(b"accepted DLL")
+        self.imports.write_bytes(b"accepted import lib")
+        self.native_receipt = {
+            "toolchain": {
+                "backend": "msvc",
+                "host": "aarch64-pc-windows-msvc",
+                "target": windows_delivery.TARGET,
+            },
+            "exports": ["fixture_abi_version"],
+            "outputs": artifacts.hashes((self.dll, self.imports), self.built),
+        }
+        self.native_record = self.built / "native-build.json"
+        artifacts.write_json(self.native_record, self.native_receipt)
+        self.windows = stack.enter_context(
+            patch.multiple(
+                windows_delivery.windows,
+                verify_artifact=DEFAULT,
+                native_msvc_environment=DEFAULT,
+                host_architecture=DEFAULT,
+                build_library=DEFAULT,
+                require_pe_machine=DEFAULT,
+            )
+        )
+        self.windows["verify_artifact"].return_value = self.built, self.native_receipt
+        self.windows["native_msvc_environment"].return_value = self.env, self.tools
+        self.windows["host_architecture"].return_value = "arm64"
+        self.windows["build_library"].return_value = self.built
+        self.native = SimpleNamespace(library="fixture", ffi=self.root / "ffi")
+        stack.enter_context(patch.object(windows_delivery, "ffi_product", return_value=self.native))
+        self.headers = stack.enter_context(
+            patch.object(windows_delivery.c_headers, "prepare_generated")
+        )
+        self.support = stack.enter_context(
+            patch.object(windows_delivery, "support_inputs", return_value={"SDK": "unchanged"})
+        )
+        self.command = stack.enter_context(patch.object(windows_delivery, "subprocess")).run
+        self.compile_c = stack.enter_context(patch.object(windows_delivery.c_compiler, "compile_c"))
+
+    def accept(self, **kwargs):
+        return windows_delivery.accept_x64(
+            self.root, **({"c_fixture": self.c_fixture.name} | kwargs)
+        )
+
+    def test_accepts_workspace_c_and_sdk_fixture_with_exact_evidence(self):
+        def sdk_fixture(candidate, run):
+            self.assertEqual((candidate / self.dll.name).read_bytes(), self.dll.read_bytes())
+            self.assertEqual(
+                (candidate / self.imports.name).read_bytes(), self.imports.read_bytes()
+            )
+            run("owned-fixture", candidate)
+            return {"desktopFixture": {"result": "passed"}}
+
+        host = self.accept(receipt_name="fixture-windows.json", sdk_fixture=sdk_fixture)
+
+        self.assertEqual(host, "arm64")
+        self.windows["native_msvc_environment"].assert_called_once_with(
+            "arm64", target_architecture="x64"
+        )
+        self.headers.assert_called_once_with(self.root, env=self.env)
+        self.windows["build_library"].assert_called_once_with(
+            self.native, self.env, self.tools, "x64", native_host="arm64"
+        )
+        self.assertEqual(self.env["RUSTUP_AUTO_INSTALL"], "0")
+        candidate = self.compile_c.call_args.kwargs["cwd"]
+        self.compile_c.assert_called_once_with(
+            self.c_fixture,
+            compiler=[self.tools / "cl.exe"],
+            output=candidate / "abi.exe",
+            libraries=[candidate / self.imports.name],
+            include_dirs=[self.native.ffi / "include"],
+            style="msvc",
+            standard="c17",
+            env=self.env,
+            cwd=candidate,
+        )
+        self.assertEqual(
+            [call.args for call in self.windows["require_pe_machine"].call_args_list],
+            [(candidate / self.dll.name, "x64"), (candidate / "abi.exe", "x64")],
+        )
+        workspace = ("--workspace", "--target", windows_delivery.TARGET, "--locked", "--offline")
+        self.assertEqual(
+            [call.args[0] for call in self.command.call_args_list],
+            [
+                windows_delivery.locked_fetch_args(),
+                ("cargo", "clippy", *workspace, "--all-targets", "--", "-D", "warnings"),
+                ("cargo", "test", *workspace),
+                (candidate / "abi.exe",),
+                ("owned-fixture", candidate),
+            ],
+        )
+        self.assertEqual(self.command.call_args_list[-2].kwargs["cwd"], candidate)
+        self.assertEqual(self.command.call_args_list[-1].kwargs["cwd"], self.root)
+        self.assertFalse(candidate.exists())
+        record = json.loads((self.evidence / "fixture-windows.json").read_text())
+        self.assertEqual(
+            record,
+            {
+                "source": self.source,
+                "workspaceFingerprint": self.fingerprint,
+                "target": windows_delivery.TARGET,
+                "runtime": windows_delivery.RID,
+                "hostArchitecture": host,
+                "supportInputs": {"SDK": "unchanged"},
+                "os": windows_delivery.platform.platform(),
+                "exports": self.native_receipt["exports"],
+                "run": "42",
+                "attempt": "3",
+                "nativeBuildSha256": artifacts.file_sha256(self.native_record),
+                "dllSha256": artifacts.file_sha256(self.dll),
+                "desktopFixture": {"result": "passed"},
+            },
+        )
+        exported = self.evidence / "sdk-windows" / windows_delivery.RID
+        self.assertEqual(
+            artifacts.hashes(artifacts.files(exported), exported),
+            artifacts.hashes(artifacts.files(self.built), self.built),
+        )
+
+    def test_build_only_skips_the_runtime_gate_and_evidence(self):
+        del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]
+        self.assertEqual(self.accept(c_fixture=None, build_only=True), "arm64")
+        self.windows["build_library"].assert_called_once()
+        self.windows["verify_artifact"].assert_not_called()
+        self.compile_c.assert_not_called()
+        self.command.assert_called_once()
+        self.assertFalse(self.evidence.exists())
+
+    def test_c_only_can_leave_workspace_checks_and_publication_to_the_caller(self):
+        self.accept(workspace_checks=False, c_standard="c11")
+        self.assertEqual(self.compile_c.call_args.kwargs["standard"], "c11")
+        self.assertEqual(len(self.command.call_args_list), 2)
+        self.assertEqual(
+            self.command.call_args_list[0].args[0], windows_delivery.locked_fetch_args()
+        )
+        self.assertFalse(self.evidence.exists())
+
+    def test_capture_requires_fingerprint_by_default_and_checks_captured_run_commit(self):
+        del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]
+        with self.assertRaisesRegex(ValueError, "workspace SHA-256"):
+            self.accept()
+        self.windows["build_library"].assert_not_called()
+        with patch.dict(self.env, GITHUB_SHA="c" * 40):
+            with self.assertRaisesRegex(ValueError, "differs from the Actions revision"):
+                self.accept(require_fingerprint=False)
+        self.windows["build_library"].assert_not_called()
+        self.accept(require_fingerprint=False, receipt_name="fixture-windows.json")
+        record = json.loads((self.evidence / "fixture-windows.json").read_text())
+        self.assertIsNone(record["workspaceFingerprint"])
+
+    def test_rejects_staged_dll_mutation_before_sdk_fixture(self):
+        def change_dll(command, *, cwd, **kwargs):
+            if isinstance(command[0], Path):
+                (cwd / self.dll.name).write_bytes(b"changed")
+
+        self.command.side_effect = change_dll
+        with self.assertRaisesRegex(ValueError, "Staged Windows files changed"):
+            self.accept(receipt_name="fixture-windows.json", sdk_fixture=self.never_run)
+        self.assertFalse(self.evidence.exists())
+
+    def test_rechecks_staged_import_library_after_sdk_fixture(self):
+        def change_imports(candidate, run):
+            (candidate / self.imports.name).write_bytes(b"changed")
+            return {}
+
+        with self.assertRaisesRegex(ValueError, "Staged Windows files changed"):
+            self.accept(receipt_name="fixture-windows.json", sdk_fixture=change_imports)
+        self.assertFalse(self.evidence.exists())
+
+    def test_rejects_raw_native_receipt_mutation_even_without_export(self):
+        def change_receipt(candidate, run):
+            with self.native_record.open("ab") as output:
+                output.write(b"\n")
+            return {}
+
+        with self.assertRaisesRegex(ValueError, "Windows native build changed"):
+            self.accept(sdk_fixture=change_receipt)
+        self.assertFalse(self.evidence.exists())
+
+    def test_rechecks_source_and_c_input_after_sdk_fixture(self):
+        for changed in ("source", "support", "C fixture"):
+            with self.subTest(changed=changed):
+                self.env["VM_RUNNER_SOURCE_FINGERPRINT"] = self.fingerprint
+                self.support.return_value = {"SDK": "unchanged"}
+                self.c_fixture.write_bytes(b"fixture source")
+
+                def change_inputs(candidate, run):
+                    if changed == "source":
+                        self.env["VM_RUNNER_SOURCE_FINGERPRINT"] = "c" * 64
+                    elif changed == "support":
+                        self.support.return_value = {"SDK": "changed"}
+                    else:
+                        self.c_fixture.write_bytes(b"changed")
+                    return {}
+
+                with self.assertRaisesRegex(ValueError, "SDK inputs changed"):
+                    self.accept(receipt_name="fixture-windows.json", sdk_fixture=change_inputs)
+                self.assertFalse(self.evidence.exists())
+
+    def test_sdk_fixture_cannot_replace_common_receipt_fields(self):
+        with self.assertRaisesRegex(ValueError, "distinct extra receipt fields"):
+            self.accept(
+                receipt_name="fixture-windows.json",
+                sdk_fixture=lambda candidate, run: {"source": "wrong"},
+            )
+        self.assertFalse(self.evidence.exists())
+
+    def never_run(self, *args):
+        self.fail("SDK fixture ran before the C result was verified")

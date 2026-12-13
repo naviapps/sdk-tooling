@@ -496,9 +496,17 @@ source/tool policy; the caller supplies `inspect` for PE inspection and
 SDKs still own native input/rendering fixtures. See
 [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
 
-For x64 drivers, `windows_delivery.locked_fetch_args` selects locked dependencies,
-`stage_verified_library` stages the DLL and MSVC import library, and
-`export_native` copies the verified inventory to an evidence directory.
+For single-library x64 SDKs, `windows_delivery.accept_x64` builds with native
+MSVC, runs the Rust workspace checks, and compiles and runs an independent C
+fixture against a staged DLL and import library. The SDK passes its fixture
+path and may provide a callback for desktop checks and extra receipt fields.
+The helper verifies the inputs and artifact bytes around those checks. A named
+receipt enables evidence export. SDKs can select build-only mode or run the
+workspace checks in a separate step.
+
+Custom x64 drivers can use `windows_delivery.locked_fetch_args` to select locked
+dependencies, `stage_verified_library` to stage the DLL and MSVC import library,
+and `export_native` to copy the verified inventory to an evidence directory.
 
 When an SDK builds a native package for a pinned dependency, pass the trusted
 HTTPS repository URL and full lowercase Git commit SHA from the dependency's
