@@ -116,12 +116,14 @@ Clippy and workspace tests run in the SDK's acceptance gates.
 ## Shared source workflow
 
 Reference `.github/workflows/check-sdk.yml` by its full SDK Tooling commit SHA.
-Use the same commit for `[tooling].revision` in `sdk-tooling.toml` to select a
-matching CLI and formatting policy. GitHub requires a literal workflow
-reference, so update it with the Tooling pin.
-The SDK owns triggers, Make targets and acceptance fixtures. The called workflow
-selects the checks and configures GitHub-hosted runners. The Markdown check uses
-the policy at its own workflow commit when no checkout override is present.
+For native SDKs, update that reference and the producer CLI pin in
+`sdk-tooling.toml` independently. The SDK owns triggers, Make targets and
+acceptance fixtures. The called workflow selects the checks and configures
+GitHub-hosted runners.
+With `prepare-native: true`, the SDK's `check-bindings` runs lint with the
+producer's Markdown policy and the documentation job checks links.
+The default documentation job also checks formatting, using the policy at its
+own workflow commit when the checkout has no override.
 Rebuild retained native artifacts when their recorded Tooling inputs change.
 
 The default runs the same Swift tests and standalone consumer on macOS 26 and
@@ -678,9 +680,10 @@ with `sdk-tooling python SCRIPT` or modules with `sdk-tooling python -m MODULE`.
 
 ### Contributor workflows
 
-The shared source workflow runs [Markdown formatting and local link checks](../.github/workflows/check-docs.yml)
-alongside source checks on pushes and pull requests. A manual run uses its selected
-platform checks.
+The shared source workflow runs [local documentation link checks](../.github/workflows/check-docs.yml)
+alongside source checks on pushes and pull requests. For native SDKs, the
+source runner checks Markdown formatting in `check-bindings`. A manual run
+uses its selected platform checks.
 Use a distinct concurrency group for each push so each pushed revision completes
 its checks. Pull request runs can supersede each other.
 
