@@ -1,5 +1,8 @@
 """Verify SDK declarations and their checkout ownership."""
 
+import ast
+import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +13,27 @@ from sdk_tooling.manifest import MANIFEST, read_section
 class ManifestTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_native_catalog_sources_are_standalone(self):
+        repository = Path(__file__).resolve().parents[1]
+        catalog = json.loads((repository / "sdk_tooling/native-sources.json").read_bytes())
+        for role, relative in catalog.items():
+            with self.subTest(role=role):
+                path = repository / relative
+                self.assertEqual(path.resolve(strict=True), path)
+                source = path.read_bytes()
+                self.assertTrue(source)
+                if role == "windows-pe":
+                    self.assertEqual(path.suffix, ".rs")
+                    continue
+                self.assertEqual(path.suffix, ".py")
+                for node in ast.walk(ast.parse(source, filename=str(path))):
+                    if isinstance(node, ast.ImportFrom):
+                        self.assertEqual(node.level, 0)
+                        self.assertIn(node.module.split(".")[0], sys.stdlib_module_names)
+                    elif isinstance(node, ast.Import):
+                        for alias in node.names:
+                            self.assertIn(alias.name.split(".")[0], sys.stdlib_module_names)
 
     def test_missing_manifest_allows_only_optional_sections(self):
         self.assertIsNone(read_section(self.root, "checks", required=False))

@@ -315,14 +315,21 @@ notice selection and Rust runtime validation share the optional notice directory
 and reject parent paths or symlinked ancestors.
 
 Applications with product-owned receipts can use the standalone native helpers
-from a pinned SDK Tooling revision. `compile_darwin_slices` in
-`sdk_tooling/cargo_build.py` takes the selected Cargo package descriptors per
+from a pinned SDK Tooling revision. The [native source catalog](../sdk_tooling/native-sources.json)
+maps stable roles to source paths in that revision. Each Python source loads
+independently with the standard library. The `windows-pe` role supplies Rust
+source for the caller to compile. Consumers can select these files from a Git
+source archive and verify a SHA-256 over the selected contents before use.
+File moves update the catalog while the role names and their callable interfaces
+stay stable.
+
+`compile_darwin_slices` from the `cargo-build` role takes the selected Cargo package descriptors per
 target, library stem, install name, deployment version and build environment.
 It builds offline, admits the expected dylibs from Cargo's compiler-artifact
 messages and returns the library paths in target order and the recorded Cargo
 units per target. Callers provide their own dependency provenance and remaps.
 
-Use `sdk_tooling/c_abi.py` to render cbindgen output and module declarations,
+Use the `c-abi` role to render cbindgen output and module declarations,
 read ABI version macros, and derive exported function names from uncommented C
 declarations. The caller supplies the selected cbindgen executable and any
 locked Cargo metadata needed for dependency parsing.
@@ -330,7 +337,7 @@ locked Cargo metadata needed for dependency parsing.
 Pass the two dylib paths, relative header names and bytes, the module map and
 notice bytes to `create_xcframework`. It stages a versioned framework, checks the
 Mach-O slices and signs the bundle ad hoc before running Xcode's XCFramework
-packager. In the same `sdk_tooling/macos_framework.py` module, `verify_library`
+packager. In the same `macos-framework` role, `verify_library`
 checks the architecture, minimum OS, install name and
 public symbols. `verify_signature` checks the staged framework's signature.
 Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
@@ -338,7 +345,7 @@ SHA-256 digests of regular files and literal in-bundle symlinks. It checks the
 same member paths and modes as the ZIP writer. The caller owns its input
 provenance, receipt and final publication.
 
-Use `macos_artifacts(root)` from the standalone `sdk_tooling/manifest.py`
+Use `macos_artifacts(root)` from the `manifest` role
 to locate frameworks and receipts in a captured checkout with explicit Cargo
 module declarations. It reads the committed SDK and Cargo manifests without
 invoking Git, Cargo, or Xcode. Its required source paths include the FFI crate's
