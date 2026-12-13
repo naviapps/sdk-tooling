@@ -165,8 +165,8 @@ Keep only the platforms and operations the SDK supports. The host tables are
 from the SDK root. `sdk-tooling` uses the selected CLI. `python` runs a checkout-owned
 script or `-m` module with that CLI's interpreter and SDK Tooling available for import.
 On macOS and Linux, the plan passes the selected CLI in `SDK_TOOLING` when the
-environment leaves it unset. Make receives it directly or through wrapper tasks
-such as `mise run`. An explicit Make argument can override it.
+environment leaves it unset. Historical Make targets read this variable. An
+explicit Make argument can override it.
 `{temp}` expands to a fresh directory shared by the commands in one check.
 `{tooling}` expands to the selected CLI's package root.
 Accepted arguments retain leading and trailing spaces.
@@ -216,7 +216,8 @@ exact `[tasks.sdk-tooling]` pin in `mise.toml`.
 
 After host setup, the dispatcher compares the pinned CLI's plan with the plan
 it approved, then runs `distribution check --platform` for that host. macOS and Linux use
-the SDK's mise environment when configured and pass the pinned CLI to Make in `SDK_TOOLING`.
+the SDK's mise environment when configured. Historical Make targets receive the
+pinned CLI through `SDK_TOOLING`.
 
 When updating the SDK Tooling pin, remove `--driver-prepares-headers` from
 Windows commands. The selected SDK driver owns any header preparation.

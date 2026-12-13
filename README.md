@@ -85,10 +85,10 @@ After changing a workflow's action dependencies, regenerate its
 `actions.lock` with `gh actions-lock` and review the resolved commits.
 Run `gh actions-lock --verify` to check it.
 
-Run `make clean` in an SDK checkout to remove the local build outputs listed
-in its Makefile. In this tooling checkout, use `mise run clean`. Finish local
-builds and tests before cleaning. The cleaner preserves native build recovery
-directories and acquires native publisher locks before removing output.
+Use `mise run clean` in this tooling checkout. For an SDK checkout, follow its
+contributor guide for local build outputs. Finish local builds and tests before
+cleaning. The cleaner preserves native build recovery directories and acquires
+native publisher locks before removing output.
 
 ## SDK distribution
 
@@ -128,10 +128,8 @@ mise install
 Adjust `DEVELOPER_DIR` for your installation. Formatting and compilation use the
 same Xcode. For Rust SDKs, follow that SDK's instructions to fetch the locked
 Cargo dependencies before running its offline checks.
-Run `mise exec -- make check` to keep the selected tools on `PATH` for Make and
-its external consumers.
-The SDK's `make check` uses the pinned shared CLI for quality and standalone
-consumer checks. Use the SDK's language test commands for a focused test run.
+Run `mise run check` for the SDK's default checks. Its contributor guide lists
+standalone consumer checks and focused language test commands.
 The [shared source workflow][shared source workflow] runs the
 same source and consumer checks on GitHub-hosted runners.
 
