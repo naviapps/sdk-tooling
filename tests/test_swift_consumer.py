@@ -186,6 +186,19 @@ class SwiftConsumerTests(unittest.TestCase):
             self.assertIn("-strict-concurrency=complete", argv)
             self.assertNotIn("-warnings-as-errors", argv)
 
+    def test_selects_local_frameworks_only_from_declared_inputs(self):
+        key = "SDK_TOOLING_LOCAL_FRAMEWORKS"
+        os.environ[key] = "inherited"
+        self.check()
+        for _, options in self.calls:
+            self.assertEqual(options["env"][key], "1")
+
+        self.calls.clear()
+        self.inputs = tuple(name for name in self.inputs if name != "Artifacts")
+        self.check()
+        for _, options in self.calls:
+            self.assertNotIn(key, options["env"])
+
     def test_does_not_invent_a_core_foundation_home_override(self):
         os.environ.pop("CFFIXED_USER_HOME", None)
         self.check()

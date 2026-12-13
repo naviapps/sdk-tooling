@@ -157,6 +157,7 @@ def run_swift_consumer(
     if mirror_config is not None:
         mirror_config = Path(mirror_config).resolve(strict=True)
     verify_dependencies = verify_dependencies or git_config is not None or mirror_config is not None
+    inputs = tuple(inputs)
     executables = tuple(executables)
     if (
         not executables
@@ -205,6 +206,8 @@ def run_swift_consumer(
             )
             git_config = git_config or os.environ.get("GIT_CONFIG_GLOBAL")
         env = _swift_environment(work, git_config)
+        if "Artifacts" in inputs:
+            env["SDK_TOOLING_LOCAL_FRAMEWORKS"] = "1"
         if pinned and not configured_mirrors and git_config is None:
             stage_local_mirrors(root, pins, work, consumer / mirrors)
         scratch = work / "scratch"
