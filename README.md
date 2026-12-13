@@ -1,7 +1,8 @@
 # SDK tooling
 
 Developer tools for native SDK build, packaging and consumer verification.
-The CLI uses standard-library Python with Rust helpers for compiler provenance.
+The CLI uses standard-library Python. Rust helpers verify compiler provenance and
+Windows DLL metadata.
 Consumers can use the prepared SDK packages directly.
 
 ## Documentation

@@ -173,6 +173,7 @@ def support_inputs(root=None):
         ),
         _TOOLING_ROOT / "crates/cargo-consumer-identity/src/main.rs",
         _TOOLING_ROOT / "crates/rustc-dep-info/src/main.rs",
+        _TOOLING_ROOT / "crates/windows-pe/src/main.rs",
     ]
     inputs = {"@sdk-tooling/" + key: value for key, value in hashes(tooling, _TOOLING_ROOT).items()}
     declarations = [root / name for name in (MANIFEST, "mise.toml") if (root / name).is_file()]

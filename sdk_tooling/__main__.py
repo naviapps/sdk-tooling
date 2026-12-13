@@ -113,8 +113,8 @@ def main(argv=None):
     binding_checks.add_commands(commands)
     commands.add_parser(
         "windows",
-        help="Run an SDK-owned Windows x64 validation command",
-        usage="sdk-tooling windows SCRIPT [ARGS ...]",
+        help="Run declared Windows x64 acceptance or an SDK-owned fixture",
+        usage="sdk-tooling windows {accept | SCRIPT [ARGS ...]}",
     )
     commands.add_parser("python", help="Run an SDK-owned Python fixture or -m module")
     args = parser.parse_args(argv)

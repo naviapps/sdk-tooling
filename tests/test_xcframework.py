@@ -342,7 +342,7 @@ class NativeInputsTests(unittest.TestCase):
             list(dep_info_sources([], expected_sha256="0" * 64, cwd=self.root, env=os.environ))
         run.assert_not_called()
 
-    def test_windows_receipt_depends_on_shared_tooling_but_not_xcframework_tools(self):
+    def test_native_receipts_track_shared_and_platform_specific_tooling(self):
         tooling = self.root / "tooling"
         package = tooling / "sdk_tooling"
         package.mkdir(parents=True)
@@ -354,13 +354,17 @@ class NativeInputsTests(unittest.TestCase):
             "ffi.py",
             "manifest.py",
             "native_plan.py",
+            "rust_tools.py",
         }
         windows_sources = {"windows.py", "workspaces.py"}
-        for name in expected_shared | windows_sources | {"xcframework.py", "rust_tools.py"}:
+        for name in expected_shared | windows_sources | {"xcframework.py"}:
             (package / name).write_text(name, encoding="utf-8")
         parser = tooling / DEP_INFO_PARSER
         parser.parent.mkdir(parents=True)
         parser.write_text("parser", encoding="utf-8")
+        inspector = tooling / windows.PE_INSPECTOR
+        inspector.parent.mkdir(parents=True)
+        inspector.write_text("inspector", encoding="utf-8")
         product = ffi.FfiProduct(self.root, symbol_prefix="fixture_")
         destination = self.root / ".native-build/windows/win-x64"
         destination.mkdir(parents=True)
@@ -374,10 +378,13 @@ class NativeInputsTests(unittest.TestCase):
         ):
             windows_inputs = windows.tool_inputs()
             mac_inputs = self.builder.tool_inputs()
-            self.assertEqual(set(windows_inputs), expected_shared | windows_sources)
+            self.assertEqual(
+                set(windows_inputs),
+                expected_shared | windows_sources | {windows.PE_INSPECTOR.as_posix()},
+            )
             self.assertEqual(
                 set(mac_inputs),
-                expected_shared | {"xcframework.py", "rust_tools.py", DEP_INFO_PARSER.as_posix()},
+                expected_shared | {"xcframework.py", DEP_INFO_PARSER.as_posix()},
             )
             (destination / "native-build.json").write_text(
                 json.dumps(
@@ -402,10 +409,16 @@ class NativeInputsTests(unittest.TestCase):
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
             mac_inputs = self.builder.tool_inputs()
+            inspector.write_text("new PE inspector", encoding="utf-8")
+            self.assertEqual(self.builder.tool_inputs(), mac_inputs)
+            with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                windows.verify_artifact(product, "x64")
+            inspector.write_text("inspector", encoding="utf-8")
             (package / "rust_tools.py").write_text("new Rust compiler setup", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
-            self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
-            mac_inputs = self.builder.tool_inputs()
+            with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                windows.verify_artifact(product, "x64")
+            (package / "rust_tools.py").write_text("rust_tools.py", encoding="utf-8")
             (package / "workspaces.py").write_text("new cleanup tool", encoding="utf-8")
             self.assertEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):

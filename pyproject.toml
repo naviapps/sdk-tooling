@@ -28,3 +28,4 @@ include = ["/sdk_tooling", "/ci/run_sdk_tooling.py"]
 [tool.hatch.build.force-include]
 "crates/cargo-consumer-identity/src/main.rs" = "crates/cargo-consumer-identity/src/main.rs"
 "crates/rustc-dep-info/src/main.rs" = "crates/rustc-dep-info/src/main.rs"
+"crates/windows-pe/src/main.rs" = "crates/windows-pe/src/main.rs"

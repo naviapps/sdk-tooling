@@ -5,6 +5,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from . import artifacts, c_compiler, c_headers, vm_environment, windows
@@ -12,6 +13,7 @@ from .adapters import support_inputs
 from .distribution import ordinary_file
 from .ffi import NOTICE_TARGETS
 from .git_context import checkout_status
+from .manifest import read_section
 from .native_plan import ffi_product, sdk_relative_path
 from .workspaces import temporary_workspace
 
@@ -103,6 +105,46 @@ def _stage_c_headers(native, candidate, inputs):
     return staged
 
 
+def accept_manifest(root, *, env):
+    """Run independent C callers declared for the SDK's Windows x64 acceptance."""
+    checks = read_section(root, "checks")
+    settings = checks.get("windows")
+    keys = {"c_fixtures", "c_standard", "minimum_windows_build"}
+    if not isinstance(settings, dict) or settings.keys() - keys:
+        raise ValueError("Declare Windows acceptance under [checks.windows] in sdk-tooling.toml")
+    fixtures = settings.get("c_fixtures")
+    if fixtures is None:
+        bindings = checks.get("bindings")
+        fixtures = [bindings.get("abi_fixture")] if isinstance(bindings, dict) else []
+    if (
+        not isinstance(fixtures, list)
+        or not fixtures
+        or not all(isinstance(fixture, str) and fixture.strip() for fixture in fixtures)
+        or len(set(fixtures)) != len(fixtures)
+    ):
+        raise ValueError("Declare distinct Windows c_fixtures or reuse checks.bindings.abi_fixture")
+
+    standard = settings.get("c_standard", "c17")
+    if standard not in ("c11", "c17"):
+        raise ValueError("Select c11 or c17 for Windows acceptance")
+    if "minimum_windows_build" in settings:
+        build = settings["minimum_windows_build"]
+        if type(build) is not int or build <= 0:
+            raise ValueError("minimum_windows_build must be a positive integer")
+        if sys.platform != "win32" or sys.getwindowsversion().build < build:
+            raise ValueError(f"Windows build {build} or later is required for SDK acceptance")
+
+    fixture, *additional = fixtures
+    host = accept_x64(
+        root,
+        c_fixture=fixture,
+        additional_c_fixtures=tuple(additional),
+        c_standard=standard,
+        environment=env,
+    )
+    print(f"Windows x64 SDK acceptance passed on {host}.")
+
+
 def accept_x64(
     root,
     *,
@@ -118,6 +160,7 @@ def accept_x64(
     require_fingerprint=True,
     c_standard="c17",
     c_flags=(),
+    environment=None,
 ):
     """Build one SDK and run its Windows x64 acceptance on a native Windows host.
 
@@ -126,11 +169,12 @@ def accept_x64(
     source and working directory. configure_environment can set SDK build options.
     validate_dependencies can check locked sources after Cargo fetch.
     The SDK fixture receives the candidate and command runner and returns extra
-    receipt fields. Build-only mode ends before tests. Return the host architecture.
+    receipt fields. The launcher may supply its prepared environment.
+    Build-only mode ends before tests. Return the host architecture.
     """
     root = Path(root).resolve(strict=True)
     host = windows.host_architecture()
-    env, tools = windows.native_msvc_environment(host, target_architecture="x64")
+    env, tools = windows.native_msvc_environment(host, environment, target_architecture="x64")
     if configure_environment is not None:
         env = configure_environment(env)
     env["RUSTUP_AUTO_INSTALL"] = "0"

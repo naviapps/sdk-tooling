@@ -140,6 +140,77 @@ class WindowsDeliveryTests(unittest.TestCase):
                 git.assert_called_once()
 
 
+class ManifestAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.manifest = self.root / "sdk-tooling.toml"
+        self.accept = self.enterContext(
+            patch.object(windows_delivery, "accept_x64", return_value="x64")
+        )
+        self.env = {"PATH": "selected tool path"}
+
+    def test_uses_existing_bindings_fixture_and_configured_c_standard(self):
+        self.manifest.write_text(
+            '[checks.bindings]\nabi_fixture = "fixtures/abi.c"\n'
+            '[checks.windows]\nc_standard = "c11"\n',
+            encoding="utf-8",
+        )
+
+        windows_delivery.accept_manifest(self.root, env=self.env)
+
+        self.accept.assert_called_once_with(
+            self.root,
+            c_fixture="fixtures/abi.c",
+            additional_c_fixtures=(),
+            c_standard="c11",
+            environment=self.env,
+        )
+
+    def test_rejects_old_windows_and_runs_both_declared_fixtures_on_the_required_build(self):
+        self.manifest.write_text(
+            '[checks.windows]\nc_fixtures = ["abi.c", "consumer.c"]\n'
+            "minimum_windows_build = 26100\n",
+            encoding="utf-8",
+        )
+        with (
+            patch.object(windows_delivery.sys, "platform", "win32"),
+            patch.object(windows_delivery.sys, "getwindowsversion", create=True) as version,
+        ):
+            version.return_value = SimpleNamespace(build=26099)
+            with self.assertRaisesRegex(ValueError, "Windows build 26100 or later"):
+                windows_delivery.accept_manifest(self.root, env=self.env)
+            self.accept.assert_not_called()
+
+            version.return_value = SimpleNamespace(build=26100)
+            windows_delivery.accept_manifest(self.root, env=self.env)
+
+        self.accept.assert_called_once_with(
+            self.root,
+            c_fixture="abi.c",
+            additional_c_fixtures=("consumer.c",),
+            c_standard="c17",
+            environment=self.env,
+        )
+
+    def test_does_not_start_acceptance_for_invalid_manifest_settings(self):
+        for option in (
+            "unknown = true",
+            'c_standard = "c99"',
+            "minimum_windows_build = true",
+            "minimum_windows_build = 0",
+            'c_fixtures = ["abi.c", "abi.c"]',
+            'c_fixtures = ["abi.c", ""]',
+            'c_fixtures = ["abi.c", 3]',
+            "c_fixtures = []",
+        ):
+            with self.subTest(option=option):
+                self.manifest.write_text(f"[checks.windows]\n{option}\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    windows_delivery.accept_manifest(self.root, env=self.env)
+
+        self.accept.assert_not_called()
+
+
 def native_export_fixture(root):
     built = root / "built"
     (built / "Other").mkdir(parents=True)
@@ -240,7 +311,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
 
         self.assertEqual(host, "arm64")
         self.windows["native_msvc_environment"].assert_called_once_with(
-            "arm64", target_architecture="x64"
+            "arm64", None, target_architecture="x64"
         )
         self.headers.assert_called_once_with(self.root, env=self.env)
         self.windows["build_library"].assert_called_once_with(

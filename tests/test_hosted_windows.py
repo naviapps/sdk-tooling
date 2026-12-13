@@ -218,3 +218,33 @@ class HostedWindowsTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0], adapters.python_command(sdk, *command))
         self.assertEqual(run.call_args.kwargs["env"]["PATH"], str(binary.parent))
         self.assertNotIn("SDK_TOOLING_HOSTED_CBINDGEN_CACHE", run.call_args.kwargs["env"])
+
+    def test_manifest_acceptance_uses_the_same_pinned_hosted_environment(self):
+        root = self.root
+        (root / "mise.toml").write_text('[tools]\n"cargo:cbindgen" = "0.29.4"\n')
+        binary = root / "sdk-cbindgen/0.29.4/bin/cbindgen.exe"
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        env = {
+            "RUNNER_TEMP": str(root),
+            "SDK_TOOLING_HOSTED_CBINDGEN_CACHE": "true",
+            "NAVI_CI_ARTIFACTS": "stale",
+        }
+        with (
+            patch.object(Path, "cwd", return_value=root),
+            patch.dict(os.environ, env, clear=True),
+            patch.object(hosted_windows.c_headers, "has_generated_products", return_value=True),
+            patch.object(hosted_windows.windows_delivery, "accept_manifest") as accept,
+            patch.object(hosted_windows, "python_command") as python,
+        ):
+            main(["windows", "accept"])
+
+        python.assert_not_called()
+        accept.assert_called_once_with(
+            root,
+            env={
+                "RUNNER_TEMP": str(root),
+                "PATH": str(binary.parent),
+                "VM_RUNNER_ARTIFACTS_DIR": str(root / "sdk-acceptance"),
+            },
+        )

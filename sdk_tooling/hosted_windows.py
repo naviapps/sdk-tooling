@@ -5,9 +5,10 @@ import re
 import subprocess
 import sys
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
-from . import c_headers, vm_environment, windows
+from . import c_headers, vm_environment, windows, windows_delivery
 from .adapters import python_command
 from .quality import tool_pins
 from .workspaces import temporary_workspace
@@ -102,7 +103,16 @@ def run(sdk_root, command):
     if sys.platform != "win32":
         raise SystemExit("Windows SDK acceptance requires Windows.")
     if not command:
-        raise SystemExit("Specify the SDK-owned Windows acceptance command.")
+        raise SystemExit("Specify 'windows accept' or an SDK-owned Windows acceptance script.")
+
+    if command[0] == "accept":
+        if len(command) != 1:
+            raise SystemExit("'windows accept' reads options from sdk-tooling.toml.")
+        accept = partial(windows_delivery.accept_manifest, sdk_root)
+    else:
+        accept = partial(
+            subprocess.run, python_command(sdk_root, *command), cwd=sdk_root, check=True
+        )
 
     env = dict(os.environ)
     runner_temp = env.get("RUNNER_TEMP")
@@ -114,18 +124,17 @@ def run(sdk_root, command):
     # Pinned SDK fixtures can still consult this older artifact path.
     env.pop("NAVI_CI_ARTIFACTS", None)
     artifacts = None if hosted else vm_environment.artifacts_dir(env)
-    invocation = python_command(sdk_root, *command)
     workspace = nullcontext(temp) if hosted else temporary_workspace(None, prefix="sdk-windows-")
     with workspace as work:
         vm_environment.set_value(
             env, vm_environment.Variable.ARTIFACTS_DIR, artifacts or work / "sdk-acceptance"
         )
-        _run_acceptance(sdk_root, invocation, env, work, use_cache=hosted and cache_requested)
+        _run_acceptance(sdk_root, accept, env, work, use_cache=hosted and cache_requested)
 
 
-def _run_acceptance(sdk_root, invocation, env, temp, *, use_cache):
+def _run_acceptance(sdk_root, accept, env, temp, *, use_cache):
     if not c_headers.has_generated_products(sdk_root):
-        subprocess.run(invocation, cwd=sdk_root, env=env, check=True)
+        accept(env=env)
         return
 
     version = _cbindgen_pin(sdk_root)
@@ -141,4 +150,4 @@ def _run_acceptance(sdk_root, invocation, env, temp, *, use_cache):
         if not cbindgen.is_file() or cbindgen.resolve() != cbindgen:
             raise ValueError("Expected the pinned cbindgen executable")
         env = dict(env, PATH=os.pathsep.join(filter(None, (str(cbindgen.parent), env.get("PATH")))))
-        subprocess.run(invocation, cwd=sdk_root, env=env, check=True)
+        accept(env=env)

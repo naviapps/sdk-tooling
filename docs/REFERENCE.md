@@ -473,8 +473,8 @@ four notice files without installed Rust documentation or downloading Rust sourc
 
 ### Windows builds and inspection
 
-The native Windows verifier and `windows.inspect_pe` read PE metadata directly
-from the DLL. They check the target CPU, ordered public C names, and the complete
+The native Windows verifier and `windows.inspect_pe` use a Rust helper to read
+PE metadata directly from the DLL. They check the target CPU, ordered public C names, and the complete
 export address table. A named alias may share an ordinal, and unused ordinal slots
 may be zero. Each populated slot must have an approved public name. Forwarded
 exports and delay imports fail verification. The native verifier rejects the
@@ -496,10 +496,30 @@ source/tool policy; the caller supplies `inspect` for PE inspection and
 SDKs still own native input/rendering fixtures. See
 [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
 
-For single-library x64 SDKs, `windows_delivery.accept_x64` builds with native
-MSVC, runs the Rust workspace checks, and compiles and runs an independent C
-fixture against the staged headers, DLL and import library. The SDK passes its
-fixture path and any extra C compiler flags, such as `/MT` for a packaged fixture.
+Single-library SDKs can use `sdk-tooling windows accept` to build an x64 DLL
+with native MSVC, check the Rust workspace, and run independent C callers
+against the staged headers, DLL and import library. The same command works in
+the local checkout and in the hosted Windows distribution plan.
+
+```toml
+[checks.windows]
+c_fixtures = ["crates/ffi/tests/c/abi.c"]
+c_standard = "c11"
+
+[distribution.windows]
+commands = [
+  ["rustup", "install", "--no-self-update"],
+  ["sdk-tooling", "windows", "accept"],
+]
+```
+
+Omit `c_fixtures` to use `[checks.bindings].abi_fixture`. The C standard defaults
+to `c17`. Set `minimum_windows_build` when the SDK's fixture requires a newer
+Windows API.
+
+SDK-owned drivers can call `windows_delivery.accept_x64` to supply additional
+options, such as `/MT` for a packaged fixture. Run a custom driver with
+`sdk-tooling windows SCRIPT [ARGS ...]`.
 `additional_c_fixtures` selects more C callers, each run in its own working
 directory. `c_arguments` can supply arguments derived from each source file
 and its working directory. `configure_environment` can select SDK-specific

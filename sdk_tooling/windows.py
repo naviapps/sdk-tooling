@@ -8,13 +8,16 @@ import shutil
 import struct
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
-from . import workspaces
+from . import rust_tools, workspaces
 from .artifacts import build_lock, file_sha256, files, hashes, publish, stage_native, write_json
 from .cargo import rustflags
 from .cargo_build import compile_units, verify_units
 from .ffi import WINDOWS_X64_TARGET, tool_input_hashes
+
+PE_INSPECTOR = Path("crates/windows-pe/src/main.rs")
 
 MSVC_TARGETS = {
     "arm64": "aarch64-pc-windows-msvc",
@@ -216,7 +219,51 @@ def supports_target(host, target):
     return host == target or (host, target) == ("arm64", "x64")
 
 
-def verify_library(library, headers, symbol_prefix, tools, env, architecture="arm64"):
+def inspect_pe(
+    path, machine, symbols, *, allow_import=None, cwd=None, env=None, target=None, digest=None
+):
+    """Validate a PE32+ DLL using the pinned, dependency-free Rust inspector."""
+    source = Path(__file__).resolve().parents[1] / PE_INSPECTOR
+    named = sorted(symbols)
+    if any("\0" in name for name in named):
+        raise ValueError("DLL exports differ from the public C header")
+    request = b"".join(name.encode() + b"\0" for name in named)
+    rustc = env.get("RUSTC", "rustc") if env else "rustc"
+    with workspaces.temporary_workspace(None, prefix="sdk-pe-") as work:
+        executable = work / ("sdk-windows-pe.exe" if os.name == "nt" else "sdk-windows-pe")
+        with rust_tools.compiled_tool(
+            source,
+            executable,
+            cwd=cwd or Path.cwd(),
+            env=env,
+            rustc=rustc,
+            target=target,
+            digest=digest,
+            label="The Windows PE inspector",
+        ):
+            if target is not None:
+                architecture = next(key for key, value in MSVC_TARGETS.items() if value == target)
+                require_pe_machine(executable, architecture)
+            result = subprocess.run(
+                [executable, Path(path).absolute(), f"{machine:x}"],
+                input=request,
+                capture_output=True,
+                env=env,
+                timeout=120,
+            )
+            if result.returncode == 2:
+                raise ValueError(result.stderr.decode().strip())
+            if result.returncode == 1 and result.stderr and not result.stdout:
+                raise OSError(result.stderr.decode().strip())
+            result.check_returncode()
+    imports = result.stdout.decode("ascii").split("\0")[:-1]
+    for library in imports:
+        if allow_import is not None and not allow_import(library):
+            raise ValueError("Unexpected runtime dependency: " + library)
+    return {"machine": hex(machine), "exports": named, "imports": imports}
+
+
+def verify_library(library, headers, symbol_prefix, architecture="arm64", *, inspector=inspect_pe):
     """Verify the native SDK's public ABI and static CRT from the DLL bytes."""
     machine = MSVC_MACHINES[architecture]
     text = "\n".join(Path(header).read_text() for header in headers)
@@ -225,106 +272,17 @@ def verify_library(library, headers, symbol_prefix, tools, env, architecture="ar
     expected = set(re.findall(r"\b(" + re.escape(symbol_prefix) + r"\w*)\s*\(", text))
     if not expected:
         raise ValueError("The SDK's C header must declare public exports")
-    imports = inspect_pe(Path(library), machine, expected)["imports"]
+    imports = inspector(Path(library), machine, expected)["imports"]
     if any(re.search(r"vcruntime|msvcp\d|ucrtbase|api-ms-win-crt", name) for name in imports):
         raise ValueError("Native DLL requires a separately installed VC/UCRT runtime")
     return expected
 
 
-def inspect_pe(path, machine, symbols, *, allow_import=None):
-    """Read PE32+ metadata without executing foreign code or depending on dumpbin."""
-    data = path.read_bytes()
-
-    def unpack(fmt, offset):
-        try:
-            return struct.unpack_from(fmt, data, offset)
-        except struct.error as error:
-            raise ValueError("Truncated PE metadata") from error
-
-    if data[:2] != b"MZ":
-        raise ValueError("Missing DOS signature")
-    (pe,) = unpack("<I", 0x3C)
-    if data[pe : pe + 4] != b"PE\0\0":
-        raise ValueError("Missing PE signature")
-    actual, sections, _, _, _, opt_size, flags = unpack("<HHIIIHH", pe + 4)
-    opt = pe + 24
-    table = opt + opt_size
-    if opt_size < 128 or table + sections * 40 > len(data):
-        raise ValueError("Truncated PE headers")
-    if actual != machine or not flags & 0x2000 or unpack("<H", opt)[0] != 0x20B:
-        raise ValueError("Expected a target-native 64-bit DLL")
-    directory_count = unpack("<I", opt + 108)[0]
-    if not 2 <= directory_count <= (opt_size - 112) // 8:
-        raise ValueError("Invalid PE directory count")
-    if directory_count > 13 and any(unpack("<II", opt + 112 + 13 * 8)):
-        raise ValueError("Delay-loaded dependencies are not allowed")
-    ranges = []
-    for i in range(sections):
-        _, virtual_size, virtual, size, raw = unpack("<8sIIII", table + i * 40)
-        ranges.append((virtual, size, raw, virtual_size))
-
-    def offset(rva, count=1):
-        for virtual, size, raw, _ in ranges:
-            delta = rva - virtual
-            if 0 <= delta and delta + count <= size and raw + delta + count <= len(data):
-                return raw + delta
-        raise ValueError("PE RVA is outside initialized section data")
-
-    def name(rva):
-        at = offset(rva)
-        end = data.find(b"\0", at, min(len(data), at + 4096))
-        if end < 0:
-            raise ValueError("Unterminated PE name")
-        offset(rva, end - at + 1)
-        return data[at:end].decode("ascii")
-
-    export_rva, export_size, import_rva, import_size = unpack("<IIII", opt + 112)
-    if not export_rva or export_size < 40:
-        raise ValueError("Missing export directory")
-    export = offset(export_rva, 40)
-    function_count, count, functions, names, ordinals = unpack("<IIIII", export + 20)
-    if count > len(data) // 4 or function_count > len(data) // 4:
-        raise ValueError("Invalid export count")
-    named = [name(unpack("<I", offset(names + i * 4, 4))[0]) for i in range(count)]
-    if named != sorted(symbols):
-        raise ValueError("DLL exports differ from the public C header")
-    named_ordinals = set()
-    for i in range(count):
-        (ordinal,) = unpack("<H", offset(ordinals + i * 2, 2))
-        if ordinal >= function_count:
-            raise ValueError("Invalid export ordinal")
-        named_ordinals.add(ordinal)
-    for ordinal in range(function_count):
-        (address,) = unpack("<I", offset(functions + ordinal * 4, 4))
-        if not address:
-            if ordinal in named_ordinals:
-                raise ValueError("Named C export has no address")
-            continue
-        if ordinal not in named_ordinals:
-            raise ValueError("Ordinal-only C exports are not allowed")
-        if export_rva <= address < export_rva + export_size:
-            raise ValueError("Forwarded C exports are not allowed")
-        offset(address)
-    if bool(import_rva) != bool(import_size):
-        raise ValueError("Invalid import directory coverage")
-    imports = []
-    if import_rva:
-        for i in range(import_size // 20):
-            descriptor = unpack("<IIIII", offset(import_rva + i * 20, 20))
-            if not any(descriptor):
-                break
-            imports.append(name(descriptor[3]).lower())
-        else:
-            raise ValueError("Unterminated import directory")
-    for library in imports:
-        if allow_import is not None and not allow_import(library):
-            raise ValueError("Unexpected runtime dependency: " + library)
-    return {"machine": hex(actual), "exports": named, "imports": sorted(set(imports))}
-
-
 def tool_inputs():
-    source = Path(__file__)
-    return tool_input_hashes(source, source.with_name("workspaces.py"))
+    source = Path(__file__).resolve()
+    root = source.parents[1]
+    support = (source.with_name("workspaces.py"), source.with_name("rust_tools.py"))
+    return tool_input_hashes(source, *support) | hashes([root / PE_INSPECTOR], root)
 
 
 def _output(builder, architecture, output_root):
@@ -523,9 +481,14 @@ def build_library(
                         library,
                         (builder.ffi / "include").rglob("*.h"),
                         builder.symbol_prefix,
-                        tools,
-                        env,
                         architecture,
+                        inspector=partial(
+                            inspect_pe,
+                            cwd=builder.root,
+                            env=env,
+                            target=target,
+                            digest=tools_before[PE_INSPECTOR.as_posix()],
+                        ),
                     )
                 )
             }

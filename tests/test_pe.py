@@ -149,7 +149,7 @@ class PEInspection(unittest.TestCase):
             header.write_text("void pgr_test(void);", encoding="utf-8")
 
             def verify():
-                return sdk.verify_library(str(library), [header], "pgr_", Path("tools"), {})
+                return sdk.verify_library(str(library), [header], "pgr_")
 
             with patch.object(sdk.subprocess, "check_output", side_effect=AssertionError):
                 library.write_bytes(fixture(0xAA64))
