@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sdk_tooling import ffi, macos_framework, windows, xcframework
 from sdk_tooling.artifacts import files, hashes
@@ -30,7 +30,7 @@ class NativeInputsTests(unittest.TestCase):
             "Cargo.toml": '[workspace]\nmembers=["crates/core","crates/ffi"]\n',
             "Cargo.lock": "version = 4\n",
             "rust-toolchain.toml": '[toolchain]\nchannel="1.99.1"\n',
-            "crates/ffi/Cargo.toml": '[package]\nname="fixture-ffi"\n[lib]\nname="fixture"\n'
+            "crates/ffi/Cargo.toml": '[package]\nname="fixture-ffi"\nversion="1.0.0"\n[lib]\nname="fixture"\n'
             + XCFRAMEWORK_METADATA,
             "crates/core/Cargo.toml": '[package]\nname="fixture"\n',
             "crates/ffi/module.modulemap": 'framework module CFixture { header "fixture.h" export * }\n',
@@ -322,7 +322,8 @@ class NativeInputsTests(unittest.TestCase):
         self.assertIn("ThirdParty/Core/LICENSE", before)
         self.assertIn("tools/core-native.py", before)
         self.assertNotIn("ThirdParty/Product/LICENSE", before)
-        self.assertNotIn(b"product-only notice", builder.notices())
+        graph = Mock(registry_notices=lambda **_: {})
+        self.assertNotIn(b"product-only notice", builder.notices(builder.capture_notices(graph)))
         self.write("ThirdParty/Product/LICENSE", "changed product notice")
         self.assertEqual(builder.inputs(self.production, build_script_roots=[]), before)
         self.write("tools/core-native.py", "# changed build policy\n")
@@ -353,7 +354,8 @@ class NativeInputsTests(unittest.TestCase):
             self.root, symbol_prefix="fixture_", notice_directory="ThirdParty/Core"
         )
 
-        notices = product.notices()
+        graph = Mock(registry_notices=lambda **_: {})
+        notices = product.notices(product.capture_notices(graph))
         self.assertNotIn(provenance.encode(), notices)
         self.assertIn(license_bytes, notices)
         self.assertIn(b"ThirdParty/Core/vendor/provenance.json =====\nupstream notice", notices)
@@ -639,7 +641,8 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.xcframework.dep_info_sources", return_value=self.production),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
-            graph = dependencies.return_value
+            graph = Mock()
+            dependencies.return_value = graph, Mock(registry_notices=lambda **_: {})
             graph.workspace_packages = [self.package("crates/core", "build.rs")]
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "directories changed during build"):
@@ -664,11 +667,53 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.xcframework.compile_units"),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
-            graph = dependencies.return_value
+            graph = Mock()
+            dependencies.return_value = graph, Mock(registry_notices=lambda **_: {})
             graph.workspace_packages = []
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "tooling changed during build"):
                 self.builder.build()
+        publish.assert_not_called()
+        self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
+
+    def test_changed_registry_notices_prevent_publishing_the_captured_framework(self):
+        original = b"Original archive license\r\n"
+        archive_notice = {
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "1" * 64,
+            "files": {"LICENSE": original},
+        }
+        notices = Mock(
+            registry_notices=Mock(
+                side_effect=[
+                    {"fixture-registry-1.0.0": archive_notice},
+                    {
+                        "fixture-registry-1.0.0": archive_notice
+                        | {"files": {"LICENSE": b"Different"}}
+                    },
+                ]
+            )
+        )
+        graph = Mock(workspace_packages=[])
+        graph.configure_remaps.side_effect = self.fixture_remaps
+        accepted = hashes(files(self.root / "Artifacts"), self.root)
+        with (
+            patch("sdk_tooling.xcframework.sys.platform", "darwin"),
+            patch("sdk_tooling.xcframework.run", return_value="rustc 1.99.1 fixture"),
+            patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
+            patch("sdk_tooling.xcframework.dep_info_sources", return_value=self.production),
+            patch("sdk_tooling.xcframework.compile_units", return_value=[FIXTURE_UNIT]),
+            patch("sdk_tooling.xcframework.abi_probe_architecture", return_value="arm64"),
+            patch("sdk_tooling.macos_framework.create_xcframework") as assemble,
+            patch("sdk_tooling.xcframework.publish_framework") as publish,
+            self.assertRaisesRegex(ValueError, "Third-party notices changed"),
+        ):
+            self.builder.build()
+        self.assertIn(
+            b"ThirdParty/fixture-registry-1.0.0/LICENSE =====\n" + original,
+            assemble.call_args.kwargs["notices"],
+        )
+        self.assertFalse((self.root / "ThirdParty/fixture-registry-1.0.0").exists())
         publish.assert_not_called()
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
 

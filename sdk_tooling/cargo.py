@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -144,6 +143,27 @@ def _tree_hashes(root, *, exclude=()):
 
 def _hashes(files):
     return {name: _hash(data) for name, data in sorted(files.items())}
+
+
+def registry_notice_files(records):
+    """Return artifact files from verified notices, including the ownership index."""
+    files = {}
+    index = []
+    for directory, record in sorted(records.items()):
+        notices = record["files"]
+        index.append(
+            {
+                "directory": directory,
+                "source": record["source"],
+                "checksum": record["checksum"],
+                "files": _hashes(notices),
+            }
+        )
+        files.update((f"{directory}/{name}", data) for name, data in notices.items())
+    files[REGISTRY_NOTICE_INDEX] = (json.dumps(index, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+    return files
 
 
 def _source_file(path, boundary):
@@ -391,7 +411,7 @@ class CargoDependencies:
 
     No Cargo build, fetch, Git network command or credential helper is invoked.
     Resolution is fixed at construction; source validation/hashes are refreshed
-    on every provenance() or retain_notices() call.
+    on every provenance() or registry_notices() call.
     """
 
     @classmethod
@@ -697,135 +717,6 @@ class CargoDependencies:
         if upstream:
             raise RuntimeError("Registry upstream notices name crates outside the selected graph")
         return dict(sorted(result.items()))
-
-    def retain_notices(self, *, notice_directory="ThirdParty"):
-        """Retain verified registry licenses only; preserve all manual/Rust notices.
-
-        Return the sorted registry ownership records with a UTF-8/LF index on all
-        hosts; upstream notice bytes are never normalized. Existing generated material
-        must still match its recorded file hashes before any replacement or prune.
-        Publication rolls back individual owned
-        directories on failure; ThirdParty itself is never replaced.
-        """
-        selected = self.registry_notices(notice_directory=notice_directory)
-        current = [
-            {
-                "directory": name,
-                "source": record["source"],
-                "checksum": record["checksum"],
-                "files": _hashes(record["files"]),
-            }
-            for name, record in selected.items()
-        ]
-        third_party = notice_root(self.root, notice_directory)
-        manifest = third_party / REGISTRY_NOTICE_INDEX
-        previous_index = _read(manifest) if manifest.exists() or manifest.is_symlink() else None
-        previous = json.loads(previous_index) if previous_index is not None else []
-        if not isinstance(previous, list):
-            raise RuntimeError("Invalid registry notice ownership manifest")
-        owned = set()
-        complete = True
-        for record in previous:
-            if not isinstance(record, dict):
-                raise RuntimeError("Invalid generated notice ownership record")
-            name = record.get("directory", "")
-            if (
-                not _GENERATED.fullmatch(name)
-                or name in owned
-                or not _SHA256.fullmatch(record.get("checksum", ""))
-            ):
-                raise RuntimeError("Invalid generated notice directory or checksum")
-            if not record.get("source", "").startswith(("registry+", "sparse+")):
-                raise RuntimeError("Invalid generated notice source")
-            _source(record["source"])
-            expected = record.get("files")
-            if (
-                not isinstance(expected, dict)
-                or not expected
-                or any(
-                    not isinstance(value, str) or not _SHA256.fullmatch(value)
-                    for value in expected.values()
-                )
-                or any(
-                    not isinstance(key, str) or _relative(key).as_posix() != key for key in expected
-                )
-            ):
-                raise RuntimeError("Invalid generated notice file hashes")
-            owned.add(name)
-            path = third_party / name
-            if not path.exists() and not path.is_symlink():
-                complete = False
-                continue
-            if _tree_hashes(path) != expected:
-                raise RuntimeError("Generated notice ownership changed; preserving existing files")
-            allowed_dirs = {
-                parent.as_posix()
-                for key in expected
-                for parent in PurePosixPath(key).parents
-                if str(parent) != "."
-            }
-            if any(
-                p.relative_to(path).as_posix() not in allowed_dirs
-                for p in path.rglob("*")
-                if p.is_dir()
-            ):
-                raise RuntimeError("Generated notice directory contains unowned directories")
-        for name in selected:
-            if (
-                (third_party / name).exists() or (third_party / name).is_symlink()
-            ) and name not in owned:
-                raise RuntimeError("Refusing to replace manual upstream notices")
-        index = (json.dumps(current, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        if complete and previous_index == index:
-            return current
-
-        third_party.mkdir(parents=True, exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix=".cargo-notices-", dir=third_party))
-        recovery_required = False
-        try:
-            for name, record in selected.items():
-                for relative, data in record["files"].items():
-                    output = stage / "new" / name / relative
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    output.write_bytes(data)
-            staged_manifest = stage / REGISTRY_NOTICE_INDEX
-            staged_manifest.write_bytes(index)
-            backups, installed = [], []
-            try:
-                for name in sorted(owned | selected.keys()):
-                    destination = third_party / name
-                    if destination.exists():
-                        backup = stage / "previous" / name
-                        backup.parent.mkdir(parents=True, exist_ok=True)
-                        backups.append((backup, destination))
-                        os.replace(destination, backup)
-                    if name in selected:
-                        staged = stage / "new" / name
-                        installed.append((staged, destination))
-                        os.replace(staged, destination)
-                os.replace(staged_manifest, manifest)
-            except BaseException:
-                # A signal can arrive after rename succeeds but before Python
-                # returns from it. The index rename commits the complete tree.
-                if not staged_manifest.exists():
-                    raise
-                try:
-                    for staged, destination in reversed(installed):
-                        if not staged.exists():
-                            shutil.rmtree(destination)
-                    for backup, destination in reversed(backups):
-                        if backup.exists():
-                            os.replace(backup, destination)
-                except BaseException as rollback_error:
-                    recovery_required = True
-                    raise RuntimeError(
-                        f"Notice rollback incomplete; retained recovery directory: {stage}"
-                    ) from rollback_error
-                raise
-        finally:
-            if not recovery_required:
-                shutil.rmtree(stage)
-        return current
 
 
 def _runtime_pin(root):

@@ -418,14 +418,15 @@ class XcframeworkBuilder(FfiProduct):
         if not compiler.startswith("rustc " + self.compiler + " "):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
         tool_inputs = self.tool_inputs()
-        graph = self.prepare_dependencies(env, targets=self.targets)
+        before = self.build_sources()
+        graph, notice_graph = self.prepare_dependencies(env, targets=self.targets)
+        notice_files = self.capture_notices(notice_graph)
         dependencies = graph.configure_remaps(env)
         script_roots = self._build_script_roots(graph.workspace_packages)
         env["CARGO_TARGET_DIR"] = str(self.target_directory)
         env["CARGO_ENCODED_RUSTFLAGS"] += (
             "\x1f-Clink-arg=-mmacosx-version-min=" + self.minimum_macos
         )
-        before = self.build_sources()
         before_directories = self._build_script_inventory(script_roots)[1]
         previous_outputs = self._installed_product()
         # Let the final library link lay out Mach-O with its installed name.
@@ -479,7 +480,7 @@ class XcframeworkBuilder(FfiProduct):
                     for header in self.headers
                 },
                 module_map=self.module_map.read_bytes(),
-                notices=self.notices(),
+                notices=self.notices(notice_files),
                 expected_exports=self.public_symbols(),
                 env=env,
             )
@@ -504,6 +505,10 @@ class XcframeworkBuilder(FfiProduct):
             )
             receipt = stage / self.receipt.name
             write_json(receipt, record)
+            if self.capture_notices(notice_graph) != notice_files:
+                raise ValueError(
+                    "Third-party notices changed during build; staged output was not installed"
+                )
             if (
                 self.dependency_provenance(env, targets=self.targets) != dependencies
                 or self.build_sources() != before

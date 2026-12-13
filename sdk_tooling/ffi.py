@@ -3,7 +3,7 @@
 import re
 import subprocess
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .artifacts import files, hashes
 from .c_compiler import compile_c
@@ -12,6 +12,7 @@ from .cargo import (
     REGISTRY_UPSTREAM_INDEX,
     CargoDependencies,
     notice_root,
+    registry_notice_files,
     runtime_notices,
 )
 from .manifest import MANIFEST, NATIVE_SECTION_INPUT, native_section_sha256
@@ -194,20 +195,40 @@ class FfiProduct:
             inputs[NATIVE_SECTION_INPUT] = native_section_sha256(self.root)
         return inputs
 
-    def notices(self):
-        rust_provenance = self.notice_root / "Rust" / "provenance.json"
-        paths = [
-            p
-            for p in files(self.notice_root)
-            if p != rust_provenance
-            and p.name not in {".DS_Store", REGISTRY_NOTICE_INDEX, REGISTRY_UPSTREAM_INDEX}
-        ]
-        if (self.root / "LICENSE").is_file():
-            paths.insert(0, self.root / "LICENSE")
-        return b"\n\n".join(
-            ("===== " + p.relative_to(self.root).as_posix() + " =====\n").encode() + p.read_bytes()
-            for p in paths
-        )
+    def capture_notices(self, graph):
+        """Freeze source originals and the selected registry notices for distribution."""
+        relative = self.notice_root.relative_to(self.root).as_posix()
+        generated = registry_notice_files(graph.registry_notices(notice_directory=relative))
+        reserved = {PurePosixPath(name).parts[0].casefold() for name in generated}
+        originals = {}
+        for path in files(self.notice_root):
+            if path.name == ".DS_Store":
+                continue
+            name = path.relative_to(self.notice_root)
+            if name.parts[0].casefold() in reserved:
+                raise ValueError("Move generated Cargo notices out of the source notice directory")
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Expected an ordinary notice file: {path}")
+            originals[f"{relative}/{name.as_posix()}"] = path.read_bytes()
+        license_path = self.root / "LICENSE"
+        if license_path.is_symlink():
+            raise ValueError("Expected an ordinary SDK LICENSE")
+        if license_path.is_file():
+            originals["LICENSE"] = license_path.read_bytes()
+        return originals | {f"{relative}/{name}": data for name, data in generated.items()}
+
+    def notices(self, snapshot):
+        """Render the combined framework notice in source path order."""
+        relative = self.notice_root.relative_to(self.root).as_posix()
+        omitted = {
+            f"{relative}/Rust/provenance.json",
+            f"{relative}/{REGISTRY_NOTICE_INDEX}",
+            f"{relative}/{REGISTRY_UPSTREAM_INDEX}",
+        }
+        names = sorted(snapshot.keys() - omitted - {"LICENSE"}, key=PurePosixPath)
+        if "LICENSE" in snapshot:
+            names.insert(0, "LICENSE")
+        return b"\n\n".join(f"===== {name} =====\n".encode() + snapshot[name] for name in names)
 
     def build_sources(self):
         # Capture the conservative input tree for build-time drift checks and
@@ -221,9 +242,10 @@ class FfiProduct:
         relative = self.notice_root.relative_to(self.root).as_posix()
         runtime_notices(self.root, env, notice_directory=relative)
         select = CargoDependencies.resolver(self.root, env)
-        notices = select(self.notice_packages, (*DARWIN_TARGETS, windows_target))
-        notices.retain_notices(notice_directory=relative)
-        return select([self.package], targets)
+        return (
+            select([self.package], targets),
+            select(self.notice_packages, (*DARWIN_TARGETS, windows_target)),
+        )
 
     def dependency_provenance(self, env, *, targets):
         """Resolve and reverify dependency bytes without changing compiler flags."""

@@ -426,9 +426,15 @@ class WindowsCConsumerTests(unittest.TestCase):
 
 class WindowsPublicationTests(unittest.TestCase):
     def fixture(self, root):
-        (root / "ThirdParty").mkdir()
-        (root / "ThirdParty/notice.txt").write_bytes(b"original\r\nnotice")
-        (root / "LICENSE").write_text("retained")
+        original = {
+            "LICENSE": b"retained\n",
+            "ThirdParty/notice.txt": b"original\r\nnotice",
+            "ThirdParty/Rust/provenance.json": b'{"version": "1.99.1"}\n',
+        }
+        for name, content in original.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
         return SimpleNamespace(
             root=root,
             compiler="1.99.1",
@@ -436,7 +442,14 @@ class WindowsPublicationTests(unittest.TestCase):
             library="fixture",
             ffi=root / "crates/ffi",
             symbol_prefix="fixture_",
-            prepare_dependencies=Mock(),
+            prepare_dependencies=Mock(return_value=(Mock(), object())),
+            capture_notices=Mock(
+                return_value=original
+                | {
+                    "ThirdParty/fixture-1.0.0/original/LICENSE": b"upstream\r\nlicense\r\n",
+                    "ThirdParty/registry-notices.json": b'[{"directory": "fixture-1.0.0"}]\n',
+                }
+            ),
             abi_versions=lambda windows: {"fixture_abi_version": 1},
             build_sources=lambda: {"runtime.rs": "first"},
             dependency_provenance=lambda env, targets: fixture_dependencies(*targets),
@@ -533,9 +546,8 @@ class WindowsPublicationTests(unittest.TestCase):
             patch("sdk_tooling.windows.probe_abi"),
         ):
             target = MSVC_TARGETS[options.get("architecture", "arm64")]
-            builder.prepare_dependencies.return_value.configure_remaps.return_value = (
-                builder.dependency_provenance({}, [target])
-            )
+            graph, _ = builder.prepare_dependencies.return_value
+            graph.configure_remaps.return_value = builder.dependency_provenance({}, [target])
             return build_library(
                 builder,
                 environment or {},
@@ -578,6 +590,29 @@ class WindowsPublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dependency source"):
                 verify_artifact(builder, output_root=parents[0], environment={})
 
+    def test_windows_artifact_contains_notice_snapshot_without_writing_source(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        builder = self.fixture(root)
+        _, notice_graph = builder.prepare_dependencies.return_value
+        sources = hashes([root / "LICENSE", *files(root / "ThirdParty")], root)
+
+        result = self.build(builder)
+
+        self.assertEqual(builder.capture_notices.call_count, 2)
+        for call in builder.capture_notices.call_args_list:
+            self.assertEqual(call.args, (notice_graph,))
+        self.assertEqual(hashes([root / "LICENSE", *files(root / "ThirdParty")], root), sources)
+        notices = builder.capture_notices.return_value
+        installed = {
+            path.relative_to(result).as_posix(): path.read_bytes()
+            for path in [result / "LICENSE", *files(result / "ThirdParty")]
+        }
+        self.assertEqual(installed, notices)
+        generated = result / "ThirdParty/fixture-1.0.0/original/LICENSE"
+        generated.write_bytes(b"changed after build")
+        with self.assertRaisesRegex(ValueError, "artifact differs from its receipt"):
+            verify_artifact(builder)
+
     def test_publication_failure_restores_previous_artifact_and_extra_files_are_protected(self):
         with tempfile.TemporaryDirectory() as temporary:
             builder = self.fixture(Path(temporary).resolve())
@@ -599,18 +634,24 @@ class WindowsPublicationTests(unittest.TestCase):
                 self.build(builder)
             self.assertTrue((result / "not-owned.txt").exists())
 
-    def test_staging_source_or_dependency_change_cannot_replace_candidate(self):
-        for source in (True, False):
-            with self.subTest(source=source), tempfile.TemporaryDirectory() as temporary:
+    def test_staging_input_change_cannot_replace_candidate(self):
+        for what in ("source", "dependency", "notice"):
+            with self.subTest(what=what), tempfile.TemporaryDirectory() as temporary:
                 builder = self.fixture(Path(temporary).resolve())
                 result = self.build(builder)
                 original = hashes(files(result), result)
+                notices = builder.capture_notices.return_value
 
-                def stage(_):
-                    if source:
+                def stage(_, selected_notices):
+                    self.assertEqual(selected_notices, notices)
+                    if what == "source":
                         builder.build_sources = lambda: {"runtime.rs": "changed"}
-                    else:
+                    elif what == "dependency":
                         builder.dependency_provenance = lambda env, targets: {"source": "changed"}
+                    else:
+                        builder.capture_notices.return_value = notices | {
+                            "ThirdParty/fixture-1.0.0/original/LICENSE": b"changed notice"
+                        }
 
                 with self.assertRaisesRegex(ValueError, "changed during Windows staging"):
                     self.build(builder, stage_extra=stage)
@@ -676,9 +717,8 @@ class WindowsPublicationTests(unittest.TestCase):
                 patch("sdk_tooling.windows.compile_units", side_effect=compile) as run,
                 patch("sdk_tooling.windows.probe_abi") as abi_probe,
             ):
-                builder.prepare_dependencies.return_value.configure_remaps.return_value = (
-                    fixture_dependencies(x64)
-                )
+                graph, _ = builder.prepare_dependencies.return_value
+                graph.configure_remaps.return_value = fixture_dependencies(x64)
 
                 def build():
                     return build_library(

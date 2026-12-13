@@ -287,8 +287,8 @@ producer pin to verify and archive its existing build.
 
 [bundle identifier]: https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleidentifier
 
-SDKs with several native libraries declare a shared
-`notice_packages` union so one library never prunes another library's notices.
+SDKs with several native libraries can declare a shared
+`notice_packages` union to include the same registry notices in each library.
 The builder checks locked dependencies/notices, native CPU/OS/export contracts and
 local anonymous signatures. It stages and verifies complete output before replacing the previous
 artifact directory and rolls back failed publication. A per-checkout lock excludes
@@ -299,9 +299,9 @@ An application-owned Rust library can use the same builder with an explicit FFI
 path, `specification` script and scoped `notice_directory` such as
 `ThirdParty/ProductCore`. Only that notice tree contributes to its receipt and
 framework; unrelated application notices remain untouched. Cargo package versions
-may be declared in the FFI manifest or inherited from the workspace. Registry and
-Rust-runtime retention accept the same optional notice directory and reject
-parent paths or symlinked ancestors.
+may be declared in the FFI manifest or inherited from the workspace. Registry
+notice selection and Rust runtime validation share the optional notice directory
+and reject parent paths or symlinked ancestors.
 
 Applications that already own their Rust build and receipts can use the standalone
 `sdk_tooling/macos_framework.py` module from a pinned SDK Tooling revision. Pass
@@ -411,9 +411,9 @@ each ZIP and receipt. Download the verification output from the completed run:
 gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-xcframeworks-*'
 ```
 
-Build, verify, and archive with the same SDK Tooling revision. Commit retained
-notice inputs, including the registry notice inventory, before the release
-build. Give the archive command a new destination outside the SDK checkout:
+Build, verify, and archive with the same SDK Tooling revision. Commit manually
+retained notice inputs before the release build. Pass the archive command a new
+destination outside the SDK checkout.
 
 ```sh
 sdk-tooling xcframework-archive --output /absolute/path/to/archives
@@ -421,13 +421,19 @@ sdk-tooling xcframework-archive --output /absolute/path/to/archives
 
 ### Upstream notices
 
-The native builder stores the original license/notice bodies verbatim in each
-framework's `Resources/ThirdPartyNotices.txt`. Original `ThirdParty/` files remain
-in the SDK and supply managed packages. For the selected normal/build graph,
-registry verification streams member digests from each locked archive and matches
-them against Cargo's unpacked sources. Retention copies selected notice bytes
-after matching those digests. It prunes generated registry notice directories
-whose files match the hashes in `registry-notices.json`.
+The native builder stores the original license and notice bodies verbatim in each
+framework's `Resources/ThirdPartyNotices.txt`. Windows packages carry the individual
+originals and their generated `registry-notices.json` index. For the selected
+normal and build dependency graphs, SDK Tooling checks each Cargo archive against
+`Cargo.lock` and matches the selected notice bytes against the unpacked sources.
+Builds read Cargo's offline cache and write the selected notices to the staged
+artifact. Receipts bind the shipped bytes, and verification uses those hashes
+without needing to populate the Cargo cache.
+
+When updating a checkout that tracked generated notices, remove the files
+listed in its `ThirdParty/registry-notices.json` and the index in the same commit
+as the tooling pin update. Keep Rust runtime notices and manually retained
+upstream originals.
 Applications with their own notice manifests can use the standalone
 `sdk_tooling/registry_sources.py` module at a pinned revision to index the locked
 archive and select original notice bytes.

@@ -16,7 +16,13 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sdk_tooling import cargo as cargo_module
-from sdk_tooling.cargo import CargoDependencies, retain_runtime_notices, runtime_notices
+from sdk_tooling.cargo import (
+    REGISTRY_NOTICE_INDEX,
+    CargoDependencies,
+    registry_notice_files,
+    retain_runtime_notices,
+    runtime_notices,
+)
 from sdk_tooling.ffi import FfiProduct
 from tests.filesystem_fixtures import symlink_or_skip
 
@@ -54,10 +60,25 @@ class SymlinkFixtureTests(unittest.TestCase):
 
 
 class CargoTests(unittest.TestCase):
-    def test_registry_notice_collection_is_read_only(self):
+    def test_registry_notice_collection_preserves_exact_bytes_without_writing(self):
         notices = self.dependencies().registry_notices()
-        self.assertEqual(set(notices), {"public-dep-1.2.3"})
-        self.assertIn("LICENSE-MIT", notices["public-dep-1.2.3"]["files"])
+        output = registry_notice_files(notices)
+        self.assertEqual(set(output), {REGISTRY_NOTICE_INDEX, "public-dep-1.2.3/LICENSE-MIT"})
+        original = b"Exact upstream license\n"
+        self.assertEqual(output["public-dep-1.2.3/LICENSE-MIT"], original)
+        expected_index = (
+            "[\n"
+            "  {\n"
+            f'    "checksum": "{self.locked[-1]["checksum"]}",\n'
+            '    "directory": "public-dep-1.2.3",\n'
+            '    "files": {\n'
+            f'      "LICENSE-MIT": "{sha(original)}"\n'
+            "    },\n"
+            f'    "source": "{SOURCE}"\n'
+            "  }\n"
+            "]\n"
+        ).encode("utf-8")
+        self.assertEqual(output[REGISTRY_NOTICE_INDEX], expected_index)
         self.assertFalse((self.root / "ThirdParty").exists())
 
     def setUp(self):
@@ -299,11 +320,12 @@ class CargoTests(unittest.TestCase):
             self.root, symbol_prefix="sample_", notice_packages=("sample-ffi", "other-ffi")
         )
         with patch("sdk_tooling.ffi.runtime_notices"):
-            dependencies = product.prepare_dependencies(
+            dependencies, notices = product.prepare_dependencies(
                 self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
             )
-        self.assertEqual([args[-1] for args, _ in self.calls], sorted(TARGETS))
-        self.assertTrue((self.root / "ThirdParty/other-only-1.2.3/LICENSE-MIT").is_file())
+        self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
+        self.assertIn("other-only-1.2.3", notices.registry_notices())
+        self.assertFalse((self.root / "ThirdParty").exists())
         receipt = dependencies.provenance()
         self.assertEqual(receipt["roots"], ["sample-ffi"])
         self.assertEqual(receipt["targets"], sorted(TARGETS[:2]))
@@ -407,7 +429,7 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
             dependencies.provenance()
 
-    def test_archive_traversal_is_rejected_before_notice_writes(self):
+    def test_registry_notices_reject_archive_traversal(self):
         for index, suffix in enumerate(("../../escape", "./alias", "nested//alias")):
             with self.subTest(suffix=suffix):
                 name = f"unsafe-dep-{index}"
@@ -415,7 +437,7 @@ class CargoTests(unittest.TestCase):
                 malicious = self.registry_package(name, extra_member=member)
                 self.select(malicious)
                 with self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
-                    self.dependencies().retain_notices()
+                    self.dependencies().registry_notices()
         self.assertFalse((self.root / "ThirdParty").exists())
 
     def test_archive_links_are_rejected(self):
@@ -685,107 +707,15 @@ class CargoTests(unittest.TestCase):
         dependencies.configure_remaps(env)
         self.assertNotIn("--unused-original", env["CARGO_ENCODED_RUSTFLAGS"])
 
-    def test_notices_preserve_manual_material_and_only_prune_owned_registry_dirs(self):
-        manual = self.root / "ThirdParty/LicenseKit"
-        manual.mkdir(parents=True)
-        (manual / "LICENSE").write_bytes(b"Original private upstream notice")
-        rust = self.root / "ThirdParty/Rust"
-        rust.mkdir()
-        (rust / "LICENSE-MIT").write_bytes(b"Original retained Rust notice")
-        dependencies = self.dependencies()
-        records = dependencies.retain_notices()
-        self.assertEqual(records[0]["files"]["LICENSE-MIT"], sha(b"Exact upstream license\n"))
-        for target in TARGETS:
-            self.edges[target][self.ffi["id"]] = [(self.core["id"], None)]
-        self.assertEqual(self.dependencies().retain_notices(), [])
-        self.assertFalse((self.root / "ThirdParty/public-dep-1.2.3").exists())
-        self.assertEqual((manual / "LICENSE").read_bytes(), b"Original private upstream notice")
-        self.assertEqual((rust / "LICENSE-MIT").read_bytes(), b"Original retained Rust notice")
-
-    def test_current_notice_tree_is_not_republished(self):
-        dependencies = self.dependencies()
-        expected = dependencies.retain_notices()
-        with patch("sdk_tooling.cargo.tempfile.mkdtemp") as stage:
-            self.assertEqual(dependencies.retain_notices(), expected)
-            stage.assert_not_called()
-
-    def test_missing_owned_notice_directory_is_restored(self):
-        dependencies = self.dependencies()
-        expected = dependencies.retain_notices()
-        directory = self.root / "ThirdParty/public-dep-1.2.3"
-        notice = directory / "LICENSE-MIT"
-        notice.unlink()
-        directory.rmdir()
-
-        self.assertEqual(dependencies.retain_notices(), expected)
-        self.assertEqual(notice.read_bytes(), b"Exact upstream license\n")
-
-    def test_notice_index_is_byte_stable_with_windows_text_defaults(self):
-        dependencies = self.dependencies()
-        dependencies.retain_notices()
-        manifest = self.root / "ThirdParty/registry-notices.json"
-        original = manifest.read_bytes()
-        manifest.write_bytes(original.replace(b"\n", b"\r\n"))
-        native_open = io.open
-
-        def windows_open(
-            file,
-            mode="r",
-            buffering=-1,
-            encoding=None,
-            errors=None,
-            newline=None,
-            closefd=True,
-            opener=None,
-        ):
-            if "b" not in mode and any(flag in mode for flag in "wax") and newline is None:
-                newline = "\r\n"
-            return native_open(file, mode, buffering, encoding, errors, newline, closefd, opener)
-
-        with patch("io.open", side_effect=windows_open):
-            records = dependencies.retain_notices()
-        self.assertEqual(manifest.read_bytes(), original)
-        self.assertNotIn(b"\r", original)
-        self.assertTrue(original.endswith(b"\n"))
-        self.assertEqual(json.loads(original.decode("utf-8")), records)
-        self.assertEqual(
-            (self.root / "ThirdParty/public-dep-1.2.3/LICENSE-MIT").read_bytes(),
-            b"Exact upstream license\n",
-        )
-
-    def test_manual_crate_directory_collision_is_not_adopted_or_overwritten(self):
-        manual = self.root / "ThirdParty/public-dep-1.2.3"
-        manual.mkdir(parents=True)
-        (manual / "LICENSE-MIT").write_text("manual original")
-        with self.assertRaisesRegex(RuntimeError, "manual upstream"):
-            self.dependencies().retain_notices()
-        self.assertEqual((manual / "LICENSE-MIT").read_text(), "manual original")
-
-    def test_scoped_registry_retention_cannot_replace_other_notice_owners(self):
-        self.dependencies().retain_notices()
-        outer = (self.root / "ThirdParty/registry-notices.json").read_bytes()
-        selected = "ThirdParty/HostCore"
-        self.dependencies().retain_notices(notice_directory=selected)
-        self.assertEqual((self.root / "ThirdParty/registry-notices.json").read_bytes(), outer)
-        self.assertEqual(
-            (self.root / selected / "public-dep-1.2.3/LICENSE-MIT").read_bytes(),
-            b"Exact upstream license\n",
-        )
-        for target in TARGETS:
-            self.edges[target][self.ffi["id"]] = [(self.core["id"], None)]
-        self.dependencies().retain_notices(notice_directory=selected)
-        self.assertFalse((self.root / selected / "public-dep-1.2.3").exists())
-        self.assertTrue((self.root / "ThirdParty/public-dep-1.2.3/LICENSE-MIT").is_file())
-
     def test_scoped_notice_root_rejects_parent_paths_and_symlinked_ancestors(self):
         for path in ("../foreign", "/absolute", "ThirdParty/../foreign"):
             with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
-                self.dependencies().retain_notices(notice_directory=path)
+                self.dependencies().registry_notices(notice_directory=path)
         foreign = self.base / "foreign"
         foreign.mkdir()
         symlink_or_skip(self, self.root / "ThirdParty", foreign, target_is_directory=True)
         with self.assertRaisesRegex(RuntimeError, "symlink"):
-            self.dependencies().retain_notices(notice_directory="ThirdParty/HostCore")
+            self.dependencies().registry_notices(notice_directory="ThirdParty/HostCore")
         self.assertEqual(list(foreign.iterdir()), [])
 
     def upstream_notice_fixture(self, *, extra_files=None, dirty=False):
@@ -815,17 +745,13 @@ class CargoTests(unittest.TestCase):
         index.write_text(json.dumps({"upstream-dep-1.2.3": record}))
         return package, notice, index, record
 
-    def test_registry_upstream_original_is_verified_preserved_and_embedded_once(self):
+    def test_registry_upstream_original_is_verified_without_becoming_a_generated_file(self):
         _, notice, index, _ = self.upstream_notice_fixture()
         original = notice.read_bytes(), index.read_bytes()
-        dependencies = self.dependencies()
-        records = dependencies.retain_notices()
-        self.assertEqual([record["directory"] for record in records], ["public-dep-1.2.3"])
+        records = self.dependencies().registry_notices()
+        self.assertEqual(set(records), {"public-dep-1.2.3"})
         self.assertEqual((notice.read_bytes(), index.read_bytes()), original)
         self.assertFalse((index.parent / "upstream-dep-1.2.3").exists())
-        bundled = FfiProduct(self.root, symbol_prefix="sample_").notices()
-        self.assertEqual(bundled.count(original[0]), 1)
-        self.assertNotIn(original[1], bundled)
 
     def test_registry_upstream_original_requires_exact_package_pin_and_archive_revision(self):
         _, notice, index, record = self.upstream_notice_fixture()
@@ -837,12 +763,12 @@ class CargoTests(unittest.TestCase):
         ):
             with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, diagnostic):
                 index.write_text(json.dumps({"upstream-dep-1.2.3": record | {field: value}}))
-                dependencies.retain_notices()
+                dependencies.registry_notices()
         index.write_text(json.dumps({"unselected-crate-1.2.3": record}))
         with self.assertRaisesRegex(
             RuntimeError, "Missing upstream license notices for upstream-dep"
         ):
-            dependencies.retain_notices()
+            dependencies.registry_notices()
         self.assertFalse((index.parent / "registry-notices.json").exists())
         self.assertEqual(notice.read_bytes(), b"Original upstream text\r\n")
 
@@ -852,36 +778,36 @@ class CargoTests(unittest.TestCase):
         extra = notice.with_name("extra")
         extra.mkdir()
         with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
-            dependencies.retain_notices()
+            dependencies.registry_notices()
         extra.rmdir()
         extra.write_text("unowned original")
         with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
-            dependencies.retain_notices()
+            dependencies.registry_notices()
         extra.unlink()
         notice.write_text("modified original")
         with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
-            dependencies.retain_notices()
+            dependencies.registry_notices()
         index.write_text(
             json.dumps({"upstream-dep-1.2.3": record | {"files": {"../LICENSE": "a" * 64}}})
         )
         with self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
-            dependencies.retain_notices()
+            dependencies.registry_notices()
         self.assertFalse((index.parent / "registry-notices.json").exists())
 
     def test_registry_upstream_original_cannot_replace_archive_notice(self):
         self.upstream_notice_fixture(extra_files={"LICENSE-MIT": b"Original packaged license"})
         with self.assertRaisesRegex(RuntimeError, "archive already contains license notices"):
-            self.dependencies().retain_notices()
+            self.dependencies().registry_notices()
 
     def test_registry_upstream_original_cannot_replace_empty_archive_notice(self):
         self.upstream_notice_fixture(extra_files={"LICENSE-MIT": b""})
         with self.assertRaisesRegex(RuntimeError, "Missing upstream license notices"):
-            self.dependencies().retain_notices()
+            self.dependencies().registry_notices()
 
     def test_registry_upstream_original_rejects_dirty_archive_git_provenance(self):
         self.upstream_notice_fixture(dirty=True)
         with self.assertRaisesRegex(RuntimeError, "archive Git revision"):
-            self.dependencies().retain_notices()
+            self.dependencies().registry_notices()
 
     def test_registry_upstream_original_rejects_linked_files(self):
         _, notice, _, _ = self.upstream_notice_fixture()
@@ -889,7 +815,7 @@ class CargoTests(unittest.TestCase):
         notice.rename(outside)
         symlink_or_skip(self, notice, outside)
         with self.assertRaisesRegex(RuntimeError, "must be a regular file"):
-            self.dependencies().retain_notices()
+            self.dependencies().registry_notices()
 
     def test_registry_upstream_original_rejects_git_metadata_changed_after_archive_verification(
         self,
@@ -911,43 +837,9 @@ class CargoTests(unittest.TestCase):
                 RuntimeError, "Git provenance differs from its verified locked archive"
             ),
         ):
-            dependencies.retain_notices()
+            dependencies.registry_notices()
 
-    def test_changed_generated_notice_is_not_overwritten_or_pruned(self):
-        dependencies = self.dependencies()
-        dependencies.retain_notices()
-        generated = self.root / "ThirdParty/public-dep-1.2.3/LICENSE-MIT"
-        generated.write_text("manual addition to generated material")
-        manifest = (self.root / "ThirdParty/registry-notices.json").read_bytes()
-        with self.assertRaisesRegex(RuntimeError, "ownership changed"):
-            dependencies.retain_notices()
-        self.assertEqual(generated.read_text(), "manual addition to generated material")
-        self.assertEqual((self.root / "ThirdParty/registry-notices.json").read_bytes(), manifest)
-
-    def test_invalid_previous_ownership_path_cannot_prune_manual_notices(self):
-        third_party = self.root / "ThirdParty"
-        third_party.mkdir()
-        record = {"directory": "../LicenseKit", "source": SOURCE, "checksum": "a" * 64}
-        (third_party / "registry-notices.json").write_text(json.dumps([record]))
-        with self.assertRaisesRegex(RuntimeError, "Invalid generated"):
-            self.dependencies().retain_notices()
-
-    def test_registry_manifest_without_file_hashes_preserves_existing_notice(self):
-        destination = self.root / "ThirdParty/public-dep-1.2.3"
-        destination.mkdir(parents=True)
-        (destination / "LICENSE-MIT").write_bytes(b"Exact upstream license\n")
-        record = dict(self.locked[-1], directory="public-dep-1.2.3")
-        record.pop("name")
-        record.pop("version")
-        manifest = destination.parent / "registry-notices.json"
-        original = json.dumps([record]).encode("utf-8")
-        manifest.write_bytes(original)
-        with self.assertRaisesRegex(RuntimeError, "Invalid generated notice file hashes"):
-            self.dependencies().retain_notices()
-        self.assertEqual(manifest.read_bytes(), original)
-        self.assertEqual((destination / "LICENSE-MIT").read_bytes(), b"Exact upstream license\n")
-
-    def test_sqlite_and_nested_license_file_are_retained_from_verified_sources(self):
+    def test_registry_notice_files_preserve_the_sqlite_disclaimer_and_nested_license(self):
         disclaimer = b"/* SQLite author disclaims copyright.\r\n * Original bytes. */"
         files = {
             "Cargo.toml": b'[package]\nname = "libsqlite3-sys"\nversion = "1.2.3"\nlicense-file = "legal/LICENSE"\n',
@@ -956,10 +848,14 @@ class CargoTests(unittest.TestCase):
         }
         sqlite = self.registry_package("libsqlite3-sys", files)
         self.select(sqlite)
-        self.dependencies().retain_notices()
-        output = self.root / "ThirdParty/libsqlite3-sys-1.2.3"
-        self.assertEqual((output / "legal/LICENSE").read_bytes(), files["legal/LICENSE"])
-        self.assertEqual((output / "sqlite3/NOTICE.txt").read_bytes(), disclaimer + b"\n")
+        output = registry_notice_files(self.dependencies().registry_notices())
+        self.assertEqual(output["libsqlite3-sys-1.2.3/legal/LICENSE"], files["legal/LICENSE"])
+        self.assertEqual(output["libsqlite3-sys-1.2.3/sqlite3/NOTICE.txt"], disclaimer + b"\n")
+        self.assertEqual(
+            [record["directory"] for record in json.loads(output[REGISTRY_NOTICE_INDEX])],
+            ["libsqlite3-sys-1.2.3", "public-dep-1.2.3"],
+        )
+        self.assertFalse((self.root / "ThirdParty").exists())
 
     def test_notice_reread_rejects_bytes_changed_after_registry_verification(self):
         crate = Path(self.registry["manifest_path"]).parent
@@ -976,75 +872,8 @@ class CargoTests(unittest.TestCase):
             patch.object(cargo_module, "_tree_hashes", side_effect=replace_notice),
             self.assertRaisesRegex(RuntimeError, "verified locked archive"),
         ):
-            dependencies.retain_notices()
+            dependencies.registry_notices()
         self.assertFalse((self.root / "ThirdParty").exists())
-
-    def test_failed_notice_publication_restores_owned_directories_and_manifest(self):
-        self.dependencies().retain_notices()
-        self.select(self.registry_package("additional-dep"))
-        dependencies = self.dependencies()
-        third_party = self.root / "ThirdParty"
-        previous = {
-            p.relative_to(third_party).as_posix(): p.read_bytes()
-            for p in third_party.rglob("*")
-            if p.is_file()
-        }
-        replace = os.replace
-
-        def fail_manifest(source, destination):
-            if Path(destination) == third_party / "registry-notices.json":
-                raise OSError("injected manifest publication failure")
-            return replace(source, destination)
-
-        with patch("sdk_tooling.cargo.os.replace", side_effect=fail_manifest):
-            with self.assertRaises(OSError):
-                dependencies.retain_notices()
-        actual = {
-            p.relative_to(third_party).as_posix(): p.read_bytes()
-            for p in third_party.rglob("*")
-            if p.is_file()
-        }
-        self.assertEqual(previous, actual)
-
-    def test_interrupt_after_notice_backup_move_restores_old_tree(self):
-        self.dependencies().retain_notices()
-        self.select(self.registry_package("additional-dep"))
-        dependencies = self.dependencies()
-        third_party = self.root / "ThirdParty"
-        original = third_party / "public-dep-1.2.3/LICENSE-MIT"
-        expected = original.read_bytes()
-        replace = os.replace
-
-        def interrupt(source, destination):
-            replace(source, destination)
-            if Path(source) == original.parent:
-                raise KeyboardInterrupt()
-
-        with patch("sdk_tooling.cargo.os.replace", side_effect=interrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                dependencies.retain_notices()
-        self.assertEqual(original.read_bytes(), expected)
-        self.assertFalse((third_party / "additional-dep-1.2.3").exists())
-
-    def test_interrupt_after_notice_manifest_commit_keeps_new_tree(self):
-        self.dependencies().retain_notices()
-        third_party = self.root / "ThirdParty"
-        for target in TARGETS:
-            self.edges[target][self.ffi["id"]] = [(self.core["id"], None)]
-        manifest = third_party / "registry-notices.json"
-        replace = os.replace
-
-        def interrupt(source, destination):
-            replace(source, destination)
-            if Path(destination) == manifest:
-                raise KeyboardInterrupt()
-
-        with patch("sdk_tooling.cargo.os.replace", side_effect=interrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                self.dependencies().retain_notices()
-        self.assertEqual(json.loads(manifest.read_bytes()), [])
-        self.assertFalse((third_party / "public-dep-1.2.3").exists())
-        self.assertEqual(list(third_party.glob(".cargo-notices-*")), [])
 
     def test_runtime_notice_validation_is_explicit_and_does_not_invent_missing_copies(self):
         with self.assertRaisesRegex(RuntimeError, "Missing retained Rust provenance"):

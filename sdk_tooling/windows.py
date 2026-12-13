@@ -10,6 +10,7 @@ import subprocess
 import sys
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 
 from . import rust_tools, workspaces
 from .artifacts import build_lock, file_sha256, files, hashes, publish, stage_native, write_json
@@ -410,8 +411,10 @@ def build_library(
 ):
     """Build/stage/publish one library under a checkout-wide lock.
 
-    SDK callbacks own extra layout and PE/import policy. The common mechanism owns
-    pinned compilation, source/dependency drift checks, receipts and rollback.
+    SDK callbacks own extra layout and PE/import policy. The staging callback
+    receives the stage path and a read-only mapping of checkout-relative notice
+    filenames to original bytes. The common mechanism owns pinned compilation,
+    source and dependency drift checks, receipts and rollback.
     Compilation produces a candidate for the separate Windows acceptance checks.
     """
     if sys.platform != "win32":
@@ -461,9 +464,12 @@ def build_library(
             )
         if native_host is not None:
             toolchain.update(host=compiler_host, target=target)
-        graph = builder.prepare_dependencies(env, targets=[target], windows_target=target)
-        dependencies = graph.configure_remaps(env)
         inputs = inputs_for()
+        graph, notice_graph = builder.prepare_dependencies(
+            env, targets=[target], windows_target=target
+        )
+        dependencies = graph.configure_remaps(env)
+        notices = builder.capture_notices(notice_graph)
         library = Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
         units = compile_units(
             graph=graph,
@@ -521,11 +527,13 @@ def build_library(
             if pdb.exists():
                 shutil.copyfile(pdb, stage / pdb.name)
             if stage_extra:
-                stage_extra(stage)
+                stage_extra(stage, MappingProxyType(notices))
             else:
-                shutil.copytree(builder.root / "ThirdParty", stage / "ThirdParty")
-                if (builder.root / "LICENSE").is_file():
-                    shutil.copyfile(builder.root / "LICENSE", stage / "LICENSE")
+                for name, content in notices.items():
+                    path = stage / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open("xb") as output:
+                        output.write(content)
             probe_abi(
                 builder,
                 stage / library.name,
@@ -537,8 +545,11 @@ def build_library(
             if (
                 inputs_for() != inputs
                 or builder.dependency_provenance(env, targets=[target]) != dependencies
+                or builder.capture_notices(notice_graph) != notices
             ):
-                raise ValueError("Native sources or dependencies changed during Windows staging")
+                raise ValueError(
+                    "Native sources, dependencies or notices changed during Windows staging"
+                )
             if tool_inputs() != tools_before:
                 raise ValueError("Native build tooling changed during Windows staging")
             write_json(

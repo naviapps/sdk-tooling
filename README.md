@@ -173,7 +173,9 @@ Keep each language's build conventions and place tests with their owning interfa
 - `distribution` contains SDK-specific packaging and verification code and tests
   for that code. The SDK selects the commands in `[distribution]`.
 - `Artifacts` contains generated native binaries and their build receipts.
-  `ThirdParty` retains the original upstream notices used to build them.
+  `ThirdParty` retains Rust runtime notices and any upstream originals that
+  Cargo archives do not carry. The build takes archive-owned notices from the
+  locked Cargo archives.
 - `docs` contains cross-language guides. Reusable build mechanisms stay in this
   repository, and VM lifecycle and isolation stay in `vm-runner`.
 
