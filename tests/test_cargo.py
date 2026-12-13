@@ -433,6 +433,66 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "locked checksum"):
             registry.reverify()
 
+    def test_registry_notice_selection_can_include_nested_archive_files(self):
+        package = self.registry_package(
+            "vendored-dep",
+            files={
+                "Cargo.toml": (
+                    b'[package]\nname = "vendored-dep"\nversion = "1.2.3"\n'
+                    b'license-file = "legal/terms.txt"\n'
+                ),
+                "LICENSE": b"Package license\r\n",
+                "legal/terms.txt": b"Declared license\n",
+                "src/vendor/Copying.third-party": b"Vendored license\r\n",
+                "src/vendor/NOTICE": b"Vendored notice\n",
+                "src/vendor/COPYRIGHT": b"Vendored copyright\n",
+                "src/vendor/library.rs": b"Upstream source\n",
+            },
+        )
+        crate = Path(package["manifest_path"]).parent
+        registry, manifest = registry_sources.inspect_registry_source(
+            crate, package["name"], package["version"], self.locked[-1]["checksum"]
+        )
+        self.assertEqual(
+            registry_sources.select_notices(registry.files, manifest, registry.read),
+            {"LICENSE": b"Package license\r\n", "legal/terms.txt": b"Declared license\n"},
+        )
+        self.assertEqual(
+            registry_sources.select_notices(
+                registry.files, manifest, registry.read, include_nested=True
+            ),
+            {
+                "LICENSE": b"Package license\r\n",
+                "legal/terms.txt": b"Declared license\n",
+                "src/vendor/Copying.third-party": b"Vendored license\r\n",
+                "src/vendor/NOTICE": b"Vendored notice\n",
+                "src/vendor/COPYRIGHT": b"Vendored copyright\n",
+            },
+        )
+        (crate / "src/vendor/NOTICE").write_bytes(b"Changed after archive inspection")
+        with self.assertRaisesRegex(ValueError, "verified locked archive"):
+            registry_sources.select_notices(
+                registry.files, manifest, registry.read, include_nested=True
+            )
+
+    def test_recursive_sqlite_notices_preserve_original_at_generated_notice_path(self):
+        header = b"/* The author disclaims copyright. */\n#include <header.h>\n"
+        disclaimer = b"/* The author disclaims copyright. */\n"
+        notice = "sqlite3/NOTICE.txt"
+        files = {"sqlite3/sqlite3.h": header, notice: b"Upstream notice\r\n"}
+        digests = {name: sha(data) for name, data in files.items()}
+        package = {"name": "libsqlite3-sys"}
+        self.assertEqual(
+            registry_sources.select_notices(digests, package, files.__getitem__),
+            {notice: disclaimer},
+        )
+        self.assertEqual(
+            registry_sources.select_notices(
+                digests, package, files.__getitem__, include_nested=True
+            ),
+            {notice: files[notice]},
+        )
+
     def test_registry_cache_accepts_cargo_home_alias_but_rejects_source_and_archive_links(self):
         crate = Path(self.registry["manifest_path"]).parent
         archive = self.cache / "cache/index-id/public-dep-1.2.3.crate"

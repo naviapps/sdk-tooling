@@ -178,7 +178,11 @@ def inspect_registry_source(crate: Path, name: str, version: str, checksum: str)
 
 
 def select_notices(
-    digests: dict[str, str], package: dict, read_file: Callable[[str], bytes]
+    digests: dict[str, str],
+    package: dict,
+    read_file: Callable[[str], bytes],
+    *,
+    include_nested: bool = False,
 ) -> dict[str, bytes]:
     """Read upstream notices only when their original source hashes still match."""
 
@@ -188,11 +192,12 @@ def select_notices(
             raise ValueError("Registry source differs from its verified locked archive")
         return data
 
+    prefixes = ("license", "copying", "notice", "copyright")
     names = {
         name
         for name in digests
-        if "/" not in name
-        and name.lower().startswith(("license", "copying", "notice", "copyright"))
+        if (include_nested or "/" not in name)
+        and name.rsplit("/", 1)[-1].lower().startswith(prefixes)
     }
     if name := package.get("license-file"):
         name = _relative(name).as_posix()
@@ -207,7 +212,7 @@ def select_notices(
         )
         if not comment or b"disclaims copyright" not in comment[0]:
             raise ValueError("Missing bundled SQLite upstream disclaimer")
-        selected["sqlite3/NOTICE.txt"] = comment[0] + b"\n"
+        selected.setdefault("sqlite3/NOTICE.txt", comment[0] + b"\n")
     if any(not data for data in selected.values()):
         raise ValueError("Missing upstream license notices")
     return dict(sorted(selected.items()))

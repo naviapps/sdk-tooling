@@ -436,7 +436,8 @@ as the tooling pin update. Keep Rust runtime notices and manually retained
 upstream originals.
 Applications with their own notice manifests can use the standalone
 `sdk_tooling/registry_sources.py` module at a pinned revision to index the locked
-archive and select original notice bytes.
+archive and select original notice bytes. Set `include_nested=True` when the
+package must also include notices from nested directories, such as vendored code.
 The default graph includes both macOS targets and Windows x64. Explicit Windows
 builds select the Windows target from the build, including on ARM64 hosts.
 Use the tooling pinned by an older SDK revision to verify its historical index.
