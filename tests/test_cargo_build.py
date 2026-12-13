@@ -2,14 +2,23 @@ import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sdk_tooling.cargo_build import compile_units, verify_units
+from sdk_tooling.cargo_build import compile_darwin_slices, compile_units, verify_units
 from tests.cargo_build_fixtures import FIXTURE_PACKAGE, FIXTURE_UNIT, fixture_dependencies
 
 TARGET = "x86_64-pc-windows-msvc"
+
+
+def cargo_output(artifacts, *, complete=True):
+    messages = list(artifacts)
+    if complete:
+        messages.append({"reason": "build-finished", "success": True})
+    return "\n".join(map(json.dumps, messages)).encode("utf-8")
 
 
 class CargoBuildTests(unittest.TestCase):
@@ -44,10 +53,7 @@ class CargoBuildTests(unittest.TestCase):
         } | values
 
     def compile(self, artifacts, *, complete=True):
-        messages = list(artifacts)
-        if complete:
-            messages.append({"reason": "build-finished", "success": True})
-        output = "\n".join(map(json.dumps, messages)).encode("utf-8")
+        output = cargo_output(artifacts, complete=complete)
         with patch(
             "sdk_tooling.cargo_build.subprocess.run", return_value=SimpleNamespace(stdout=output)
         ) as run:
@@ -117,6 +123,82 @@ class CargoBuildTests(unittest.TestCase):
                 self.compile([artifact])
         with self.assertRaisesRegex(ValueError, "successful native build"):
             self.compile([self.artifact(self.library)], complete=False)
+
+    def test_darwin_slices_use_target_order_and_the_supplied_cargo_environment(self):
+        targets = ("x86_64-apple-darwin", "aarch64-apple-darwin")
+        paths = [self.target_dir / target / "release/libfixture.dylib" for target in targets]
+        install_name = "@rpath/CFixture.framework/Versions/A/CFixture"
+        deployment = "-Clink-arg=-mmacosx-version-min=26.0"
+        remap = "--remap-path-prefix=/local checkout=/workspace"
+        env = {"MACOSX_DEPLOYMENT_TARGET": "25.0", "RUSTFLAGS": "-v -Cdebuginfo=2"}
+
+        def compile_slices(environment):
+            outputs = [
+                SimpleNamespace(stdout=cargo_output([self.artifact(path)])) for path in paths
+            ]
+            with patch("sdk_tooling.cargo_build.subprocess.run", side_effect=outputs) as run:
+                libraries, units = compile_darwin_slices(
+                    root=self.root,
+                    package="fixture-ffi",
+                    packages_by_target={target: iter(self.graph.packages) for target in targets},
+                    library="fixture",
+                    install_name=install_name,
+                    minimum_macos="26.0",
+                    target_directory=self.target_dir,
+                    env=environment,
+                )
+            self.assertEqual(libraries, paths)
+            self.assertEqual(list(units), list(targets))
+            self.assertEqual(list(units.values()), [[FIXTURE_UNIT], [FIXTURE_UNIT]])
+            calls = run.call_args_list
+            commands = [call.args[0] for call in calls]
+            self.assertEqual(
+                [command[command.index("--target") + 1] for command in commands], list(targets)
+            )
+            for call in calls:
+                self.assertEqual(call.kwargs["cwd"], self.root)
+                self.assertEqual(call.kwargs["env"]["MACOSX_DEPLOYMENT_TARGET"], "26.0")
+                self.assertEqual(call.kwargs["env"]["CARGO_TARGET_DIR"], str(self.target_dir))
+                self.assertEqual(call.kwargs["env"]["CARGO_PROFILE_RELEASE_STRIP"], "none")
+                self.assertEqual(call.kwargs["env"]["ZERO_AR_DATE"], "1")
+                self.assertEqual(
+                    call.args[0][-5:],
+                    [
+                        f"-Clink-arg=-Wl,-install_name,{install_name}",
+                        "-Clink-arg=-Xlinker",
+                        "-Clink-arg=-oso_prefix",
+                        "-Clink-arg=-Xlinker",
+                        f"-Clink-arg={self.target_dir}/",
+                    ],
+                )
+            return calls[0].kwargs["env"]["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+
+        self.assertEqual(compile_slices(env), ["-v", "-Cdebuginfo=2", deployment])
+        self.assertEqual(env["MACOSX_DEPLOYMENT_TARGET"], "25.0")
+        self.assertEqual(compile_slices(env | {"CARGO_ENCODED_RUSTFLAGS": ""}), [deployment])
+        self.assertEqual(
+            compile_slices(env | {"CARGO_ENCODED_RUSTFLAGS": f"{deployment}\x1f{remap}"}),
+            [remap, deployment],
+        )
+
+    def test_cargo_failure_keeps_rendered_diagnostics_and_the_original_exit(self):
+        messages = [
+            {"reason": "compiler-message", "message": None},
+            {"reason": "compiler-message", "message": {"rendered": "error: invalid source\n"}},
+        ]
+        output = b"not cargo JSON\n" + "\n".join(map(json.dumps, messages)).encode()
+        failure = subprocess.CalledProcessError(101, ["cargo"], output=output)
+        stderr = StringIO()
+        with (
+            patch("sdk_tooling.cargo_build.subprocess.run", side_effect=failure),
+            redirect_stderr(stderr),
+            self.assertRaises(subprocess.CalledProcessError) as raised,
+        ):
+            compile_units(
+                graph=self.graph, target=TARGET, library=self.library, env=self.env, rustc_args=()
+            )
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(stderr.getvalue(), "error: invalid source\n")
 
     def test_receipt_rejects_missing_unresolved_or_inconsistent_units(self):
         cases = [

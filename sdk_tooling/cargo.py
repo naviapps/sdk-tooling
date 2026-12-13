@@ -20,6 +20,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from . import runtime_notices
+from .cargo_build import rustflags
 from .git_context import (
     INSPECTION_OPTIONS,
     inspection_environment,
@@ -35,14 +36,6 @@ _SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "_
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
 _REGISTRY_UPSTREAM = "RegistryUpstream"
-
-
-def rustflags(env):
-    """Read Cargo's flags without shell unquoting, honoring even empty encoded values."""
-    encoded = env.get("CARGO_ENCODED_RUSTFLAGS")
-    if encoded is None:
-        return env.get("RUSTFLAGS", "").split()
-    return encoded.split("\x1f") if encoded else []
 
 
 def build_script_targets(package):
@@ -464,6 +457,9 @@ class CargoDependencies:
         self.workspace_packages = [p for p in self.packages if p["id"] in workspace]
         self._workspace = workspace
         self._features = features
+
+    def packages_for_target(self, target):
+        return (package for package in self.packages if target in self._features[package["id"]])
 
     def _registry(self, package, record):
         crate = Path(package["manifest_path"]).parent

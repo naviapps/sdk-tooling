@@ -12,8 +12,7 @@ from types import MappingProxyType
 
 from . import rust_tools, windows_msvc, workspaces
 from .artifacts import build_lock, file_sha256, files, hashes, publish, stage_native, write_json
-from .cargo import rustflags
-from .cargo_build import compile_units, verify_units
+from .cargo_build import compile_units, rustflags, verify_units
 from .ffi import tool_input_hashes
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 

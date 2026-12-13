@@ -305,12 +305,19 @@ may be declared in the FFI manifest or inherited from the workspace. Registry
 notice selection and Rust runtime validation share the optional notice directory
 and reject parent paths or symlinked ancestors.
 
-Applications that already own their Rust build and receipts can use the standalone
-`sdk_tooling/macos_framework.py` module from a pinned SDK Tooling revision. Pass
-two compiled dylib paths, relative header names and bytes, the module map and
+Applications with product-owned receipts can use the standalone native helpers
+from a pinned SDK Tooling revision. `compile_darwin_slices` in
+`sdk_tooling/cargo_build.py` takes the selected Cargo package descriptors per
+target, library stem, install name, deployment version and build environment.
+It builds offline, admits the expected dylibs from Cargo's compiler-artifact
+messages and returns the library paths in target order and the recorded Cargo
+units per target. Callers provide their own dependency provenance and remaps.
+
+Pass the two dylib paths, relative header names and bytes, the module map and
 notice bytes to `create_xcframework`. It stages a versioned framework, checks the
 Mach-O slices and signs the bundle ad hoc before running Xcode's XCFramework
-packager. `verify_library` checks the architecture, minimum OS, install name and
+packager. In the same `sdk_tooling/macos_framework.py` module, `verify_library`
+checks the architecture, minimum OS, install name and
 public symbols. `verify_signature` checks the staged framework's signature.
 Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
 SHA-256 digests of regular files and literal in-bundle symlinks. It checks the

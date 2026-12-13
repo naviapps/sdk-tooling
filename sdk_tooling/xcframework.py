@@ -21,7 +21,7 @@ from .artifacts import (
     write_json,
 )
 from .cargo import build_script_targets
-from .cargo_build import compile_units, verify_units
+from .cargo_build import compile_darwin_slices, verify_units
 from .ffi import DARWIN_TARGETS, FfiProduct, tool_input_hashes
 from .manifest import (
     DEFAULT_FFI,
@@ -419,12 +419,7 @@ class XcframeworkBuilder(FfiProduct):
     def _build(self, env):
         if sys.platform != "darwin":
             raise ValueError("XCFramework generation requires native macOS tools")
-        env = dict(
-            env or os.environ,
-            MACOSX_DEPLOYMENT_TARGET=self.minimum_macos,
-            CARGO_PROFILE_RELEASE_STRIP="none",
-            ZERO_AR_DATE="1",
-        )
+        env = dict(env or os.environ, MACOSX_DEPLOYMENT_TARGET=self.minimum_macos)
         compiler = run("rustc", "--version", "--verbose", env=env)
         if not compiler.startswith("rustc " + self.compiler + " "):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
@@ -434,31 +429,20 @@ class XcframeworkBuilder(FfiProduct):
         notice_files = self.capture_notices(notice_graph, env)
         dependencies = graph.configure_remaps(env)
         script_roots = self._build_script_roots(graph.workspace_packages)
-        env["CARGO_TARGET_DIR"] = str(self.target_directory)
-        env["CARGO_ENCODED_RUSTFLAGS"] += (
-            "\x1f-Clink-arg=-mmacosx-version-min=" + self.minimum_macos
-        )
         before_directories = self._build_script_inventory(script_roots)[1]
         previous_outputs = self._installed_product()
-        # Let the final library link lay out Mach-O with its installed name.
-        cargo_build = {}
-        for target in self.targets:
-            cargo_build[target] = compile_units(
-                graph=graph,
-                target=target,
-                library=self.target_directory
-                / target
-                / "release"
-                / ("lib" + self.library + ".dylib"),
-                env=env,
-                rustc_args=(
-                    f"-Clink-arg=-Wl,-install_name,{self._install_name}",
-                    "-Clink-arg=-Xlinker",
-                    "-Clink-arg=-oso_prefix",
-                    "-Clink-arg=-Xlinker",
-                    f"-Clink-arg={self.target_directory.resolve()}/",
-                ),
-            )
+        libraries, cargo_build = compile_darwin_slices(
+            root=self.root,
+            package=self.package,
+            packages_by_target={
+                target: graph.packages_for_target(target) for target in self.targets
+            },
+            library=self.library,
+            install_name=self._install_name,
+            minimum_macos=self.minimum_macos,
+            target_directory=self.target_directory,
+            env=env,
+        )
         production = self._production_sources(tool_inputs[DEP_INFO_PARSER.as_posix()], env)
         source_inputs, script_directories = self._input_snapshot(
             production, build_script_roots=script_roots
@@ -482,10 +466,7 @@ class XcframeworkBuilder(FfiProduct):
                 bundle_identifier=self.bundle_identifier,
                 version=self.version,
                 minimum_macos=self.minimum_macos,
-                libraries=(
-                    self.target_directory / target / "release" / ("lib" + self.library + ".dylib")
-                    for target in self.targets
-                ),
+                libraries=libraries,
                 headers={
                     header.relative_to(self.ffi / "include").as_posix(): header.read_bytes()
                     for header in self.headers

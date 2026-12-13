@@ -659,12 +659,15 @@ class NativeInputsTests(unittest.TestCase):
 
         def cached_build(*args, **kwargs):
             added.mkdir(exist_ok=True)
+            return [], {}
 
         with (
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
             patch("sdk_tooling.xcframework.run", return_value="rustc 1.99.1 fixture"),
             patch.object(self.builder, "prepare_dependencies") as dependencies,
-            patch("sdk_tooling.xcframework.compile_units", side_effect=cached_build) as cargo,
+            patch(
+                "sdk_tooling.xcframework.compile_darwin_slices", side_effect=cached_build
+            ) as cargo,
             patch("sdk_tooling.xcframework.dep_info_sources", return_value=self.production),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
@@ -674,7 +677,10 @@ class NativeInputsTests(unittest.TestCase):
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "directories changed during build"):
                 self.builder.build()
-        self.assertEqual(cargo.call_count, len(self.builder.targets))
+        cargo.assert_called_once()
+        self.assertEqual(
+            list(cargo.call_args.kwargs["packages_by_target"]), list(self.builder.targets)
+        )
         publish.assert_not_called()
         self.assertEqual(artifacts_before, hashes(files(self.root / "Artifacts"), self.root))
 
@@ -691,7 +697,7 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(self.builder, "tool_inputs", side_effect=[before, after]),
             patch.object(self.builder, "prepare_dependencies") as dependencies,
             patch("sdk_tooling.xcframework.dep_info_sources", return_value=self.production),
-            patch("sdk_tooling.xcframework.compile_units"),
+            patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=([], {})),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
             graph = Mock()
@@ -724,12 +730,14 @@ class NativeInputsTests(unittest.TestCase):
         graph = Mock(workspace_packages=[])
         graph.configure_remaps.side_effect = self.fixture_remaps
         accepted = hashes(files(self.root / "Artifacts"), self.root)
+        libraries = [self.root / "compiled-arm64.dylib", self.root / "compiled-x86_64.dylib"]
+        units = dict.fromkeys(self.builder.targets, [FIXTURE_UNIT])
         with (
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
             patch("sdk_tooling.xcframework.run", return_value="rustc 1.99.1 fixture"),
             patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
             patch("sdk_tooling.xcframework.dep_info_sources", return_value=self.production),
-            patch("sdk_tooling.xcframework.compile_units", return_value=[FIXTURE_UNIT]),
+            patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=(libraries, units)),
             patch("sdk_tooling.xcframework.abi_probe_architecture", return_value="arm64"),
             patch("sdk_tooling.macos_framework.create_xcframework") as assemble,
             patch("sdk_tooling.xcframework.publish_framework") as publish,
@@ -741,6 +749,7 @@ class NativeInputsTests(unittest.TestCase):
             b"ThirdParty/fixture-registry-1.0.0/LICENSE =====\n" + original,
             assemble.call_args.kwargs["notices"],
         )
+        self.assertEqual(assemble.call_args.kwargs["libraries"], libraries)
         self.assertFalse((self.root / "ThirdParty/fixture-registry-1.0.0").exists())
         publish.assert_not_called()
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
