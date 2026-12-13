@@ -189,6 +189,7 @@ def select_environment(host, target, environment, *, capture=None, include_resou
         "01-vswhere",
         [
             str(vswhere),
+            "-utf8",
             "-latest",
             "-products",
             "*",

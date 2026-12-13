@@ -221,6 +221,7 @@ class WindowsToolsTests(unittest.TestCase):
             self.assertEqual(env[f"CARGO_TARGET_{target}_LINKER"], str(tools / "link.exe"))
             self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
             self.assertEqual(command.call_count, 2)
+            self.assertIn("-utf8", command.call_args_list[0].args[0])
             script = command.call_args_list[1].args[0]
             self.assertIn(f'/d /u /s /c "call "{root / "Common7/Tools/VsDevCmd.bat"}"', script)
 
