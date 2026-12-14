@@ -70,7 +70,7 @@ def _render_header(executable, config, source, package, *, process, dependency_m
     )
 
 
-def _render(root, packages, executable=None, env=None):
+def _render(root, packages, executable, env=None):
     outputs = {}
     retained = {}
     generated = {}
@@ -109,9 +109,6 @@ def _render(root, packages, executable=None, env=None):
             files = {
                 module_map: c_abi.module_map(module, name, umbrella=settings.get("umbrella", True))
             }
-            if executable is None:
-                outputs.update(files)
-                continue
             header = ffi / "include" / name
             files[header] = render_header(ffi / "cbindgen.toml", ffi / "src/lib.rs", package)
             windows = ffi / "cbindgen-windows.toml"
@@ -172,13 +169,6 @@ def prepare_generated(root, *, env=None, product=None, verify=False):
         if verify:
             _verify_retained(root, retained)
         _publish(root, outputs)
-
-
-def prepare_module_maps(root):
-    """Stage generated module names for archive planning without rendering headers."""
-    root, packages = _selected_packages(root, None, generated_only=True)
-    outputs, _, _ = _render(root, packages)
-    _publish(root, outputs)
 
 
 def run_operation(args, *, root):

@@ -24,13 +24,16 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.sdk = self.workspace / "sdk"
         self.sdk.mkdir()
         fixture_git(self.sdk, "init", "--quiet")
-        (self.sdk / ".gitignore").write_text("/.native-build/\n", encoding="utf-8")
+        (self.sdk / ".gitignore").write_text(
+            "/.native-build/\n/Artifacts/CFixture.xcframework/\n/Artifacts/native-build.json\n",
+            encoding="utf-8",
+        )
         self.source = self.sdk / "Cargo.toml"
         self.source.write_text("[workspace]\n", encoding="utf-8")
         self.artifact = self.sdk / "Artifacts/CFixture.xcframework"
         self.library = self.artifact / "CFixture.framework/Versions/A/CFixture"
         self.library.parent.mkdir(parents=True)
-        self.library.write_bytes(b"binary from committed checkout")
+        self.library.write_bytes(b"generated framework binary")
         self.library.chmod(0o755)
         self.alias = self.library.parent.parent.parent / "CFixture"
         self.alias.symlink_to("Versions/A/CFixture")
@@ -46,10 +49,12 @@ class XcframeworkArchiveTests(unittest.TestCase):
             receipt=self.receipt,
             _verify_receipt=Mock(),
         )
-        self.products = {"fixture": self.product}
-        patcher = patch("sdk_tooling.xcframework_archive.xcframeworks", return_value=self.products)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.select_products = self.enterContext(
+            patch(
+                "sdk_tooling.xcframework_archive.xcframeworks",
+                return_value={"fixture": self.product},
+            )
+        )
 
     def record(self):
         self.receipt.write_text(
@@ -90,7 +95,7 @@ class XcframeworkArchiveTests(unittest.TestCase):
 
     def test_archives_ignore_timestamps_and_preserve_links_and_modes(self):
         fixture_git(self.sdk, "checkout", "--quiet", "--detach", self.revision)
-        self.library.write_bytes(b"regenerated binary and tracked framework receipt")
+        self.library.write_bytes(b"regenerated framework binary")
         self.record()
         first = archive_xcframeworks(self.sdk, self.workspace / "first", revision=self.revision)
         os.utime(self.library, (1, 1))
@@ -113,6 +118,7 @@ class XcframeworkArchiveTests(unittest.TestCase):
             self.assertTrue(stat.S_ISLNK(link.external_attr >> 16))
             self.assertEqual(archive.read(link), b"Versions/A/CFixture")
             self.assertEqual(stat.S_IMODE(executable.external_attr >> 16), 0o755)
+            self.assertEqual(archive.read(executable), self.library.read_bytes())
         self.assertEqual(self.product._verify_receipt.call_count, 2)
         for call in self.product._verify_receipt.call_args_list:
             self.assertEqual(call.args, (json.loads(self.receipt.read_bytes()),))
@@ -132,6 +138,20 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.product._verify_receipt.assert_not_called()
         self.assertFalse(destination.exists())
 
+    def test_rejects_a_modified_tracked_framework_before_preparing_headers(self):
+        fixture_git(self.sdk, "add", "--force", "--", self.library)
+        fixture_git(self.sdk, "commit", "--quiet", "-m", "Track the framework binary")
+        self.library.write_bytes(b"edited tracked framework")
+        destination = self.workspace / "archive"
+        with (
+            patch("sdk_tooling.xcframework_archive.prepare_generated") as headers,
+            self.assertRaisesRegex(ValueError, "must be clean"),
+        ):
+            archive_xcframeworks(self.sdk, destination)
+        headers.assert_not_called()
+        self.select_products.assert_not_called()
+        self.assertFalse(destination.exists())
+
     def test_verifies_generated_headers_only_after_the_clean_source_check(self):
         self.source.write_text("dirty source", encoding="utf-8")
         destination = self.workspace / "archive"
@@ -149,6 +169,7 @@ class XcframeworkArchiveTests(unittest.TestCase):
             headers.side_effect = ValueError("headers differ")
             archive_xcframeworks(self.sdk, destination)
         headers.assert_called_once_with(self.sdk, verify=True)
+        self.select_products.assert_not_called()
         self.product._verify_receipt.assert_not_called()
         self.assertFalse(destination.exists())
 

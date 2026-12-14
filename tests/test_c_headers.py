@@ -182,22 +182,6 @@ class CHeaderTests(unittest.TestCase):
         self.tool.assert_not_called()
         self.generator.assert_not_called()
 
-    def test_archive_planning_repairs_generated_maps_without_rendering_headers(self):
-        manifest = self.root / "crates/ffi/Cargo.toml"
-        manifest.write_bytes(manifest.read_bytes() + b"generated = true\n")
-        generated = self.write("crates/ffi/module.modulemap", b"stale ignored map\n")
-        handwritten = self.write("crates/beta/module.modulemap", b"handwritten module\n")
-        header = self.write("crates/ffi/include/alpha.h", b"header for the producer to verify\n")
-
-        c_headers.prepare_module_maps(self.root)
-
-        self.assertEqual(
-            generated.read_bytes(),
-            b'framework module CAlpha {\n  umbrella header "alpha.h"\n  export *\n}\n',
-        )
-        self.assertEqual(handwritten.read_bytes(), b"handwritten module\n")
-        self.assertEqual(header.read_bytes(), b"header for the producer to verify\n")
-        self.tool.assert_not_called()
         self.generator.assert_not_called()
 
     def test_xcframework_verify_compares_and_stages_generated_headers_once(self):

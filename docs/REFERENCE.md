@@ -469,9 +469,10 @@ each ZIP and receipt. Download the verification output from the completed run:
 gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-xcframeworks-*'
 ```
 
-Build, verify, and archive with the same SDK Tooling revision. Commit manually
-retained notice inputs before the release build. Pass the archive command a new
-destination outside the SDK checkout.
+Build, verify, and archive with the same SDK Tooling revision. Commit source and
+retained notice inputs. Ignore generated declarations, frameworks, and receipts.
+The archive command checks the clean checkout before preparing generated
+declarations and again before publishing. Use a new destination outside the SDK checkout.
 
 ```sh
 sdk-tooling xcframework-archive --output /absolute/path/to/archives

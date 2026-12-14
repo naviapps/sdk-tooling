@@ -8,7 +8,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from .artifacts import build_lock, copy_sha256, file_sha256, write_json
-from .c_headers import prepare_generated, prepare_module_maps
+from .c_headers import prepare_generated
 from .git_context import checkout_status
 from .macos_framework import framework_link_sha256, framework_members
 from .xcframework import xcframeworks
@@ -16,17 +16,12 @@ from .xcframework import xcframeworks
 INDEX = "xcframeworks.json"
 
 
-def _check_source(root, expected, products):
-    exclusions = [
-        ":(top,exclude,literal)" + path.relative_to(root).as_posix()
-        for product in products
-        for path in (product.artifact, product.receipt)
-    ]
-    revision, dirty = checkout_status(root, ".", *exclusions, isolated=True)
+def _check_source(root, expected):
+    revision, dirty = checkout_status(root, isolated=True)
     if not re.fullmatch(r"[0-9a-f]{40}", revision or "") or expected not in (None, revision):
         raise ValueError("Archive requires the exact committed SDK revision")
     if dirty:
-        raise ValueError("SDK source outside declared generated artifacts must be clean")
+        raise ValueError("The SDK checkout must be clean before archiving")
     return revision
 
 
@@ -72,15 +67,14 @@ def _archive_product(product, receipt, record, stage):
 def archive_xcframeworks(root, output, *, revision=None):
     """Archive native products only after verification against their SDK source."""
     root = Path(root).resolve(strict=True)
-    prepare_module_maps(root)
-    products = tuple(xcframeworks(root).values())
     output = Path(output)
     output = output.parent.resolve() / output.name
     if output.is_relative_to(root) or output.exists() or output.is_symlink():
         raise ValueError("Archive output must be a new directory outside the SDK checkout")
     with build_lock(root / ".native-build"):
-        revision = _check_source(root, revision, products)
+        revision = _check_source(root, revision)
         prepare_generated(root, verify=True)
+        products = tuple(xcframeworks(root).values())
         names = {INDEX.casefold()}
         receipts = []
         for product in products:
@@ -108,7 +102,7 @@ def archive_xcframeworks(root, output, *, revision=None):
                 for product, (receipt, record) in zip(products, receipts, strict=True)
             }
             write_json(stage / INDEX, {"schema": 1, "revision": revision, "artifacts": artifacts})
-            _check_source(root, revision, products)
+            _check_source(root, revision)
             if output.exists() or output.is_symlink():
                 raise ValueError("Archive output already exists")
             stage.rename(output)
