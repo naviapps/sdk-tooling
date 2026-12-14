@@ -79,42 +79,25 @@ class PublicDistributionTests(unittest.TestCase):
     @unittest.skipUnless(
         os.name == "posix" and shutil.which("make", path=os.defpath), "Needs POSIX Make"
     )
-    def test_external_make_uses_the_selected_cli_and_respects_overrides(self):
-        tooling = self.root.parent / "Tooling's $ source"
-        shutil.copytree(
-            CLI.parents[1] / "sdk_tooling",
-            tooling / "sdk_tooling",
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
-        self.cli = tooling / "ci" / CLI.name
-        self.cli.parent.mkdir()
-        shutil.copyfile(CLI, self.cli)
+    def test_external_make_receives_only_its_declared_arguments(self):
         (self.root / "Makefile").write_text(
-            "SDK_TOOLING ?= false\ncheck:\n\t@$(SDK_TOOLING) distribution plan\n",
+            "SDK_TOOLING ?= make-default\ncheck:\n\t@echo $(SDK_TOOLING)\n",
             encoding="utf-8",
         )
         env = dict(os.environ, PATH=os.defpath)
         env.pop("SDK_TOOLING", None)
-        for declared, override, expected in (
-            (["make", "check"], None, f'"{self.host}":'),
-            (["sh", "-c", "make check"], None, f'"{self.host}":'),
-            (["make", "check"], "echo environment-cli", "environment-cli distribution plan"),
-            (["sh", "-c", "make check"], "echo wrapper-cli", "wrapper-cli distribution plan"),
-            (
-                ["make", "check", "SDK_TOOLING=echo explicit-cli"],
-                None,
-                "explicit-cli distribution plan",
-            ),
+        for declared, expected in (
+            (["make", "check"], "make-default"),
+            (["make", "check", "SDK_TOOLING=explicit-cli"], "explicit-cli"),
         ):
-            with self.subTest(override=override, declared=declared):
+            with self.subTest(declared=declared):
                 self.manifest.write_text(
                     f"[distribution.{self.host}]\ncommands = {json.dumps([declared])}\n",
                     encoding="utf-8",
                 )
-                child_env = env if override is None else dict(env, SDK_TOOLING=override)
-                check = self.invoke("check", env=child_env)
+                check = self.invoke("check", env=env)
                 self.assertEqual(check.returncode, 0, check.stderr)
-                self.assertIn(expected, check.stdout)
+                self.assertEqual(check.stdout.splitlines()[-1], expected)
 
     def test_fully_empty_and_unknown_platform_plans_are_rejected(self):
         for declaration in (

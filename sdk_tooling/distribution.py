@@ -1,14 +1,13 @@
 """Read and execute a repository's distribution plan."""
 
 import json
-import os
 import re
 import subprocess
 import sys
 from functools import partial
 from pathlib import Path
 
-from .adapters import make_tooling_command, python_command, tooling_command
+from .adapters import python_command, tooling_command
 from .manifest import read_section
 from .workspaces import temporary_workspace
 
@@ -86,9 +85,6 @@ def execute(plan, root, platform):
     if platform != HOSTS.get(sys.platform):
         raise ValueError(f"The {platform} plan requires a {platform} host")
     tooling = Path(__file__).resolve().parents[1]
-    env = None
-    if platform != "windows" and "SDK_TOOLING" not in os.environ:
-        env = dict(os.environ, SDK_TOOLING=make_tooling_command(tooling_command(root=root)))
     launchers = {
         "sdk-tooling": partial(tooling_command, root=root),
         "python": partial(python_command, root),
@@ -97,7 +93,7 @@ def execute(plan, root, platform):
         for declared in plan[platform]:
             argv = expand_command(declared, temp=scratch, tooling=tooling)
             print("[distribution]", *argv, flush=True)
-            subprocess.run(resolve_command(argv, launchers), cwd=root, env=env, check=True)
+            subprocess.run(resolve_command(argv, launchers), cwd=root, check=True)
 
 
 def add_command(commands):

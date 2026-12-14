@@ -16,7 +16,6 @@ adapters = import_module("sdk_tooling.adapters")
 c_headers = import_module("sdk_tooling.c_headers")
 manifest = import_module("sdk_tooling.manifest")
 distribution = import_module("sdk_tooling.distribution")
-DARWIN_TARGETS = import_module("sdk_tooling.ffi").DARWIN_TARGETS
 exact_cbindgen_pin = import_module("sdk_tooling.hosted_windows").exact_cbindgen_pin
 git_context = import_module("sdk_tooling.git_context")
 
@@ -140,12 +139,32 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
         sdk_cli = pinned_cli(tooling)
     except ValueError:
         raise ValueError("Pinned SDK Tooling must provide ci/run_sdk_tooling.py") from None
+
+    swift_package = False
+    if xcframework_output is not None:
+        tracked = run(
+            source,
+            env,
+            "git",
+            "ls-tree",
+            "--name-only",
+            env["GITHUB_SHA"],
+            "--",
+            "Artifacts",
+            "Package.swift",
+            "mise.toml",
+            stdout=subprocess.PIPE,
+        ).splitlines()
+        if "Artifacts" in tracked:
+            raise ValueError("Hosted XCFramework distribution requires source-only SDK checkouts")
+        swift_package = "Package.swift" in tracked
+        if swift_package and "mise.toml" not in tracked:
+            raise ValueError("Swift distribution requires a checked-in mise.toml")
+
     if platform != "windows" and (source / "mise.toml").is_file():
         run(source, env, "mise", "trust", "mise.toml")
         run(source, env, "mise", "install")
         prefix = ("mise", "exec", "--")
-        # Historical Make targets select this checked-out producer.
-        env = dict(env, SDK_TOOLING=adapters.make_tooling_command(sdk_cli))
 
     # Host setup may have changed the manifest. Check the producer's interpretation
     # against the admitted plan before it executes any SDK command.
@@ -157,46 +176,12 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
     if xcframework_output is None:
         return
 
-    # Historical SDKs test the pristine tracked frameworks before a fresh build.
-    # Source-only SDKs can reuse any verified build produced by the distribution plan.
-    makefiles = {"GNUmakefile", "Makefile", "makefile"}
-    tracked = set(
-        run(
-            source,
-            env,
-            "git",
-            "ls-tree",
-            "--name-only",
-            env["GITHUB_SHA"],
-            "--",
-            "Artifacts",
-            "Package.swift",
-            "mise.toml",
-            *sorted(makefiles),
-            stdout=subprocess.PIPE,
-        ).splitlines()
-    )
-    commands = plan[platform]
-    # The pinned producer has already performed both steps for historical plans.
-    if ["sdk-tooling", "distribution", "prepare-rust"] not in commands:
-        for command in (
-            ["rustup", "target", "add", *DARWIN_TARGETS],
-            ["cargo", "fetch", "--locked"],
-        ):
-            if command not in commands:
-                run(source, env, *prefix, *command)
-    build = () if "Artifacts" in tracked else ("--ensure",)
-    run(source, env, *prefix, *sdk_cli, "xcframework", *build)
-    if "Package.swift" in tracked:
-        if tracked & makefiles:
-            run(source, env, *prefix, "make", "test")
-        elif "mise.toml" in tracked:
-            run(source, env, "mise", "run", "--skip-deps", "test")
-        else:
-            raise ValueError("Swift distribution requires a checked-in mise.toml or Makefile")
+    run(source, env, *prefix, *sdk_cli, "xcframework", "--ensure")
+    if swift_package:
+        run(source, env, "mise", "run", "--skip-deps", "test")
         run(source, env, *prefix, *sdk_cli, "swift-consumer", "--distribution")
 
-    # Older producer revisions need the explicit generated-header check.
+    # Check both checked-in and generated declarations before archiving.
     if c_headers.has_generated_products(source):
         run(source, env, *prefix, *sdk_cli, "c-headers", "check")
     run(
@@ -253,7 +238,7 @@ def main(argv=None):
     env = child_environment(args.revision)
     verify_checkout(source, args.revision, sdk_repository, env, require_main=True)
     plan = distribution.load_plan(source)
-    pin = adapters.producer_tooling_revision(source, f"https://github.com/{repository}.git")
+    pin = manifest.tooling_revision(source)
     if args.mode == "plan":
         write_output(**workflow_plan(source, plan, pin))
         return

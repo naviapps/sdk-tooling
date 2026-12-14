@@ -104,7 +104,8 @@ The check runs the SDK's plan for the current platform. See the SDK's setup guid
 for its native toolchain requirements.
 
 Maintainers with write access to the Tooling repository can run the
-[distribution workflow][distribution workflow] for an SDK revision on `main`:
+[distribution workflow][distribution workflow] for an SDK revision on `main`
+with its producer pinned in `sdk-tooling.toml`.
 
 ```sh
 gh workflow run check-sdk-distribution.yml --repo naviapps/sdk-tooling \

@@ -43,10 +43,8 @@ def read_section(root, name, *, required=True):
 
 
 def tooling_revision(root):
-    """Return the producer's declared immutable tooling revision, if present."""
-    settings = read_section(root, "tooling", required=False)
-    if settings is None:
-        return None
+    """Read the producer's required immutable tooling revision."""
+    settings = read_section(root, "tooling")
     revision = settings.get("revision")
     if (
         settings.keys() != {"revision"}

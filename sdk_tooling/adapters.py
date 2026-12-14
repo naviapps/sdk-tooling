@@ -2,7 +2,6 @@
 
 import os
 import re
-import shlex
 import subprocess
 import sys
 import tomllib
@@ -14,7 +13,7 @@ from uuid import uuid4
 
 from .artifacts import hashes
 from .git_context import repository_environment, source_url
-from .manifest import MANIFEST, tooling_revision
+from .manifest import MANIFEST
 from .quality_core import EXCLUDED
 
 _TOOLING_ROOT = Path(__file__).resolve().parents[1]
@@ -51,9 +50,6 @@ else:
     sys.argv = [str(path), *arguments]
     runpy.run_path(str(path), run_name="__main__")
 """
-# Make recipes require the bootstrap to occupy a single command-line argument
-# without literal newlines. repr preserves the readable Python source above.
-_PYTHON_BOOTSTRAP = f"exec({_FIXTURE_BOOTSTRAP!r})"
 
 
 def python_command(root, *arguments):
@@ -65,7 +61,7 @@ def python_command(root, *arguments):
         "-B",
         "-S",
         "-c",
-        _PYTHON_BOOTSTRAP,
+        f"exec({_FIXTURE_BOOTSTRAP!r})",
         str(_TOOLING_ROOT),
         str(Path(root).resolve(strict=True)),
         *map(str, arguments),
@@ -74,11 +70,6 @@ def python_command(root, *arguments):
 
 def tooling_command(*arguments, root=None):
     return python_command(root or Path.cwd(), "-m", "sdk_tooling", *arguments)
-
-
-def make_tooling_command(argv):
-    """Quote the selected CLI for use in a POSIX Make recipe."""
-    return shlex.join(argv).replace("$", "$$")
 
 
 def load(name):
@@ -98,20 +89,6 @@ def mise_configuration(root):
     if path.resolve() != path or not path.is_file():
         raise ValueError("Expected an ordinary mise.toml at the SDK root")
     return tomllib.loads(path.read_text(encoding="utf-8"))
-
-
-def producer_tooling_revision(root, repository_url):
-    """Read the declared pin or the exact task used by historical producers."""
-    source_url(repository_url)
-    if revision := tooling_revision(root):
-        return revision
-    tasks = mise_configuration(root).get("tasks")
-    task = tasks.get("sdk-tooling") if isinstance(tasks, dict) else None
-    command = task.get("run") if isinstance(task, dict) else None
-    pattern = rf"uvx --from git\+{re.escape(repository_url)}@([a-f0-9]{{40}}) sdk-tooling"
-    if isinstance(command, str) and (match := re.fullmatch(pattern, command)):
-        return match[1]
-    raise ValueError("Declare [tooling].revision or an exact legacy SDK Tooling pin in mise.toml")
 
 
 def pinned_tooling(checkout, *, repository_url, revision):

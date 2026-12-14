@@ -164,9 +164,6 @@ Keep only the platforms and operations the SDK supports. The host tables are
 `macos`, `windows`, and `linux`. Each command is an argument array executed
 from the SDK root. `sdk-tooling` uses the selected CLI. `python` runs a checkout-owned
 script or `-m` module with that CLI's interpreter and SDK Tooling available for import.
-On macOS and Linux, the plan passes the selected CLI in `SDK_TOOLING` when the
-environment leaves it unset. Historical Make targets read this variable. An
-explicit Make argument can override it.
 `{temp}` expands to a fresh directory shared by the commands in one check.
 `{tooling}` expands to the selected CLI's package root.
 Accepted arguments retain leading and trailing spaces.
@@ -211,21 +208,19 @@ revision = "<full lowercase SDK Tooling commit SHA>"
 
 The dispatcher checks out the requested SDK commit from `main`, selects the
 producer revision from the workflow repository, and runs the SDK's
-[distribution commands](#distribution-cli). Earlier producers can keep their
-exact `[tasks.sdk-tooling]` pin in `mise.toml`.
+[distribution commands](#distribution-cli).
 
 After host setup, the dispatcher compares the pinned CLI's plan with the plan
-it approved, then runs `distribution check --platform` for that host. macOS and Linux use
-the SDK's mise environment when configured. Historical Make targets receive the
-pinned CLI through `SDK_TOOLING`.
+it approved, then runs `distribution check --platform` for that host.
+macOS and Linux use the SDK's mise environment when configured.
 
 When updating the SDK Tooling pin, remove `--driver-prepares-headers` from
 Windows commands. The selected SDK driver owns any header preparation.
 
 The SDK receives its own commit in `GITHUB_SHA`. The dispatcher clears inherited
 checkout credentials and VM Runner source settings. The Windows fixture launcher
-sets `VM_RUNNER_ARTIFACTS_DIR` for the SDK to record its results. Reproduce a previous run with both its dispatcher revision and
-its producer pin.
+sets `VM_RUNNER_ARTIFACTS_DIR` for the SDK to record its results. Reproduce an
+earlier run with the dispatcher revision and producer pin recorded by that run.
 
 Manual distribution checks on `main` can reuse the Windows x64 cbindgen
 executable for matching Rust and cbindgen pins. The dispatcher validates its
@@ -244,21 +239,20 @@ consumer against the resulting binaries. It uploads
 [framework ZIPs and receipts](#archive-regenerated-xcframeworks). SwiftPM path
 targets still load their artifacts from the SDK checkout.
 
-For a source-only SDK, the macOS plan can prepare frameworks with
-`["sdk-tooling", "xcframework", "--ensure"]`. Before building, declare
+Commit the SDK sources and keep generated frameworks outside Git. The macOS
+plan can prepare frameworks with `["sdk-tooling", "xcframework", "--ensure"]`.
+Declare any required setup commands in the plan, including
 `["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]`
-and `["cargo", "fetch", "--locked"]` in the macOS plan as needed. A Windows plan
+and `["cargo", "fetch", "--locked"]` as needed. A Windows plan
 can start with `["rustup", "install", "--no-self-update"]` to prepare the
 checkout's pinned toolchain. The hosted workflow verifies and reuses a matching
-framework build for the standalone Swift check and archive. For SDK
-commits with tracked frameworks, it runs the SDK-owned distribution checks
-against the pristine checkout before rebuilding for the archive.
+framework build for the standalone Swift check and archive.
 Set `prepare-native: true` in the SDK source workflow. Provide
 `mise run prepare-native` to generate the local framework and declare it as a
 dependency of Swift and C checks that use the framework. If Swift needs other
 local packages or frameworks, prepare those in the macOS plan. The hosted
-workflow runs `mise run --skip-deps test` after the plan and framework build.
-It uses the recorded Make recipe for historical Swift checkouts with a Makefile.
+workflow uses the committed `mise.toml` to run `mise run --skip-deps test` after
+the plan and framework build.
 
 The Windows plan can retain SDK-owned evidence in `VM_RUNNER_ARTIFACTS_DIR`.
 Download the Windows evidence from the successful run with

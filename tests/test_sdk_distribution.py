@@ -12,15 +12,12 @@ from pathlib import Path
 from textwrap import dedent
 from unittest.mock import Mock, patch
 
-from sdk_tooling.adapters import producer_tooling_revision
 from sdk_tooling.distribution import load_plan
+from sdk_tooling.manifest import tooling_revision
 from tests.git_fixtures import fixture_git
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ci/check_distribution.py"
 DISPATCH = runpy.run_path(str(SCRIPT))
-PREPARE_RUST = ["sdk-tooling", "distribution", "prepare-rust"]
-DARWIN_TARGETS = ("rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin")
-LOCKED_FETCH = ("cargo", "fetch", "--locked")
 
 
 class DistributionTests(unittest.TestCase):
@@ -125,7 +122,7 @@ class DistributionTests(unittest.TestCase):
             source = Path(disposable).resolve()
             hosted = {
                 "windows": [
-                    PREPARE_RUST,
+                    ["rustup", "install", "--no-self-update"],
                     ["sdk-tooling", "windows", "-m", "distribution.verify_windows"],
                 ]
             }
@@ -217,7 +214,9 @@ class DistributionTests(unittest.TestCase):
                             )
                         )
                     self.assertEqual(commands, expected)
-                    self.assertIn("shared $$tooling", run.call_args.args[1]["SDK_TOOLING"])
+                    self.assertTrue(
+                        all("SDK_TOOLING" not in call.args[1] for call in run.call_args_list)
+                    )
 
     def test_missing_distribution_launchers_fail_before_running_commands(self):
         with tempfile.TemporaryDirectory() as disposable, patch.object(subprocess, "run") as run:
@@ -272,98 +271,44 @@ class DistributionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"ordinary sdk-tooling\.toml"):
                 select(root, "macos")
 
-    def test_native_generation_follows_pristine_checks_and_archives_the_verified_build(self):
+    def test_hosted_native_generation_requires_a_source_only_checkout(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable).resolve()
-            source = root / "sdk"
-            source.mkdir()
-            (source / "Package.swift").touch()
-            (source / "Makefile").touch()
-            shipped = source / "Artifacts/native-build.json"
-            shipped.parent.mkdir()
-            shipped.write_text("committed artifact\n", encoding="utf-8")
-            git = partial(fixture_git, source)
-            git("init", "--quiet", "--initial-branch=main")
-            git("add", "--", "Package.swift", "Makefile", "Artifacts")
-            git("commit", "--quiet", "-m", "Track framework")
-            revision = git("rev-parse", "HEAD")
-            tooling = root / "pinned tooling"
-            runner = tooling / "ci/run_sdk_tooling.py"
-            runner.parent.mkdir(parents=True)
-            runner.touch()
-            output = root / "generated archive"
-            env = {"GITHUB_SHA": revision}
+            launcher = root / "tooling/ci/run_sdk_tooling.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.touch()
             execute = DISPATCH["execute"]
-            fetch = ["cargo", "fetch", "--locked"]
-            for fetch_in_plan in (False, True):
+            for tracked, message in (
+                ("Artifacts\n", "source-only SDK checkouts"),
+                ("Package.swift\n", "requires a checked-in mise.toml"),
+            ):
                 with (
-                    self.subTest(fetch_in_plan=fetch_in_plan),
+                    self.subTest(tracked=tracked),
                     patch.dict(execute.__globals__) as globals_,
+                    self.assertRaisesRegex(ValueError, message),
                 ):
-                    installed = ["make", "test-installed-consumers"]
-                    plan = {"macos": ([fetch] if fetch_in_plan else []) + [installed]}
-                    invocations = []
-
-                    def run(checkout, environment, *command, stdout=None):
-                        self.assertEqual(checkout, source)
-                        self.assertEqual(environment["GITHUB_SHA"], env["GITHUB_SHA"])
-                        invocations.append(command)
-                        if command[:2] == ("git", "ls-tree"):
-                            return git(*command[1:])
-                        if stdout == subprocess.PIPE:
-                            return json.dumps(plan)
-                        if command[-4:] == ("distribution", "check", "--platform", "macos"):
-                            self.assertEqual(
-                                shipped.read_text(encoding="utf-8"), "committed artifact\n"
-                            )
-
-                    globals_["run"] = run
+                    checked = globals_["run"] = Mock(return_value=tracked)
                     execute(
-                        source,
+                        root,
                         "macos",
-                        plan,
-                        env,
-                        tooling,
-                        xcframework_output=output,
+                        {},
+                        {"GITHUB_SHA": "a" * 40},
+                        launcher.parents[1],
+                        xcframework_output=root / "out",
                     )
-                    pinned_cli = (sys.executable, "-I", "-B", str(runner))
-                    expected = [
-                        (*pinned_cli, "distribution", "plan"),
-                        (*pinned_cli, "distribution", "check", "--platform", "macos"),
-                        (
-                            "git",
-                            "ls-tree",
-                            "--name-only",
-                            revision,
-                            "--",
-                            "Artifacts",
-                            "Package.swift",
-                            "mise.toml",
-                            "GNUmakefile",
-                            "Makefile",
-                            "makefile",
-                        ),
-                        ("rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"),
-                    ]
-                    if not fetch_in_plan:
-                        expected.append(tuple(fetch))
-                    self.assertEqual(
-                        invocations,
-                        [
-                            *expected,
-                            (*pinned_cli, "xcframework"),
-                            ("make", "test"),
-                            (*pinned_cli, "swift-consumer", "--distribution"),
-                            (
-                                *pinned_cli,
-                                "xcframework-archive",
-                                "--output",
-                                str(output),
-                                "--revision",
-                                env["GITHUB_SHA"],
-                            ),
-                        ],
-                    )
+                checked.assert_called_once_with(
+                    root,
+                    {"GITHUB_SHA": "a" * 40},
+                    "git",
+                    "ls-tree",
+                    "--name-only",
+                    "a" * 40,
+                    "--",
+                    "Artifacts",
+                    "Package.swift",
+                    "mise.toml",
+                    stdout=subprocess.PIPE,
+                )
 
     def test_distributor_reuses_the_framework_prepared_by_the_source_plan(self):
         with tempfile.TemporaryDirectory() as disposable:
@@ -382,67 +327,54 @@ class DistributionTests(unittest.TestCase):
             execute = DISPATCH["execute"]
             cli = (sys.executable, "-I", "-B", str(runner))
             output = root / "archive"
-            artifacts = source / "Artifacts"
-            for commands in (
-                [list(DARWIN_TARGETS), list(LOCKED_FETCH), ["make", "check-distribution"]],
-                [
-                    list(DARWIN_TARGETS),
-                    list(LOCKED_FETCH),
-                    ["sdk-tooling", "xcframework", "--ensure"],
-                ],
-                [PREPARE_RUST, ["sdk-tooling", "xcframework", "--ensure"]],
-            ):
-                plan = {"macos": commands}
-                with self.subTest(commands=commands), patch.dict(execute.__globals__) as globals_:
+            plan = {"macos": [["sdk-tooling", "xcframework", "--ensure"]]}
 
-                    def run(checkout, _environment, *command, stdout=None):
-                        self.assertEqual(checkout, source)
-                        if command[:2] == ("git", "ls-tree"):
-                            self.assertTrue(artifacts.is_dir())
-                            return git(*command[1:])
-                        if stdout == subprocess.PIPE:
-                            return json.dumps(plan)
-                        if command[-4:] == ("distribution", "check", "--platform", "macos"):
-                            artifacts.mkdir(exist_ok=True)
+            def run(checkout, _environment, *command, stdout=None):
+                self.assertEqual(checkout, source)
+                if command[:2] == ("git", "ls-tree"):
+                    return git(*command[1:])
+                if stdout == subprocess.PIPE:
+                    return json.dumps(plan)
+                if command[-4:] == ("distribution", "check", "--platform", "macos"):
+                    (source / "Artifacts").mkdir()
+                    (source / "Package.swift").touch()
 
-                    checked = globals_["run"] = Mock(side_effect=run)
-                    execute(
-                        source,
-                        "macos",
-                        plan,
-                        {"GITHUB_SHA": revision},
-                        runner.parent.parent,
-                        xcframework_output=output,
-                    )
-                self.assertEqual(
-                    [call.args[2:] for call in checked.call_args_list],
-                    [
-                        (*cli, "distribution", "plan"),
-                        (*cli, "distribution", "check", "--platform", "macos"),
-                        (
-                            "git",
-                            "ls-tree",
-                            "--name-only",
-                            revision,
-                            "--",
-                            "Artifacts",
-                            "Package.swift",
-                            "mise.toml",
-                            "GNUmakefile",
-                            "Makefile",
-                            "makefile",
-                        ),
-                        (*cli, "xcframework", "--ensure"),
-                        (
-                            *cli,
-                            "xcframework-archive",
-                            "--output",
-                            str(output),
-                            "--revision",
-                            revision,
-                        ),
-                    ],
+            with patch.dict(execute.__globals__) as globals_:
+                checked = globals_["run"] = Mock(side_effect=run)
+                execute(
+                    source,
+                    "macos",
+                    plan,
+                    {"GITHUB_SHA": revision},
+                    runner.parent.parent,
+                    xcframework_output=output,
                 )
+            self.assertEqual(
+                [call.args[2:] for call in checked.call_args_list],
+                [
+                    (
+                        "git",
+                        "ls-tree",
+                        "--name-only",
+                        revision,
+                        "--",
+                        "Artifacts",
+                        "Package.swift",
+                        "mise.toml",
+                    ),
+                    (*cli, "distribution", "plan"),
+                    (*cli, "distribution", "check", "--platform", "macos"),
+                    (*cli, "xcframework", "--ensure"),
+                    (
+                        *cli,
+                        "xcframework-archive",
+                        "--output",
+                        str(output),
+                        "--revision",
+                        revision,
+                    ),
+                ],
+            )
 
     def test_source_only_swift_distribution_uses_mise_after_framework_preparation(self):
         with tempfile.TemporaryDirectory() as disposable:
@@ -478,9 +410,6 @@ class DistributionTests(unittest.TestCase):
                     return git(*command[1:])
                 if stdout == subprocess.PIPE:
                     return json.dumps(plan)
-                if command[-4:] == ("distribution", "check", "--platform", "macos"):
-                    # A file produced during distribution does not select the historical path.
-                    (source / "Makefile").touch()
 
             with patch.dict(execute.__globals__) as globals_:
                 checked = globals_["run"] = Mock(side_effect=run)
@@ -547,55 +476,25 @@ class DistributionTests(unittest.TestCase):
             & actual.keys()
         )
 
-    def test_legacy_pin_requires_the_exact_mise_task(self):
+    def test_hosted_producer_pin_is_declared_in_the_manifest(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable)
-            url = "https://github.com/example-org/verification-tools.git"
-            config = root / "mise.toml"
-            prefix = f"uvx --from git+{url}@"
-            suffix = " sdk-tooling"
-            revision = "b" * 40
-
-            def write(location):
-                config.write_text(
-                    f"[tasks.sdk-tooling]\nrun = {json.dumps(location)}\n", encoding="utf-8"
-                )
-
-            with self.assertRaisesRegex(ValueError, "mise.toml"):
-                producer_tooling_revision(root, url)
-            write(prefix + revision + suffix)
-            self.assertEqual(producer_tooling_revision(root, url), revision)
-            for location in (
-                prefix + "main" + suffix,
-                prefix + revision + "&token=override" + suffix,
-                prefix.replace(url, "https://github.com/example-org/other.git") + revision + suffix,
-                prefix + revision + " another-cli",
-            ):
-                with self.subTest(location=location):
-                    write(location)
-                    with self.assertRaises(ValueError):
-                        producer_tooling_revision(root, url)
-
-    def test_explicit_producer_pin_does_not_require_mise_or_fall_back_when_invalid(self):
-        with tempfile.TemporaryDirectory() as disposable:
-            root = Path(disposable)
-            url = "https://github.com/example-org/verification-tools.git"
             revision = "c" * 40
+            distribution = '[distribution.linux]\ncommands = [["make", "check"]]\n'
             config = root / "sdk-tooling.toml"
-            config.write_text(
-                f'[tooling]\nrevision = "{revision}"\n[distribution.linux]\n'
-                'commands = [["make", "check"]]\n',
-                encoding="utf-8",
-            )
-            self.assertEqual(producer_tooling_revision(root, url), revision)
+            config.write_text(f'[tooling]\nrevision = "{revision}"\n' + distribution)
+            self.assertEqual(tooling_revision(root), revision)
             self.assertEqual(load_plan(root), {"linux": [["make", "check"]]})
             (root / "mise.toml").write_text(
-                f'[tasks.sdk-tooling]\nrun = "uvx --from git+{url}@{revision} sdk-tooling"\n',
-                encoding="utf-8",
+                "[tasks.sdk-tooling]\n"
+                f'run = "uvx --from git+https://github.com/example-org/sdk-tooling.git@{revision} sdk-tooling"\n'
             )
-            config.write_text('[tooling]\nrevision = "main"\n', encoding="utf-8")
+            config.write_text(distribution)
+            with self.assertRaisesRegex(ValueError, r"Declare \[tooling\]"):
+                tooling_revision(root)
+            config.write_text('[tooling]\nrevision = "main"\n' + distribution)
             with self.assertRaisesRegex(ValueError, "full lowercase Git SHA"):
-                producer_tooling_revision(root, url)
+                tooling_revision(root)
 
     def test_sdk_checkout_rejects_off_main_commit(self):
         with tempfile.TemporaryDirectory() as disposable:
