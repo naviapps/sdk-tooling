@@ -878,17 +878,15 @@ triples and adds the execution mode after the fixture passes.
 
 #### Copied macOS C framework
 
-The macOS C gate validates the retained native receipt and copies the selected
-framework and notices. It compiles at the minimum macOS version recorded in both
-the receipt and framework, then checks the compiler's dependency trace for the
-copied header and absence of producer checkout paths. The installed payload must
-stay intact through compilation and execution. The gate uses the copied binary.
-On a clean checkout, generated macOS declarations can be verified against their
-bundled copies without cbindgen when the retained receipt records matching input
-and output digests.
-SDKs with distinct framework receipts can select one tracked C source with
-`c_fixture` and one tracked JSON receipt under `Artifacts` with `c_receipt`.
-These are SDK-relative paths and must resolve inside their declared roots.
+Prepare the SDK's declared XCFramework before running the macOS C gate. The gate
+verifies the selected product's generated receipt and declarations, then copies
+the framework and notices. It checks the copied framework against the verified
+receipt and compiles at the minimum macOS version recorded in both. The Clang
+dependency trace must contain the copied header and exclude producer checkout
+paths. The installed payload must stay intact through compilation and execution.
+SDKs can select a tracked C source with `c_fixture` and the selected product's
+generated JSON receipt under `Artifacts` with `c_receipt`. These paths are
+relative to the SDK.
 The defaults are `fixtures/consumers/c/main.c` and `Artifacts/native-build.json`.
 
 #### Retained evidence

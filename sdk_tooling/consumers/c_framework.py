@@ -8,8 +8,7 @@ from pathlib import Path
 
 from ..artifacts import build_lock, files, hashes
 from ..c_compiler import compile_c
-from ..c_headers import bundled_macos_declarations, prepare_generated
-from ..manifest import NATIVE_SECTION_INPUT, native_section_sha256, read_section
+from ..c_headers import prepare_generated
 from ..xcframework import xcframeworks
 from .workspace import _environment, _git, _run, escaping_symlink
 
@@ -37,45 +36,16 @@ def _c_file(root, name, suffix, *, directory="."):
     return resolved
 
 
-def _matches_receipt_inputs(root, expected, framework, outputs):
-    sources = {name: root / _relative(name) for name in expected if name != NATIVE_SECTION_INPUT}
-    missing = {
-        name
-        for name, path in sources.items()
-        if (path.suffix == ".h" or path.name == "module.modulemap")
-        and not (path.exists() or path.is_symlink())
-    }
-    observed = hashes([path for name, path in sources.items() if name not in missing], root)
-    if NATIVE_SECTION_INPUT in expected:
-        observed[NATIVE_SECTION_INPUT] = native_section_sha256(root)
-    if observed != {name: digest for name, digest in expected.items() if name not in missing}:
-        return False
-    if missing:
-        for generated, retained in bundled_macos_declarations(root, root / framework).items():
-            name = generated.relative_to(root).as_posix()
-            digest = outputs.get(retained.relative_to(root).as_posix())
-            if name in missing and digest is not None and digest == expected[name]:
-                observed[name] = digest
-                missing.remove(name)
-    if missing:
-        # Some declarations, such as Windows-only headers, have no bundled copy.
-        prepare_generated(root, verify=True)
-        observed.update(hashes(sources.values(), root))
-    return observed == expected
-
-
-def _stage_c(root, work, framework, receipt_path):
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    configuration = receipt.get("configuration")
+def _stage_c(root, work, framework, record):
+    configuration = record.get("configuration")
     minimum_macos = configuration.get("minimumMacOS") if isinstance(configuration, dict) else None
     if not isinstance(minimum_macos, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", minimum_macos):
         raise ValueError("The native receipt must declare a minimum macOS version")
     source_framework = root / framework
     if source_framework.resolve(strict=True) != root.resolve() / framework:
         raise ValueError("The selected C framework must stay inside its declared SDK path")
-    inputs, outputs = receipt["inputs"], receipt["outputs"]
     framework_outputs, other_outputs = {}, {}
-    for name, digest in outputs.items():
+    for name, digest in record["outputs"].items():
         path = _relative(name)
         if path.as_posix() != name:
             raise ValueError("The native receipt must use canonical output paths")
@@ -85,12 +55,10 @@ def _stage_c(root, work, framework, receipt_path):
         else:
             other_outputs[name] = digest
     if (
-        not inputs
-        or not framework_outputs
+        not framework_outputs
         or hashes([root / name for name in other_outputs], root) != other_outputs
-        or not _matches_receipt_inputs(root, inputs, framework, outputs)
     ):
-        raise ValueError("The accepted native input/output bytes differ from their receipt")
+        raise ValueError("The accepted native output bytes differ from their receipt")
     install = work / "install"
     install.mkdir()
     shutil.copytree(source_framework, install / framework.name, symlinks=True)
@@ -131,15 +99,34 @@ def _clang_dependencies(text, client):
 
 
 def _stage_generated_c(root, work, framework, receipt):
-    if read_section(root, "native", required=False) is not None:
-        for name, product in xcframeworks(root).items():
-            bundle = product.artifact / "macos-arm64_x86_64" / (product.module + ".framework")
-            if receipt == product.receipt and root / framework == bundle:
-                with build_lock(root / ".native-build"):
-                    prepare_generated(root, product=name, verify=True)
-                    product.verify()
-                    return _stage_c(root, work, framework, receipt)
-    raise ValueError("The C receipt must be tracked or match a generated SDK product")
+    for name, product in xcframeworks(root).items():
+        bundle = product.artifact / "macos-arm64_x86_64" / (product.module + ".framework")
+        if receipt != product.receipt or root / framework != bundle:
+            continue
+        with build_lock(root / ".native-build"):
+            if receipt.resolve(strict=True) != receipt or not receipt.is_file():
+                raise ValueError("Expected an ordinary generated C receipt")
+            if bundle.resolve(strict=True) != bundle:
+                raise ValueError("The selected C framework must stay inside its declared SDK path")
+            prepare_generated(root, product=name, verify=True)
+            raw = receipt.read_bytes()
+            record = json.loads(raw.decode("utf-8"))
+            product._verify_receipt(record, inspect_native=True)
+            # Native inspection runs an ABI probe. Recheck producer inputs afterward.
+            if (
+                record["inputs"],
+                record.get("buildScriptInputDirectories"),
+            ) != product._input_snapshot(receipt=record):
+                raise ValueError("The accepted native input bytes differ from their receipt")
+            staged = _stage_c(root, work, framework, record)
+            if (
+                receipt.resolve(strict=True) != receipt
+                or not receipt.is_file()
+                or receipt.read_bytes() != raw
+            ):
+                raise ValueError("The C receipt changed while staging the installed framework")
+            return staged
+    raise ValueError("The C receipt must match a generated SDK product")
 
 
 def _run_c(
@@ -154,19 +141,14 @@ def _run_c(
     c_receipt=_C_RECEIPT,
 ):
     receipt = _c_file(root, c_receipt, ".json", directory="Artifacts")
+    if receipt != root / _relative(c_receipt):
+        raise ValueError("The C receipt must match a generated SDK product")
     fixture = _c_file(root, c_fixture, ".c")
     fixture_paths = {Path(c_fixture).as_posix(), fixture.relative_to(root).as_posix()}
-    receipt_paths = {Path(c_receipt).as_posix(), receipt.relative_to(root).as_posix()}
-    paths = sorted(fixture_paths | receipt_paths)
-    tracked = set(_git(root, "--literal-pathspecs", "ls-files", "-z", "--", *paths).split("\0"))
-    if not fixture_paths <= tracked:
+    tracked = _git(root, "--literal-pathspecs", "ls-files", "-z", "--", *sorted(fixture_paths))
+    if not fixture_paths <= set(tracked.split("\0")):
         raise ValueError("The C fixture must be tracked in the SDK")
-    if receipt_paths <= tracked:
-        install, installed, minimum_macos = _stage_c(root, work, framework, receipt)
-    elif len(receipt_paths) == 1:
-        install, installed, minimum_macos = _stage_generated_c(root, work, framework, receipt)
-    else:
-        raise ValueError("The C receipt and its alias must be tracked in the SDK")
+    install, installed, minimum_macos = _stage_generated_c(root, work, framework, receipt)
     run = runner or _run
     env = _environment(work)
     client = work / "client"

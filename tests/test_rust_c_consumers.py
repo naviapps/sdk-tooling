@@ -25,6 +25,7 @@ GIT_URL = "https://producer.example.org:8443/team/sdk/fixture.git"
 DEPENDENCY_URL = "https://git.example.net/team/libs/dependency"
 FRAMEWORK = Path("Artifacts/CFixture.xcframework/macos-arm64_x86_64/CFixture.framework")
 HEADER = "fixture.h"
+C_RECEIPT = "Artifacts/native-build.json"
 
 
 class InstalledConsumersTests(unittest.TestCase):
@@ -944,8 +945,10 @@ class InstalledConsumersTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "clean committed SDK"):
             workspace._source_revision(root, None)
 
-    def c_sdk(self, root=None, *, minimum_macos="26.0"):
+    def c_sdk(self, root=None, *, minimum_macos="26.0", c_receipt=C_RECEIPT):
         root = root or self.directory("c-sdk")
+        (root / ".gitignore").write_text("/Artifacts/\n/.native-build/\n", encoding="utf-8")
+        (root / "sdk-tooling.toml").write_text("[native]\n", encoding="utf-8")
         framework = root / FRAMEWORK
         for name, value in {
             "CFixture": b"accepted native bytes",
@@ -962,21 +965,38 @@ class InstalledConsumersTests(unittest.TestCase):
         fixture = root / "fixtures/consumers/c/main.c"
         fixture.parent.mkdir(parents=True)
         fixture.write_text("installed client", encoding="utf-8")
-        self.receipt(root, minimum_macos=minimum_macos)
+        self.receipt(root, minimum_macos=minimum_macos, c_receipt=c_receipt)
         return root
 
     @staticmethod
-    def receipt(root, *, minimum_macos="26.0", sources=()):
+    def receipt(root, *, minimum_macos="26.0", c_receipt=C_RECEIPT):
         receipt = {
             "configuration": {"minimumMacOS": minimum_macos},
-            "inputs": hashes([*files(root / "ThirdParty"), *sources], root),
+            "inputs": hashes(files(root / "ThirdParty"), root),
+            "buildScriptInputDirectories": [],
             "outputs": hashes(files(root / FRAMEWORK), root),
         }
-        (root / "Artifacts/native-build.json").write_text(json.dumps(receipt), encoding="utf-8")
+        (root / c_receipt).write_text(json.dumps(receipt), encoding="utf-8")
+
+    def c_product(self, root, c_receipt=C_RECEIPT):
+        product = SimpleNamespace(
+            artifact=root / FRAMEWORK.parent.parent,
+            module=FRAMEWORK.stem,
+            receipt=root / c_receipt,
+            _verify_receipt=Mock(),
+            _input_snapshot=Mock(
+                side_effect=lambda *, receipt: (hashes(files(root / "ThirdParty"), root), [])
+            ),
+        )
+        self.enterContext(
+            patch.object(c_framework, "xcframeworks", return_value={"fixture": product})
+        )
+        prepare = self.enterContext(patch.object(c_framework, "prepare_generated"))
+        return product, prepare
 
     def stage_c(self, root, name):
         return c_framework._stage_c(
-            root, self.directory(name), FRAMEWORK, root / "Artifacts/native-build.json"
+            root, self.directory(name), FRAMEWORK, json.loads((root / C_RECEIPT).read_bytes())
         )
 
     @staticmethod
@@ -991,6 +1011,7 @@ class InstalledConsumersTests(unittest.TestCase):
 
     def test_c_compiles_with_only_installed_header_and_runs_in_owned_directory(self):
         root = self.c_sdk(self.repository())
+        self.c_product(root)
         self.commit(root)
         task = self.directory("consumer's work #1 $HOME")
         calls = []
@@ -1019,12 +1040,12 @@ class InstalledConsumersTests(unittest.TestCase):
         self.assertIn("ThirdParty/upstream/NOTICE", evidence["installedFiles"])
         self.assertEqual(evidence["runtimeOutput"], "fixture passed")
 
-    def test_c_uses_the_selected_tracked_source_and_receipt(self):
-        root = self.c_sdk(self.repository(), minimum_macos="27.1")
+    def test_c_uses_the_selected_tracked_source_and_product_receipt(self):
         fixture = "fixtures/consumers/c/product.c"
         receipt = "Artifacts/CFixture.build.json"
+        root = self.c_sdk(self.repository(), minimum_macos="27.1", c_receipt=receipt)
+        product, _ = self.c_product(root, receipt)
         (root / "fixtures/consumers/c/main.c").rename(root / fixture)
-        (root / "Artifacts/native-build.json").rename(root / receipt)
         self.commit(root)
         report = self.work / "product.json"
         unused_lock = report.with_suffix(".Cargo.lock")
@@ -1054,7 +1075,10 @@ class InstalledConsumersTests(unittest.TestCase):
                 c_receipt=receipt,
             )
         tracked.assert_called_once_with(
-            root, "--literal-pathspecs", "ls-files", "-z", "--", receipt, fixture
+            root, "--literal-pathspecs", "ls-files", "-z", "--", fixture
+        )
+        product._verify_receipt.assert_called_once_with(
+            json.loads((root / receipt).read_bytes()), inspect_native=True
         )
         evidence = json.loads(report.read_bytes())
         self.assertEqual(evidence["state"], "passed")
@@ -1083,16 +1107,21 @@ class InstalledConsumersTests(unittest.TestCase):
         self.assertEqual(evidence["rust"]["runtimeOutput"], "Rust fixture passed\n")
         self.assertEqual(report.with_suffix(".Cargo.lock").read_bytes(), lock)
 
-    def test_c_rejects_ignored_files_and_a_receipt_outside_artifacts(self):
+    def test_c_rejects_untracked_fixtures_and_undeclared_receipts(self):
         root = self.c_sdk(self.repository())
-        (root / ".gitignore").write_text("ignored.c\nignored.json\n", encoding="utf-8")
-        for name in ("ignored.c", "Artifacts/ignored.json", "receipt.json"):
+        product, _ = self.c_product(root)
+        (root / ".gitignore").write_text("/Artifacts/\nignored.c\n", encoding="utf-8")
+        for name in ("ignored.c", "receipt.json"):
             (root / name).write_text("fixture", encoding="utf-8")
+        for name in ("Artifacts/ignored.json", "Artifacts/tracked.json"):
+            shutil.copyfile(root / C_RECEIPT, root / name)
+        workspace._git(root, "add", "--force", "--", "Artifacts/tracked.json")
         self.commit(root)
         for index, (arguments, message) in enumerate(
             (
                 ({"c_fixture": "ignored.c"}, "must be tracked"),
-                ({"c_receipt": "Artifacts/ignored.json"}, "must be tracked"),
+                ({"c_receipt": "Artifacts/ignored.json"}, "must match a generated SDK product"),
+                ({"c_receipt": "Artifacts/tracked.json"}, "must match a generated SDK product"),
                 ({"c_receipt": "receipt.json"}, "JSON receipt under Artifacts"),
             )
         ):
@@ -1106,18 +1135,13 @@ class InstalledConsumersTests(unittest.TestCase):
             evidence = json.loads(report.read_bytes())
             self.assertEqual(evidence["state"], "failed")
             self.assertIn(message, evidence["failure"])
+        product._verify_receipt.assert_not_called()
 
     def test_c_uses_only_the_declared_and_verified_generated_framework(self):
         root = self.c_sdk(self.repository())
-        (root / ".gitignore").write_text("/Artifacts/\n", encoding="utf-8")
-        (root / "sdk-tooling.toml").write_text("[native]\n", encoding="utf-8")
+        product, prepare = self.c_product(root)
+        product._verify_receipt.side_effect = [ValueError("stale native inputs"), None]
         self.commit(root)
-        build = SimpleNamespace(
-            artifact=root / FRAMEWORK.parent.parent,
-            module=FRAMEWORK.stem,
-            receipt=root / "Artifacts/native-build.json",
-            verify=Mock(side_effect=[ValueError("stale native inputs"), None]),
-        )
         task = self.directory("generated consumer")
 
         def run(command, *, cwd, env):
@@ -1125,32 +1149,34 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.depfile(cwd, task / "install" / FRAMEWORK.name / "Headers" / HEADER)
             return SimpleNamespace(stdout="fixture passed")
 
-        with (
-            patch.object(c_framework, "xcframeworks", return_value={"fixture": build}),
-            patch.object(c_framework, "prepare_generated") as prepare,
-        ):
-            with self.assertRaisesRegex(ValueError, "stale native inputs"):
-                c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
-            self.assertFalse((task / "install").exists())
-            evidence = c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
-            prepare.assert_called_with(root, product="fixture", verify=True)
-        self.assertEqual(build.verify.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "stale native inputs"):
+            c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
+        self.assertFalse((task / "install").exists())
+        evidence = c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
+        prepare.assert_called_with(root, product="fixture", verify=True)
+        self.assertEqual(product._verify_receipt.call_count, 2)
+        product._input_snapshot.assert_called_once_with(
+            receipt=json.loads((root / C_RECEIPT).read_bytes())
+        )
         self.assertEqual(evidence["runtimeOutput"], "fixture passed")
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")
-    def test_c_rejects_selected_symlinks_outside_their_declared_roots(self):
+    def test_c_rejects_escaping_symlinks_and_unapproved_aliases(self):
         root = self.c_sdk(self.repository())
-        (root / ".gitignore").write_text("/ignored.c\n", encoding="utf-8")
+        product, _ = self.c_product(root)
+        (root / ".gitignore").write_text("/Artifacts/\n/ignored.c\n", encoding="utf-8")
         (root / "ignored.c").write_text("ignored", encoding="utf-8")
         (root / "alias.c").symlink_to("ignored.c")
         (self.work / "outside.c").write_text("outside", encoding="utf-8")
         (root / "escape.c").symlink_to("../outside.c")
         (root / "receipt.json").write_text("outside Artifacts", encoding="utf-8")
         (root / "Artifacts/escape.json").symlink_to("../receipt.json")
+        (root / "Artifacts/alias.json").symlink_to("native-build.json")
         self.commit(root)
         for arguments, diagnostic in (
             ({"c_fixture": "escape.c"}, "inside its declared root"),
             ({"c_receipt": "Artifacts/escape.json"}, "inside its declared root"),
+            ({"c_receipt": "Artifacts/alias.json"}, "must match a generated SDK product"),
             ({"c_fixture": "alias.c"}, "must be tracked"),
         ):
             with (
@@ -1159,9 +1185,11 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, diagnostic),
             ):
                 self.cli(root, ["--language", "c"], **arguments)
+        product._verify_receipt.assert_not_called()
 
     def test_c_rejects_a_producer_header_before_runtime(self):
         root = self.c_sdk(self.repository())
+        self.c_product(root)
         self.commit(root)
         task = self.directory("c-work")
 
@@ -1179,6 +1207,7 @@ class InstalledConsumersTests(unittest.TestCase):
 
     def test_c_rejects_changes_to_installed_payload_during_execution(self):
         root = self.c_sdk(self.repository())
+        self.c_product(root)
         self.commit(root)
         task = self.directory("c-work")
         framework = task / "install" / FRAMEWORK.name
@@ -1208,7 +1237,7 @@ class InstalledConsumersTests(unittest.TestCase):
         root = self.c_sdk()
         path = root / FRAMEWORK.parent / "Info.plist"
         path.write_bytes(b"retained XCFramework inventory")
-        receipt_path = root / "Artifacts/native-build.json"
+        receipt_path = root / C_RECEIPT
         receipt = json.loads(receipt_path.read_bytes())
         receipt["outputs"].update(hashes([path], root))
         receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
@@ -1219,7 +1248,7 @@ class InstalledConsumersTests(unittest.TestCase):
 
     def test_c_rejects_aliased_paths_in_the_receipt(self):
         root = self.c_sdk()
-        receipt_path = root / "Artifacts/native-build.json"
+        receipt_path = root / C_RECEIPT
         receipt = json.loads(receipt_path.read_bytes())
         library = (FRAMEWORK / "CFixture").as_posix()
         receipt["outputs"][library.replace("/", "//", 1)] = receipt["outputs"].pop(library)
@@ -1236,66 +1265,6 @@ class InstalledConsumersTests(unittest.TestCase):
         xcframework.symlink_to(external, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, "inside its declared SDK path"):
             self.stage_c(root, "redirected")
-
-    def test_c_regenerates_missing_source_headers_only_after_verifying_present_inputs(self):
-        root = self.c_sdk()
-        header = root / "generated.h"
-        module_map = root / "module.modulemap"
-        header.write_bytes(b"header")
-        module_map.write_bytes(b"module map")
-        self.receipt(root, sources=(header, module_map))
-        header.unlink()
-
-        def regenerate(source, *, verify):
-            self.assertTrue(verify)
-            (source / header.name).write_bytes(b"header")
-            (source / module_map.name).write_bytes(b"module map")
-
-        with patch.object(c_framework, "prepare_generated", side_effect=regenerate) as prepare:
-            module_map.write_bytes(b"altered module map")
-            with self.assertRaisesRegex(ValueError, "differ from their receipt"):
-                self.stage_c(root, "stale-input")
-            prepare.assert_not_called()
-            module_map.write_bytes(b"module map")
-            self.stage_c(root, "fresh-input")
-            prepare.assert_called_once_with(root, verify=True)
-            prepare.reset_mock()
-            self.stage_c(root, "prepared-input")
-            prepare.assert_not_called()
-
-    def test_c_uses_bundled_declarations_without_writing_generated_sources(self):
-        root = self.c_sdk()
-        (root / "sdk-tooling.toml").write_text(
-            '[[native.artifacts]]\nid = "sdk"\nsymbol_prefix = "fixture_"\n', encoding="utf-8"
-        )
-        ffi = root / "crates/ffi"
-        (ffi / "include").mkdir(parents=True)
-        manifest = ffi / "Cargo.toml"
-        manifest.write_text(
-            '[package]\nname = "fixture"\n[package.metadata.c-bindings]\n'
-            'module = "CFixture"\ngenerated = true\n',
-            encoding="utf-8",
-        )
-        declarations = {
-            ffi / "include" / HEADER: "Headers/" + HEADER,
-            ffi / "module.modulemap": "Modules/module.modulemap",
-        }
-        for generated, relative in declarations.items():
-            retained = root / FRAMEWORK / "Versions/A" / relative
-            retained.parent.mkdir(parents=True, exist_ok=True)
-            retained.write_text(relative, encoding="utf-8")
-            generated.write_bytes(retained.read_bytes())
-        self.receipt(root, sources=(manifest, *declarations))
-        for source in declarations:
-            source.unlink()
-
-        with patch.object(c_framework, "prepare_generated") as prepare:
-            self.stage_c(root, "receipt-backed-c")
-            self.assertTrue(all(not path.exists() for path in declarations))
-            manifest.write_text('name = "changed source"\n', encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "differ from their receipt"):
-                self.stage_c(root, "changed-producer-input")
-            prepare.assert_not_called()
 
     def test_c_receipt_requires_the_frameworks_minimum_macos(self):
         root = self.c_sdk()

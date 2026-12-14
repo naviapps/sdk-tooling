@@ -226,30 +226,60 @@ class NativeInputsTests(unittest.TestCase):
             self.verify_without_tools()
         self.assertNotEqual(windows_inputs, self.builder.build_sources())
 
-    def test_installed_c_accepts_the_same_manifest_inputs_as_the_producer(self):
+    def stage_installed_c(self, *, change_during_probe=None):
         framework = (self.builder.artifact / "macos-arm64_x86_64/CFixture.framework").relative_to(
             self.root
         )
+        with (
+            tempfile.TemporaryDirectory() as work,
+            patch.object(XcframeworkBuilder, "verify_platform"),
+            patch.object(XcframeworkBuilder, "verify_symbols"),
+            patch.object(macos_framework, "verify_signature"),
+            patch.object(XcframeworkBuilder, "probe_abi", side_effect=change_during_probe),
+        ):
+            c_framework._stage_generated_c(
+                self.root, Path(work).resolve(), framework, self.builder.receipt
+            )
 
-        def stage():
-            with tempfile.TemporaryDirectory() as work:
-                c_framework._stage_c(
-                    self.root, Path(work).resolve(), framework, self.builder.receipt
-                )
-
+    def test_installed_c_accepts_the_same_manifest_inputs_as_the_producer(self):
         self.builder = xcframework.xcframework(self.root)
         self.accept([])
-        stage()
+        self.stage_installed_c()
         manifest = self.write(
             "sdk-tooling.toml", "[checks]\ncommands = []\n" + NATIVE_SPECIFICATION
         )
-        stage()
+        self.stage_installed_c()
         manifest.write_text(NATIVE_SPECIFICATION.replace('"26.0"', '"27.0"'))
-        with self.assertRaisesRegex(ValueError, "differ from their receipt"):
-            stage()
+        with self.assertRaisesRegex(ValueError, "Native build contract changed"):
+            self.stage_installed_c()
         manifest.unlink()
         with self.assertRaisesRegex(ValueError, r"ordinary sdk-tooling\.toml"):
-            stage()
+            self.stage_installed_c()
+
+    def test_installed_c_rejects_late_changes_during_native_inspection(self):
+        self.builder = xcframework.xcframework(self.root)
+        outer = self.write(self.builder.artifact / "Info.plist", "retained XCFramework inventory")
+        accepted = self.accept([])
+        for path, changed, message in (
+            (self.production[0], b"late source edit", "input bytes differ"),
+            (outer, b"late inventory edit", "output bytes differ"),
+            (
+                self.builder.receipt,
+                json.dumps(accepted | {"compiler": "rustc 1.99.1 replaced"}).encode(),
+                "receipt changed",
+            ),
+        ):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+
+                def change(*args, **kwargs):
+                    path.write_bytes(changed)
+
+                try:
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.stage_installed_c(change_during_probe=change)
+                finally:
+                    path.write_bytes(original)
 
     def test_verify_symbols_checks_each_slice_from_one_inspection(self):
         library = self.root / "fixture with spaces.[sdk]" / "CFixture"

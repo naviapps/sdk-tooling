@@ -54,26 +54,6 @@ def _bundled_framework(root, module):
     )
 
 
-def bundled_macos_declarations(root, framework):
-    """Map generated checkout paths to their declared copies in one framework."""
-    root, packages = _selected_packages(root, None, generated_only=True)
-    module = framework.stem
-    if framework != _bundled_framework(root, module):
-        return {}
-    matches = [
-        (ffi, prefix) for ffi, _, settings, prefix in packages if settings.get("module") == module
-    ]
-    if len(matches) != 1:
-        return {}
-    ffi, prefix = matches[0]
-    header = prefix.removesuffix("_") + ".h"
-    retained = framework / "Versions/A"
-    return {
-        ffi / "include" / header: retained / "Headers" / header,
-        ffi / "module.modulemap": retained / "Modules/module.modulemap",
-    }
-
-
 def _render_header(executable, config, source, package, *, process, dependency_metadata):
     config = _ordinary_path(config)
     _ordinary_path(source)
