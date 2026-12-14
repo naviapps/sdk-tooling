@@ -9,7 +9,7 @@ from pathlib import Path
 from ..artifacts import build_lock, files, hashes
 from ..c_compiler import compile_c
 from ..c_headers import prepare_generated
-from ..xcframework import xcframeworks
+from ..xcframework import MACHO_INSPECTOR, framework_inspector, xcframeworks
 from .workspace import _environment, _git, _run, escaping_symlink
 
 _C_FIXTURE = "fixtures/consumers/c/main.c"
@@ -84,21 +84,7 @@ def _stage_c(root, work, framework, record):
     return install, installed, minimum_macos
 
 
-def _clang_dependencies(text, client):
-    # Clang writes a single Make rule. Quotes are literal in dependency names,
-    # while whitespace, hashes and dollar signs have Make-specific spellings.
-    rule = text.replace("\\\n", " ").rstrip("\n")
-    target, separator, dependencies = rule.partition(":")
-    if target != _C_DEPENDENCY_TARGET or not separator or "\n" in dependencies:
-        raise ValueError("Expected one Clang dependency rule for the C consumer")
-    words = re.findall(r"(?:\\[ \t#\\]|[^ \t])+", dependencies)
-    return [
-        (client / re.sub(r"\\([ \t#\\])", r"\1", word).replace("$$", "$")).resolve()
-        for word in words
-    ]
-
-
-def _stage_generated_c(root, work, framework, receipt):
+def _stage_generated_c(root, work, framework, receipt, inspector):
     for name, product in xcframeworks(root).items():
         bundle = product.artifact / "macos-arm64_x86_64" / (product.module + ".framework")
         if receipt != product.receipt or root / framework != bundle:
@@ -111,7 +97,7 @@ def _stage_generated_c(root, work, framework, receipt):
             prepare_generated(root, product=name, verify=True)
             raw = receipt.read_bytes()
             record = json.loads(raw.decode("utf-8"))
-            product._verify_receipt(record, inspect_native=True)
+            product._verify_receipt(record, inspect_native=True, inspector=inspector)
             # Native inspection runs an ABI probe. Recheck producer inputs afterward.
             if (
                 record["inputs"],
@@ -125,7 +111,7 @@ def _stage_generated_c(root, work, framework, receipt):
                 or receipt.read_bytes() != raw
             ):
                 raise ValueError("The C receipt changed while staging the installed framework")
-            return staged
+            return (*staged, record["toolInputs"][MACHO_INSPECTOR.as_posix()])
     raise ValueError("The C receipt must match a generated SDK product")
 
 
@@ -148,14 +134,9 @@ def _run_c(
     tracked = _git(root, "--literal-pathspecs", "ls-files", "-z", "--", *sorted(fixture_paths))
     if not fixture_paths <= set(tracked.split("\0")):
         raise ValueError("The C fixture must be tracked in the SDK")
-    install, installed, minimum_macos = _stage_generated_c(root, work, framework, receipt)
     run = runner or _run
-    env = _environment(work)
     client = work / "client"
-    client.mkdir()
-    shutil.copy2(fixture, client / "main.c")
     owned = work / "files"
-    owned.mkdir()
     binary = client / "consumer"
     dependencies = client / "headers.d"
     command = []
@@ -164,25 +145,38 @@ def _run_c(
         command.extend(argv)
         return run(argv, cwd=cwd, env=env)
 
-    compile_c(
-        "main.c",
-        output=binary,
-        compiler=("/usr/bin/xcrun", "clang"),
-        cwd=client,
-        env=env,
-        flags=(
-            "-MD",
-            "-MT",
-            _C_DEPENDENCY_TARGET,
-            "-MF",
-            dependencies,
-            "-mmacosx-version-min=" + minimum_macos,
-        ),
-        libraries=("-F", install, "-framework", framework.stem, "-Wl,-rpath," + str(install)),
-        runner=compile_and_record,
-    )
-    dependency_text = dependencies.read_text(encoding="utf-8")
-    paths = _clang_dependencies(dependency_text, client)
+    with framework_inspector(cwd=root) as inspector:
+        install, installed, minimum_macos, inspector_sha256 = _stage_generated_c(
+            root, work, framework, receipt, inspector
+        )
+        env = _environment(work)
+        client.mkdir()
+        shutil.copy2(fixture, client / "main.c")
+        owned.mkdir()
+        compile_c(
+            "main.c",
+            output=binary,
+            compiler=("/usr/bin/xcrun", "clang"),
+            cwd=client,
+            env=env,
+            flags=(
+                "-MD",
+                "-MT",
+                _C_DEPENDENCY_TARGET,
+                "-MF",
+                dependencies,
+                "-mmacosx-version-min=" + minimum_macos,
+            ),
+            libraries=("-F", install, "-framework", framework.stem, "-Wl,-rpath," + str(install)),
+            runner=compile_and_record,
+        )
+        dependency_text = dependencies.read_text(encoding="utf-8")
+        paths = {
+            (client / path).resolve()
+            for path in inspector.clang_dependency_sources(
+                dependency_text, _C_DEPENDENCY_TARGET, expected_sha256=inspector_sha256
+            )
+        }
     resolved = (install / framework.name / "Headers" / header).resolve(strict=True)
     if resolved not in paths or any(path.is_relative_to(root) for path in paths):
         raise ValueError(

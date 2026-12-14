@@ -12,12 +12,13 @@ import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from sdk_tooling import registry_sources, windows
-from sdk_tooling.artifacts import files, hashes
+from sdk_tooling.artifacts import file_sha256, files, hashes
 from sdk_tooling.cargo import git_package_identity
 from sdk_tooling.consumers import c_framework, rust_c, rust_git, workspace
+from sdk_tooling.xcframework import MACHO_INSPECTOR
 from tests.filesystem_fixtures import write_pe
 
 GIT_URL = "https://producer.example.org:8443/team/sdk/fixture.git"
@@ -25,6 +26,7 @@ DEPENDENCY_URL = "https://git.example.net/team/libs/dependency"
 FRAMEWORK = Path("Artifacts/CFixture.xcframework/macos-arm64_x86_64/CFixture.framework")
 HEADER = "fixture.h"
 C_RECEIPT = "Artifacts/native-build.json"
+INSPECTOR_SHA256 = file_sha256(Path(__file__).resolve().parents[1] / MACHO_INSPECTOR)
 
 
 class InstalledConsumersTests(unittest.TestCase):
@@ -974,6 +976,7 @@ class InstalledConsumersTests(unittest.TestCase):
             "inputs": hashes(files(root / "ThirdParty"), root),
             "buildScriptInputDirectories": [],
             "outputs": hashes(files(root / FRAMEWORK), root),
+            "toolInputs": {MACHO_INSPECTOR.as_posix(): INSPECTOR_SHA256},
         }
         (root / c_receipt).write_text(json.dumps(receipt), encoding="utf-8")
 
@@ -1077,7 +1080,7 @@ class InstalledConsumersTests(unittest.TestCase):
             root, "--literal-pathspecs", "ls-files", "-z", "--", fixture
         )
         product._verify_receipt.assert_called_once_with(
-            json.loads((root / receipt).read_bytes()), inspect_native=True
+            json.loads((root / receipt).read_bytes()), inspect_native=True, inspector=ANY
         )
         evidence = json.loads(report.read_bytes())
         self.assertEqual(evidence["state"], "passed")

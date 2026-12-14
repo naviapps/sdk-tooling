@@ -240,12 +240,11 @@ class NativeInputsTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as work,
             patch.object(c_framework, "prepare_generated") as generate,
-            patch.object(xcframework, "framework_inspector", return_value=nullcontext(Mock())),
             patch.object(macos_framework, "verify_signature"),
             patch.object(XcframeworkBuilder, "probe_abi", side_effect=change_during_probe),
         ):
             c_framework._stage_generated_c(
-                self.root, Path(work).resolve(), framework, self.builder.receipt
+                self.root, Path(work).resolve(), framework, self.builder.receipt, Mock()
             )
         generate.assert_called_once_with(self.root, product="fixture", verify=True)
 

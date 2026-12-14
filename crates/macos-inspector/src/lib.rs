@@ -495,8 +495,7 @@ fn inspect_library(arguments: &[OsString]) -> Result<(), String> {
     inspect(&image, minimum, install.as_encoded_bytes(), &exports)
 }
 
-fn dependency_words(text: &str) -> Result<Vec<String>, &'static str> {
-    // Rustc's Make rules use ASCII separators; Unicode whitespace can be part of a filename.
+fn rust_dependencies(text: &str) -> Result<Vec<String>, &'static str> {
     let flattened = text.replace("\\\n", "");
     let first = flattened
         .lines()
@@ -505,6 +504,25 @@ fn dependency_words(text: &str) -> Result<Vec<String>, &'static str> {
     let (_, dependencies) = first
         .split_once(": ")
         .ok_or("Rust dependency information has no dependency rule")?;
+    let words = dependency_words(dependencies);
+    if words.is_empty() {
+        return Err("Rust dependency information contains no sources");
+    }
+    Ok(words)
+}
+
+fn clang_dependencies(text: &str, target: &str) -> Result<Vec<String>, &'static str> {
+    let flattened = text.replace("\\\n", " ");
+    let (_, dependencies) = flattened
+        .trim_end_matches('\n')
+        .split_once(':')
+        .filter(|(name, dependencies)| *name == target && !dependencies.contains('\n'))
+        .ok_or("Expected one Clang dependency rule for the C consumer")?;
+    Ok(dependency_words(dependencies))
+}
+
+fn dependency_words(dependencies: &str) -> Vec<String> {
+    // Make rules use ASCII separators; Unicode whitespace can be part of a filename.
     let mut words = Vec::new();
     let mut word = String::new();
     let mut characters = dependencies.chars().peekable();
@@ -526,10 +544,7 @@ fn dependency_words(text: &str) -> Result<Vec<String>, &'static str> {
     if !word.is_empty() {
         words.push(word.replace("$$", "$"));
     }
-    if words.is_empty() {
-        return Err("Rust dependency information contains no sources");
-    }
-    Ok(words)
+    words
 }
 
 fn read_rule(path: &Path) -> io::Result<String> {
@@ -540,11 +555,12 @@ fn read_rule(path: &Path) -> io::Result<String> {
 
 fn write_sources(
     inputs: impl IntoIterator<Item = io::Result<String>>,
+    parse: impl Fn(&str) -> Result<Vec<String>, &'static str>,
     mut output: impl Write,
 ) -> io::Result<ExitCode> {
     let mut words = Vec::new();
     for input in inputs {
-        match dependency_words(&input?) {
+        match parse(&input?) {
             Ok(parsed) => words.extend(parsed),
             Err(message) => {
                 eprintln!("{message}");
@@ -559,25 +575,32 @@ fn write_sources(
 /// Entrypoint for Cargo and standalone `rustc` builds of this source.
 pub fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
-    if let [mode, paths @ ..] = arguments.as_slice()
-        && mode == "--dep-info"
-    {
-        return match write_sources(
+    let dependencies = match arguments.as_slice() {
+        [mode, paths @ ..] if mode == "--dep-info" => write_sources(
             paths.iter().map(|path| read_rule(Path::new(path))),
+            rust_dependencies,
             io::stdout(),
-        ) {
-            Ok(status) => status,
-            Err(error) => {
-                eprintln!("Error: {error:?}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    match inspect_library(&arguments) {
-        Ok(()) => ExitCode::SUCCESS,
+        ),
+        [mode, target] if mode == "--clang-dep-info" => write_sources(
+            [io::read_to_string(io::stdin())],
+            |text| clang_dependencies(text, target.to_str().unwrap_or_default()),
+            io::stdout(),
+        ),
+        _ => {
+            return match inspect_library(&arguments) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+    };
+    match dependencies {
+        Ok(status) => status,
         Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(2)
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
         }
     }
 }

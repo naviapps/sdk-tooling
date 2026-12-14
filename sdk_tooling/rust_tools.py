@@ -136,9 +136,17 @@ class _MacOSInspector:
             raise ValueError("Unexpected response from the Mach-O inspector")
 
     def dependency_sources(self, paths, *, expected_sha256):
+        return self._dependency_paths("--dep-info", *paths, expected_sha256=expected_sha256)
+
+    def clang_dependency_sources(self, text, target, *, expected_sha256):
+        return self._dependency_paths(
+            "--clang-dep-info", target, expected_sha256=expected_sha256, input_bytes=text.encode()
+        )
+
+    def _dependency_paths(self, *arguments, expected_sha256, input_bytes=None):
         if self._source_sha256 != expected_sha256:
-            raise ValueError("The Rust dependency parser differs from its build input")
-        result = self._run("--dep-info", *paths)
+            raise ValueError("The compiler dependency parser differs from its build input")
+        result = self._run(*arguments, input_bytes=input_bytes)
         if result.returncode == 2:
             raise ValueError(result.stderr.decode().strip())
         if result.returncode == 1 and result.stderr and not result.stdout:

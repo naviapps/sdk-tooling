@@ -183,7 +183,7 @@ fn rejects_inconsistent_slice_metadata_and_invalid_symbol_ranges() {
 }
 
 mod dep_info {
-    use super::super::{dependency_words, write_sources};
+    use super::super::{clang_dependencies, rust_dependencies, write_sources};
     use std::{io, process::ExitCode};
 
     #[test]
@@ -194,7 +194,7 @@ mod dep_info {
             "\n/source/a\\ b.rs:\n",
         );
         assert_eq!(
-            dependency_words(text).unwrap(),
+            rust_dependencies(text).unwrap(),
             [
                 "/source/a b.rs",
                 "/source/a#b.rs",
@@ -209,11 +209,11 @@ mod dep_info {
     #[test]
     fn selects_the_first_non_comment_rule_even_if_later_rules_are_valid() {
         assert_eq!(
-            dependency_words("# comment\n\nfirst: left.rs\nsecond: right.rs").unwrap(),
+            rust_dependencies("# comment\n\nfirst: left.rs\nsecond: right.rs").unwrap(),
             ["left.rs"]
         );
         assert_eq!(
-            dependency_words("   \nvalid: ok.rs"),
+            rust_dependencies("   \nvalid: ok.rs"),
             Err("Rust dependency information has no dependency rule")
         );
     }
@@ -226,7 +226,7 @@ mod dep_info {
             Ok("out: second third".into()),
         ];
         assert_eq!(
-            write_sources(inputs, &mut output).unwrap(),
+            write_sources(inputs, rust_dependencies, &mut output).unwrap(),
             ExitCode::SUCCESS
         );
         assert_eq!(output, b"first\nsecond\nsecond\nthird");
@@ -237,7 +237,7 @@ mod dep_info {
         let mut output = Vec::new();
         let inputs = [Ok("out: first".into()), Ok("missing rule".into())];
         assert_eq!(
-            write_sources(inputs, &mut output).unwrap(),
+            write_sources(inputs, rust_dependencies, &mut output).unwrap(),
             ExitCode::from(2)
         );
         assert!(output.is_empty());
@@ -246,7 +246,9 @@ mod dep_info {
             Err(io::ErrorKind::InvalidData.into()),
         ];
         assert_eq!(
-            write_sources(inputs, &mut output).unwrap_err().kind(),
+            write_sources(inputs, rust_dependencies, &mut output)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
         assert!(output.is_empty());
@@ -256,14 +258,35 @@ mod dep_info {
     fn rejects_missing_rule_and_missing_sources_distinctly() {
         for text in ["", "not a rule", "# comment\n", "output:\tfile"] {
             assert_eq!(
-                dependency_words(text),
+                rust_dependencies(text),
                 Err("Rust dependency information has no dependency rule")
             );
         }
         for text in ["output: ", "output: \t", "output: \\\n"] {
             assert_eq!(
-                dependency_words(text),
+                rust_dependencies(text),
                 Err("Rust dependency information contains no sources")
+            );
+        }
+    }
+
+    #[test]
+    fn clang_requires_one_rule_for_the_requested_target() {
+        let continued =
+            "sdk-consumer: main.c \\\n  SDK\\ header\\ \\#$$.h quote's.h non\u{a0}breaking.h\n";
+        assert_eq!(
+            clang_dependencies(continued, "sdk-consumer").unwrap(),
+            [
+                "main.c",
+                "SDK header #$.h",
+                "quote's.h",
+                "non\u{a0}breaking.h"
+            ]
+        );
+        for text in ["", "other: header.h", "sdk-consumer: header.h\nother:"] {
+            assert_eq!(
+                clang_dependencies(text, "sdk-consumer"),
+                Err("Expected one Clang dependency rule for the C consumer")
             );
         }
     }
