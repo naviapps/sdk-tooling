@@ -4,7 +4,6 @@ import struct
 import subprocess
 import tempfile
 import unittest
-from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -133,21 +132,19 @@ class PEInspection(unittest.TestCase):
             source.write_bytes(b"original source")
             paths = {"source": source}
 
-            @contextmanager
-            def compile_tool(_, executable, **options):
-                executable.write_bytes(b"compiled tool")
-                paths["executable"] = executable
-                yield
-
             def run(command, **options):
-                if during_scan and scan.call_count == 2:
+                if "-o" in command:
+                    executable = command[command.index("-o") + 1]
+                    executable.write_bytes(b"compiled tool")
+                    paths["executable"] = executable
+                    return subprocess.CompletedProcess(command, 0)
+                if during_scan and launch.call_count == 3:
                     paths[file].write_bytes(b"changed")
                 return subprocess.CompletedProcess(command, 0, b"kernel32.dll\0", b"")
 
             with (
                 patch.object(sdk, "PE_INSPECTOR", source),
-                patch.object(rust_tools, "compiled_tool", side_effect=compile_tool) as compiler,
-                patch.object(sdk.subprocess, "run", side_effect=run) as scan,
+                patch.object(sdk.subprocess, "run", side_effect=run) as launch,
                 sdk.pe_inspector() as inspect,
             ):
                 library = root / "metadata.dll"
@@ -156,8 +153,7 @@ class PEInspection(unittest.TestCase):
                     paths[file].write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "inspector.*changed during inspection"):
                     inspect(library, 0x8664, ["pgr_test"])
-                self.assertEqual(scan.call_count, 2 if during_scan else 1)
-                self.assertEqual(compiler.call_count, 1)
+                self.assertEqual(launch.call_count, 3 if during_scan else 2)
 
     def test_wrong_architecture_export_and_runtime_dependency_are_rejected(self):
         for data in (
@@ -250,10 +246,14 @@ class PEInspection(unittest.TestCase):
             header = Path(temporary) / "ffi.h"
             header.write_text("void pgr_test(void);", encoding="utf-8")
 
-            def verify():
-                return sdk.verify_library(str(library), [header], "pgr_")
+            with (
+                patch.object(sdk.subprocess, "check_output", side_effect=AssertionError),
+                sdk.pe_inspector() as scan,
+            ):
 
-            with patch.object(sdk.subprocess, "check_output", side_effect=AssertionError):
+                def verify():
+                    return sdk.verify_library(str(library), [header], "pgr_", inspector=scan)
+
                 library.write_bytes(fixture(0xAA64))
                 self.assertEqual(verify(), {"pgr_test"})
                 ordinal_only = fixture(0xAA64)
@@ -261,12 +261,25 @@ class PEInspection(unittest.TestCase):
                 for data, diagnostic in (
                     (fixture(), "target-native"),
                     (fixture(0xAA64, exported=b"foreign"), "C header"),
-                    (fixture(0xAA64, imported=b"VCRUNTIME140.dll"), "VC/UCRT runtime"),
                     (ordinal_only, "Ordinal-only"),
                 ):
                     with self.subTest(diagnostic=diagnostic):
                         library.write_bytes(data)
                         with self.assertRaisesRegex(ValueError, diagnostic):
+                            verify()
+                for imported in (
+                    b"VCRUNTIME140.dll",
+                    b"MSVCP140.dll",
+                    b"UCRTBASE.dll",
+                    b"api-ms-win-crt-runtime-l1-1-0.dll",
+                ):
+                    with self.subTest(imported=imported):
+                        library.write_bytes(fixture(0xAA64, imported=imported))
+                        self.assertEqual(
+                            scan(library, 0xAA64, ["pgr_test"])["imports"],
+                            [imported.decode("ascii").lower()],
+                        )
+                        with self.assertRaisesRegex(ValueError, "VC/UCRT runtime"):
                             verify()
 
 

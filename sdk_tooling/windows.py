@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -71,12 +70,6 @@ def supports_target(host, target):
     return host == target or (host, target) == ("arm64", "x64")
 
 
-def _inspector_digest(path):
-    if not path.is_file() or path.resolve(strict=True) != path:
-        raise ValueError(f"Expected an ordinary PE inspector file: {path.name}")
-    return file_sha256(path)
-
-
 @contextmanager
 def pe_inspector(*, cwd=None, env=None, target=None, digest=None):
     """Compile the pinned PE inspector on demand for one acceptance transaction."""
@@ -88,49 +81,31 @@ def pe_inspector(*, cwd=None, env=None, target=None, digest=None):
         executable = work.resolve() / (
             "sdk-windows-pe.exe" if os.name == "nt" else "sdk-windows-pe"
         )
-        source_digest, executable_digest = digest, None
 
-        def verify_inspector():
-            if _inspector_digest(source) != source_digest:
-                raise ValueError("The Windows PE inspector source changed during inspection")
-            if _inspector_digest(executable) != executable_digest:
-                raise ValueError("The compiled Windows PE inspector changed during inspection")
+        def validate_executable(path):
+            if target is not None:
+                architecture = next(key for key, value in MSVC_TARGETS.items() if value == target)
+                require_pe_machine(path, architecture)
+                print(f"Compiled PE inspector for {target}.", flush=True)
 
-        def inspect(path, machine, symbols, *, allow_import=None):
-            nonlocal source_digest, executable_digest
+        tool = rust_tools.StandaloneTool(
+            source,
+            executable,
+            label="Windows PE inspector",
+            cwd=cwd,
+            env=env,
+            rustc=rustc,
+            target=target,
+            digest=digest,
+            validate_executable=validate_executable,
+        )
+
+        def inspect(path, machine, symbols, *, allow_import=None, require_static_crt=False):
             named = sorted(symbols)
-            command, request = rust_tools.pe_inspection_request(executable, path, machine, named)
-            if executable_digest is None:
-                if source_digest is None:
-                    source_digest = _inspector_digest(source)
-                with rust_tools.compiled_tool(
-                    source,
-                    executable,
-                    cwd=cwd,
-                    env=env,
-                    rustc=rustc,
-                    target=target,
-                    digest=source_digest,
-                    label="The Windows PE inspector",
-                ):
-                    compiled_digest = _inspector_digest(executable)
-                    if target is not None:
-                        architecture = next(
-                            key for key, value in MSVC_TARGETS.items() if value == target
-                        )
-                        require_pe_machine(executable, architecture)
-                executable_digest = compiled_digest
-                if target is not None:
-                    print(f"Compiled PE inspector for {target}.", flush=True)
-            verify_inspector()
-            result = subprocess.run(
-                command,
-                input=request,
-                capture_output=True,
-                env=env,
-                timeout=120,
+            command, request = rust_tools.pe_inspection_request(
+                executable, path, machine, named, require_static_crt=require_static_crt
             )
-            verify_inspector()
+            result = tool.run(*command[1:], input_bytes=request)
             if result.returncode == 2:
                 raise ValueError(result.stderr.decode().strip())
             if result.returncode == 1 and result.stderr and not result.stdout:
@@ -148,11 +123,22 @@ def pe_inspector(*, cwd=None, env=None, target=None, digest=None):
 
 
 def inspect_pe(
-    path, machine, symbols, *, allow_import=None, cwd=None, env=None, target=None, digest=None
+    path,
+    machine,
+    symbols,
+    *,
+    allow_import=None,
+    require_static_crt=False,
+    cwd=None,
+    env=None,
+    target=None,
+    digest=None,
 ):
     """Validate a single PE32+ DLL using the pinned, dependency-free Rust inspector."""
     with pe_inspector(cwd=cwd, env=env, target=target, digest=digest) as inspect:
-        return inspect(path, machine, symbols, allow_import=allow_import)
+        return inspect(
+            path, machine, symbols, allow_import=allow_import, require_static_crt=require_static_crt
+        )
 
 
 def public_exports(headers, symbol_prefix):
@@ -168,9 +154,7 @@ def verify_library(library, headers, symbol_prefix, architecture="arm64", *, ins
     """Verify the native SDK's public ABI and static CRT from the DLL bytes."""
     machine = MSVC_MACHINES[architecture]
     expected = public_exports(headers, symbol_prefix)
-    imports = inspector(Path(library), machine, expected)["imports"]
-    if any(re.search(r"vcruntime|msvcp\d|ucrtbase|api-ms-win-crt", name) for name in imports):
-        raise ValueError("Native DLL requires a separately installed VC/UCRT runtime")
+    inspector(Path(library), machine, expected, require_static_crt=True)
     return expected
 
 

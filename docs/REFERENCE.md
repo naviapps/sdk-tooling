@@ -574,9 +574,10 @@ The native Windows verifier and `windows.inspect_pe` use a Rust helper to read
 PE metadata directly from the DLL. They check the target CPU, ordered public C names, and the complete
 export address table. A named alias may share an ordinal, and unused ordinal slots
 may be zero. Each populated slot must have an approved public name. Forwarded
-exports and delay imports fail verification. The native verifier rejects the
-separately installed VC/UCRT runtime dependencies. SDKs can supply a narrower
-import policy to the portable verifier.
+exports and delay imports fail verification. The native verifier asks the Rust
+helper to reject separately installed VC/UCRT runtime dependencies. SDKs can
+set `require_static_crt=True` or supply their own `allow_import` policy to
+`windows.inspect_pe`.
 
 Drivers that inspect several times during one product's acceptance can open
 `windows.pe_inspector` with the selected environment and target. It compiles the

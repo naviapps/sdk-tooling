@@ -18,13 +18,99 @@ def compile_arguments(executable, *, rustc="rustc", target=None, linker=None):
     return [*command, "-o", executable, "-"]
 
 
-def pe_inspection_request(executable, library, machine, expected_exports):
+def pe_inspection_request(
+    executable, library, machine, expected_exports, *, require_static_crt=False
+):
     """Build the PE inspector command and its NUL-terminated export request."""
     names = tuple(expected_exports)
     if any("\0" in name for name in names):
         raise ValueError("DLL exports differ from the public C header")
     request = b"".join(name.encode() + b"\0" for name in names)
-    return [executable, Path(library).absolute(), f"{machine:x}"], request
+    command = [executable, Path(library).absolute(), f"{machine:x}"]
+    if require_static_crt:
+        command.append("--require-static-crt")
+    return command, request
+
+
+class StandaloneTool:
+    """Compile a Rust helper once and bind each request to its checked bytes."""
+
+    def __init__(
+        self,
+        source,
+        executable,
+        *,
+        label,
+        cwd,
+        env,
+        rustc="rustc",
+        target=None,
+        digest=None,
+        validate_executable=None,
+    ):
+        self._source = source
+        self._executable = executable
+        self._label = label
+        self._cwd = cwd
+        self._env = env
+        self._compile = compile_arguments(executable, rustc=rustc, target=target)
+        self._source_sha256 = digest
+        self._executable_sha256 = None
+        self._validate_executable = validate_executable
+
+    @staticmethod
+    def _ordinary_file(path, label):
+        if not path.is_file() or path.resolve(strict=True) != path:
+            raise ValueError(f"Expected an ordinary {label} file")
+        return path
+
+    def _digest(self, path, label):
+        with self._ordinary_file(path, label).open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    def prepare(self):
+        if self._executable_sha256 is not None:
+            return
+        source = self._source
+        if isinstance(source, Path):
+            source = self._ordinary_file(source, f"{self._label} source").read_bytes()
+        digest = hashlib.sha256(source).hexdigest()
+        if self._source_sha256 is not None and digest != self._source_sha256:
+            raise ValueError(f"The {self._label} differs from its build input")
+        subprocess.run(
+            self._compile, input=source, cwd=self._cwd, env=self._env, check=True, timeout=120
+        )
+        executable_digest = self._digest(self._executable, f"compiled {self._label}")
+        if self._validate_executable is not None:
+            self._validate_executable(self._executable)
+        self._source_sha256 = digest
+        self._executable_sha256 = executable_digest
+        self._verify()
+
+    def _verify(self):
+        if isinstance(self._source, Path) and (
+            self._digest(self._source, f"{self._label} source") != self._source_sha256
+        ):
+            raise ValueError(f"The {self._label} source changed during inspection")
+        if self._digest(self._executable, f"compiled {self._label}") != self._executable_sha256:
+            raise ValueError(f"The compiled {self._label} changed during inspection")
+
+    def run(self, *arguments, input_bytes=None):
+        if self._executable_sha256 is None:
+            self.prepare()
+        else:
+            self._verify()
+        result = subprocess.run(
+            [self._executable, *arguments],
+            input=input_bytes,
+            capture_output=True,
+            cwd=self._cwd,
+            env=self._env,
+            check=False,
+            timeout=120,
+        )
+        self._verify()
+        return result
 
 
 class _MacOSInspector:
@@ -68,60 +154,5 @@ def macho_inspector(source, *, cwd=None, env=None):
     with tempfile.TemporaryDirectory(prefix="sdk-macos-inspector-") as temporary:
         directory = Path(temporary).resolve()
         name = "sdk-macos-inspector.exe" if os.name == "nt" else "sdk-macos-inspector"
-        executable = directory / name
-        compiled_digest = None
-
-        def executable_digest():
-            if executable.is_symlink() or not executable.is_file():
-                raise ValueError("Expected an ordinary Mach-O inspector executable")
-            with executable.open("rb") as stream:
-                return hashlib.file_digest(stream, "sha256").digest()
-
-        def run(*arguments, input_bytes=None):
-            nonlocal compiled_digest
-            if compiled_digest is None:
-                subprocess.run(
-                    compile_arguments(executable),
-                    input=source,
-                    cwd=cwd,
-                    env=env,
-                    check=True,
-                    timeout=120,
-                )
-                compiled_digest = executable_digest()
-            elif executable_digest() != compiled_digest:
-                raise ValueError("The compiled Mach-O inspector changed during inspection")
-            result = subprocess.run(
-                [executable, *arguments],
-                input=input_bytes,
-                capture_output=True,
-                cwd=cwd,
-                env=env,
-                timeout=120,
-            )
-            if executable_digest() != compiled_digest:
-                raise ValueError("The compiled Mach-O inspector changed during inspection")
-            return result
-
-        yield _MacOSInspector(run, hashlib.sha256(source).hexdigest())
-
-
-@contextmanager
-def compiled_tool(source, executable, *, label, cwd, env, rustc="rustc", target=None, digest=None):
-    """Compile an ordinary source file from its checked bytes, without a Cargo workspace."""
-    if source.is_symlink() or not source.is_file():
-        raise ValueError(f"{label} must be an ordinary source file")
-    contents = source.read_bytes()
-    if digest is not None and hashlib.sha256(contents).hexdigest() != digest:
-        raise ValueError(f"{label} differs from its build input")
-    subprocess.run(
-        compile_arguments(executable, rustc=rustc, target=target),
-        input=contents,
-        cwd=cwd,
-        env=env,
-        check=True,
-        timeout=120,
-    )
-    yield
-    if source.is_symlink() or source.read_bytes() != contents:
-        raise ValueError(f"{label} source changed during inspection")
+        tool = StandaloneTool(source, directory / name, label="Mach-O inspector", cwd=cwd, env=env)
+        yield _MacOSInspector(tool.run, hashlib.sha256(source).hexdigest())

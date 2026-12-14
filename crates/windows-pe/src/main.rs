@@ -198,10 +198,23 @@ fn inspect(data: &[u8], machine: u16, expected: &[&str]) -> Parsed<BTreeSet<Stri
     image.imports(dword(data, optional + 120)?, dword(data, optional + 124)?)
 }
 
+fn requires_external_crt(name: &str) -> bool {
+    ["vcruntime", "ucrtbase", "api-ms-win-crt"]
+        .iter()
+        .any(|prefix| name.contains(prefix))
+        || name.match_indices("msvcp").any(|(index, prefix)| {
+            name.as_bytes()
+                .get(index + prefix.len())
+                .is_some_and(u8::is_ascii_digit)
+        })
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
-    let [file, machine] = arguments.as_slice() else {
-        return Err("Usage: sdk-windows-pe FILE MACHINE_HEX".into());
+    let (file, machine, static_crt) = match arguments.as_slice() {
+        [file, machine] => (file, machine, false),
+        [file, machine, flag] if flag == "--require-static-crt" => (file, machine, true),
+        _ => return Err("Usage: sdk-windows-pe FILE MACHINE_HEX [--require-static-crt]".into()),
     };
     let machine = machine.to_str().ok_or("Invalid PE machine")?;
     let machine = u16::from_str_radix(machine.strip_prefix("0x").unwrap_or(machine), 16)
@@ -221,6 +234,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     expected.sort_unstable();
 
     let imports = inspect(&fs::read(file)?, machine, &expected)?;
+    if static_crt && imports.iter().any(|name| requires_external_crt(name)) {
+        return Err("Native DLL requires a separately installed VC/UCRT runtime".into());
+    }
     let mut output = io::stdout().lock();
     for name in imports {
         output.write_all(name.as_bytes())?;

@@ -610,6 +610,7 @@ class WindowsPublicationTests(unittest.TestCase):
         self.assertTrue(library.parent.parent.name.startswith("stage-"))
         self.assertEqual(library.name, "fixture.dll")
         self.assertEqual((machine, symbols), (0xAA64, {"fixture_run"}))
+        self.assertTrue(inspect.call_args.kwargs["require_static_crt"])
         _, receipt = verify_artifact(builder)
         self.assertEqual(built.name, "win-arm64")
         self.assertEqual(receipt["inspection"], {"exports": ["fixture_run"]})

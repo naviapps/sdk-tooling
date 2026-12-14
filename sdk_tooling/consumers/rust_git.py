@@ -12,7 +12,7 @@ from .. import windows
 from ..cargo import git_package_identity, locked_git_checkouts
 from ..cargo_build import completed_artifacts
 from ..git_context import source_url
-from ..rust_tools import compiled_tool
+from ..rust_tools import StandaloneTool
 from .workspace import _environment, _git, _run
 
 _REVISION = re.compile(r"[a-f0-9]{40}")
@@ -212,34 +212,31 @@ def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verifi
     executable = work / (
         "sdk-cargo-consumer-identity.exe" if os.name == "nt" else "sdk-cargo-consumer-identity"
     )
-    with compiled_tool(
-        source,
-        executable,
-        label="The installed-consumer verifier",
-        cwd=work,
-        env=env,
-        rustc=rustc,
-        target=target,
-    ):
+
+    def validate_executable(path):
         if target:
             architecture = next(
                 key for key, value in windows.MSVC_TARGETS.items() if value == target
             )
-            windows.require_pe_machine(executable, architecture)
+            windows.require_pe_machine(path, architecture)
+
+    tool = StandaloneTool(
+        source,
+        executable,
+        label="installed-consumer identity verifier",
+        cwd=work,
+        env=env,
+        rustc=rustc,
+        target=target,
+        validate_executable=validate_executable,
+    )
+    tool.prepare()
 
     def request(operation, fields, *, selects=False):
         if any("\0" in field for field in fields):
             raise ValueError("Invalid Cargo package evidence record")
         try:
-            result = subprocess.run(
-                [str(executable), operation],
-                cwd=work,
-                env=env,
-                input="\0".join(fields).encode("utf-8"),
-                capture_output=True,
-                check=False,
-                timeout=120,
-            )
+            result = tool.run(operation, input_bytes="\0".join(fields).encode("utf-8"))
         except (OSError, subprocess.TimeoutExpired):
             raise ValueError("Cannot run the installed-consumer identity verifier") from None
         # The verifier reserves exit code 2 for its validated policy diagnostics.
