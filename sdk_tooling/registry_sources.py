@@ -1,9 +1,11 @@
-"""Select the Cargo build closure and verify cached registry sources and notices."""
+"""Resolve locked Cargo inputs and inspect candidate sources offline."""
 
 import hashlib
 import io
+import json
 import os
 import re
+import subprocess
 import tarfile
 import tomllib
 from collections.abc import Callable
@@ -11,6 +13,97 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 _CACHE_MARKERS = {".cargo-checksum.json", ".cargo-ok"}
+_GIT_INSPECTION_OPTIONS = (
+    "-c",
+    "core.hooksPath=" + os.devnull,
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.longpaths=true",
+)
+
+
+def _package_identity(package):
+    return package["name"], package["version"], package.get("source")
+
+
+def lock_index(data):
+    """Index Cargo.lock identities and reject ambiguous entries on lookup."""
+    records = {}
+    for package in tomllib.loads(data.decode()).get("package", []):
+        identity = _package_identity(package)
+        records[identity] = None if identity in records else package
+    return records
+
+
+def locked_package(records, package):
+    record = records.get(_package_identity(package))
+    if record is None:
+        raise RuntimeError("Selected dependency has no exact Cargo.lock identity")
+    return record
+
+
+def offline_command(arguments, root, env, *, operation):
+    try:
+        return subprocess.check_output(
+            arguments, cwd=root, env=env, stderr=subprocess.PIPE, timeout=120
+        )
+    except subprocess.TimeoutExpired:
+        failure = "timed out"
+    except subprocess.CalledProcessError as error:
+        failure = f"exited with status {error.returncode}"
+    except OSError:
+        failure = "could not start or communicate with the subprocess"
+    except subprocess.SubprocessError:
+        failure = "subprocess failed"
+    # Only the fixed operation label is safe to retain from this inspection.
+    raise RuntimeError(
+        f"Offline Cargo dependency inspection failed ({operation}): {failure}"
+    ) from None
+
+
+def inspection_runner(crate, env):
+    """Create a local Git inspection command rooted at the selected crate."""
+    environment = {key: value for key, value in env.items() if not key.upper().startswith("GIT_")}
+    environment.update(
+        GIT_ALLOW_PROTOCOL="",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_TERMINAL_PROMPT="0",
+    )
+
+    def git(operation, *arguments):
+        return offline_command(
+            ["git", *_GIT_INSPECTION_OPTIONS, *arguments], crate, environment, operation=operation
+        )
+
+    return git
+
+
+def locked_metadata(root, target, env, *, read=None):
+    """Resolve an explicit target offline, using the caller's runner if supplied."""
+    command = [
+        "cargo",
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1",
+        "--filter-platform",
+        target,
+    ]
+    output = (
+        offline_command(command, root, env, operation="Cargo metadata")
+        if read is None
+        else read(command)
+    )
+    metadata = json.loads(output)
+    if Path(metadata["workspace_root"]).resolve() != Path(root).resolve():
+        raise RuntimeError("Cargo resolved a different workspace root")
+    return metadata
 
 
 def selected_packages(metadata, names):
@@ -43,6 +136,19 @@ def selected_packages(metadata, names):
             if any(kind["kind"] in (None, "build") for kind in dependency["dep_kinds"])
         )
     return selected, members.intersection(selected), features
+
+
+def select_targets(metadata, names, targets):
+    """Merge selected packages and track each target's selected features."""
+    selected, workspace, features = {}, set(), {}
+    for target in targets:
+        packages, members, target_features = selected_packages(metadata(target), names)
+        workspace.update(members)
+        for identity, package in packages.items():
+            if selected.setdefault(identity, package) != package:
+                raise RuntimeError("Cargo package descriptor changed between targets")
+            features.setdefault(identity, {})[target] = target_features[identity]
+    return selected, workspace, features
 
 
 def _relative(name: str) -> PurePosixPath:
@@ -198,6 +304,31 @@ def inspect_registry_source(
     registry = RegistrySource(crate, archive, checksum, digests)
     registry._verify_tree()
     return registry, manifest
+
+
+class RegistryInputs:
+    """Hold selected registry sources until the publishing caller reverifies them."""
+
+    def __init__(self):
+        self._archive_index = RegistryArchiveIndex()
+        self._entries = {}
+
+    def inspect(self, package, record):
+        crate = Path(package["manifest_path"]).parent
+        name, version = package["name"], package["version"]
+        checksum = record.get("checksum", "")
+        key = crate, name, version, checksum
+        if key not in self._entries:
+            self._entries[key] = inspect_registry_source(
+                crate, name, version, checksum, archive_index=self._archive_index
+            )
+        return self._entries[key]
+
+    def reverify(self):
+        for (crate, *_), (registry, _) in self._entries.items():
+            if crate.resolve(strict=True) != registry.crate:
+                raise ValueError("Cargo registry source path changed during the build")
+            registry.reverify()
 
 
 def select_notices(

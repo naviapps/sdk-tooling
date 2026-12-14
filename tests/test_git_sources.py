@@ -1,12 +1,12 @@
 """Verify the standalone Cargo source helper with a real local checkout."""
 
-import subprocess
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from sdk_tooling.git_context import INSPECTION_OPTIONS, inspection_environment
 from sdk_tooling.git_sources import pinned_checkout_root, verify_checkout
+from sdk_tooling.registry_sources import inspection_runner
 from tests.git_fixtures import fixture_git
 
 
@@ -37,21 +37,13 @@ class GitSourceTests(unittest.TestCase):
             fixture_git(repository, "commit", "--quiet", "-m", "Fixture")
             revision = fixture_git(repository, "rev-parse", "HEAD")
             (repository / ".cargo-ok").write_bytes(b"Cargo marker\n")
-            env = inspection_environment()
+            env = dict(os.environ, GIT_DIR="unused-fixture-dir", GIT_CONFIG_COUNT="unused")
 
             def verify(path, **options):
-                def git(_operation, *args):
-                    return subprocess.check_output(
-                        ["git", *INSPECTION_OPTIONS, *args],
-                        cwd=path,
-                        env=env,
-                        timeout=10,
-                    )
-
                 return verify_checkout(
                     path,
                     revision,
-                    git,
+                    inspection_runner(path, env),
                     extra_paths=lambda _: ("ThirdParty/LICENSE", ".cargo/config.toml"),
                     **options,
                 )

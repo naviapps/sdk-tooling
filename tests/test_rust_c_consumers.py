@@ -14,8 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sdk_tooling import cargo as cargo_module
-from sdk_tooling import windows
+from sdk_tooling import registry_sources, windows
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.cargo import git_package_identity
 from sdk_tooling.consumers import c_framework, rust_c, rust_git, workspace
@@ -172,7 +171,7 @@ class InstalledConsumersTests(unittest.TestCase):
             f'[url "{source.as_uri()}"]\n  insteadOf = {row["url"]}\n', encoding="utf-8"
         )
         original = rust_git._run_rust
-        inspect = cargo_module._command
+        inspect = registry_sources.offline_command
         producer_metadata = []
 
         def inspect_producer(arguments, cwd, env, *, operation):
@@ -259,7 +258,7 @@ class InstalledConsumersTests(unittest.TestCase):
                     side_effect=lambda *args, **kw: original(*args, runner=cargo, **kw),
                 ),
                 patch.object(shutil, "which", return_value="prepared-cargo"),
-                patch.object(cargo_module, "_command", side_effect=inspect_producer),
+                patch.object(registry_sources, "offline_command", side_effect=inspect_producer),
                 patch.dict(os.environ, selected, clear=True),
             ):
                 argv = [

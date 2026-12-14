@@ -117,9 +117,7 @@ class CargoTests(unittest.TestCase):
         self.git_root = None
         self.git_dirty = b""
         self.calls = []
-        self.command_patch = patch(
-            "sdk_tooling.cargo.subprocess.check_output", side_effect=self.command
-        )
+        self.command_patch = patch.object(subprocess, "check_output", side_effect=self.command)
         self.command_patch.start()
         self.addCleanup(self.command_patch.stop)
 
@@ -262,7 +260,7 @@ class CargoTests(unittest.TestCase):
         if arguments == ["rustc", "--print", "sysroot"]:
             return str(self.sysroot).encode()
         if arguments[0] == "git":
-            inspection = list(cargo_module.INSPECTION_OPTIONS)
+            inspection = list(registry_sources._GIT_INSPECTION_OPTIONS)
             if arguments[1 : 1 + len(inspection)] == inspection:
                 arguments = ["git", *arguments[1 + len(inspection) :]]
             if arguments[1:4] == ["rev-parse", "--show-toplevel", "--verify"] and arguments[-1] in (
@@ -316,6 +314,28 @@ class CargoTests(unittest.TestCase):
             next(p for p in records if p["name"] == "windows-dep")["features"],
             {TARGETS[2]: ["selected"]},
         )
+
+    def test_metadata_from_a_caller_runner_still_requires_the_expected_workspace(self):
+        metadata = {"workspace_root": str(self.root)}
+        read = Mock(side_effect=lambda _: json.dumps(metadata).encode())
+        self.assertEqual(
+            registry_sources.locked_metadata(self.root, TARGETS[0], self.env, read=read), metadata
+        )
+        read.assert_called_once_with(
+            [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--offline",
+                "--format-version",
+                "1",
+                "--filter-platform",
+                TARGETS[0],
+            ]
+        )
+        metadata["workspace_root"] = str(self.base)
+        with self.assertRaisesRegex(RuntimeError, "different workspace root"):
+            registry_sources.locked_metadata(self.root, TARGETS[0], self.env, read=read)
 
     def test_build_preparation_shares_metadata_without_merging_notice_and_compile_graphs(self):
         other = self.workspace("other-ffi", "other")
@@ -481,6 +501,22 @@ class CargoTests(unittest.TestCase):
         source.write_bytes(source.read_bytes() + b"changed")
         with self.assertRaisesRegex(ValueError, "verified locked archive"):
             inspect()
+
+    def test_held_registry_inputs_reuse_inspection_and_recheck_changed_bytes(self):
+        inputs = registry_sources.RegistryInputs()
+        lock = self.locked[-1]
+        with patch.object(
+            registry_sources,
+            "inspect_registry_source",
+            wraps=registry_sources.inspect_registry_source,
+        ) as inspect:
+            registry, _ = inputs.inspect(self.registry, lock)
+            self.assertIs(inputs.inspect(self.registry, lock)[0], registry)
+            inspect.assert_called_once()
+        inputs.reverify()
+        (registry.crate / "src/lib.rs").write_bytes(b"changed source\n")
+        with self.assertRaisesRegex(ValueError, "verified locked archive"):
+            inputs.reverify()
 
     def test_registry_notice_selection_can_include_nested_archive_files(self):
         package = self.registry_package(
@@ -696,7 +732,7 @@ class CargoTests(unittest.TestCase):
                 arguments
                 == [
                     "git",
-                    *cargo_module.INSPECTION_OPTIONS,
+                    *registry_sources._GIT_INSPECTION_OPTIONS,
                     "status",
                     "--porcelain=v1",
                     "--untracked-files=all",
@@ -862,7 +898,7 @@ class CargoTests(unittest.TestCase):
         )
         git_commands = [args for args, _ in self.calls if args[0] == "git"]
         self.assertEqual(len(git_commands), 3)
-        prefix = ["git", *cargo_module.INSPECTION_OPTIONS]
+        prefix = ["git", *registry_sources._GIT_INSPECTION_OPTIONS]
         self.assertTrue(all(args[: len(prefix)] == prefix for args in git_commands))
         self.assertEqual(git_commands[0][len(prefix)], "rev-parse")
         self.assertEqual(git_commands[1][len(prefix)], "status")
@@ -1088,7 +1124,7 @@ class CargoTests(unittest.TestCase):
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
                 self.subTest(classification=classification),
-                patch("sdk_tooling.cargo.subprocess.check_output", side_effect=failure) as command,
+                patch.object(subprocess, "check_output", side_effect=failure) as command,
                 redirect_stdout(stdout),
                 redirect_stderr(stderr),
                 self.assertRaises(RuntimeError) as error,
@@ -1109,7 +1145,7 @@ class CargoTests(unittest.TestCase):
     def test_git_status_timeout_identifies_the_worktree_check_and_stops_inspection(self):
         self.add_git()
         dependencies = self.dependencies()
-        prefix = ["git", *cargo_module.INSPECTION_OPTIONS]
+        prefix = ["git", *registry_sources._GIT_INSPECTION_OPTIONS]
 
         def command(arguments, **options):
             if arguments[: len(prefix) + 1] == [*prefix, "status"]:
@@ -1117,7 +1153,7 @@ class CargoTests(unittest.TestCase):
             return self.command(arguments, **options)
 
         with (
-            patch("sdk_tooling.cargo.subprocess.check_output", side_effect=command) as run,
+            patch.object(subprocess, "check_output", side_effect=command) as run,
             self.assertRaises(RuntimeError) as error,
         ):
             dependencies.provenance()
@@ -1155,8 +1191,9 @@ class RuntimeRetentionTests(unittest.TestCase):
         self.compiler_notice = self.sysroot / "share/doc/rust/COPYRIGHT-library.html"
         self.compiler_notice.parent.mkdir(parents=True)
         self.compiler_notice.write_bytes(self.files["COPYRIGHT-library.html"])
-        self.commands = patch(
-            "sdk_tooling.cargo.subprocess.check_output",
+        self.commands = patch.object(
+            subprocess,
+            "check_output",
             side_effect=AssertionError("Unexpected native command"),
         )
         self.command = self.commands.start()

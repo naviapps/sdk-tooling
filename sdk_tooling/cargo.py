@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import tempfile
 import tomllib
 from collections.abc import Sequence
@@ -21,14 +20,18 @@ from urllib.parse import urlsplit
 
 from . import runtime_notices
 from .cargo_build import rustflags
-from .git_context import (
-    INSPECTION_OPTIONS,
-    inspection_environment,
-    repository_environment,
-    source_url,
-)
+from .git_context import repository_environment, source_url
 from .git_sources import pinned_checkout_root, verify_checkout
-from .registry_sources import inspect_registry_source, select_notices, selected_packages
+from .registry_sources import (
+    inspect_registry_source,
+    inspection_runner,
+    lock_index,
+    locked_metadata,
+    locked_package,
+    offline_command,
+    select_notices,
+    select_targets,
+)
 
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _GENERATED = re.compile(r"[A-Za-z0-9_-]+-[0-9][A-Za-z0-9.+-]*")
@@ -72,25 +75,6 @@ def _open_source(path):
 def _read(path):
     with _open_source(path) as source:
         return source.read()
-
-
-def _package_identity(package):
-    return package["name"], package["version"], package.get("source")
-
-
-def _lock_index(data):
-    records = {}
-    for package in tomllib.loads(data.decode()).get("package", []):
-        identity = _package_identity(package)
-        records[identity] = None if identity in records else package
-    return records
-
-
-def _locked_package(records, package):
-    record = records.get(_package_identity(package))
-    if record is None:
-        raise RuntimeError("Selected dependency has no exact Cargo.lock identity")
-    return record
 
 
 def notice_root(root, relative="ThirdParty"):
@@ -219,25 +203,6 @@ def _source(value):
     return value
 
 
-def _command(arguments, root, env, *, operation):
-    try:
-        return subprocess.check_output(
-            arguments, cwd=root, env=env, stderr=subprocess.PIPE, timeout=120
-        )
-    except subprocess.TimeoutExpired:
-        failure = "timed out"
-    except subprocess.CalledProcessError as error:
-        failure = f"exited with status {error.returncode}"
-    except OSError:
-        failure = "could not start or communicate with the subprocess"
-    except subprocess.SubprocessError:
-        failure = "subprocess failed"
-    # Use only the fixed operation label and avoid retaining child diagnostics.
-    raise RuntimeError(
-        f"Offline Cargo dependency inspection failed ({operation}): {failure}"
-    ) from None
-
-
 def _offline_environment(environment):
     env = {
         key: value
@@ -254,29 +219,6 @@ def _offline_environment(environment):
     return env
 
 
-def _locked_metadata(root, target, env):
-    metadata = json.loads(
-        _command(
-            [
-                "cargo",
-                "metadata",
-                "--locked",
-                "--offline",
-                "--format-version",
-                "1",
-                "--filter-platform",
-                target,
-            ],
-            root,
-            env,
-            operation="Cargo metadata",
-        )
-    )
-    if Path(metadata["workspace_root"]).resolve() != root:
-        raise RuntimeError("Cargo resolved a different workspace root")
-    return metadata
-
-
 def git_package_identity(url, revision):
     return f"git+{url}?rev={revision}#{revision}"
 
@@ -286,8 +228,8 @@ def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment
     root = Path(root).resolve(strict=True)
     env = _offline_environment(repository_environment(environment))
     env["RUSTUP_AUTO_INSTALL"] = "0"
-    lock = _lock_index(_read(root / "Cargo.lock"))
-    packages = _locked_metadata(root, target, env)["packages"]
+    lock = lock_index(_read(root / "Cargo.lock"))
+    packages = locked_metadata(root, target, env)["packages"]
     checkouts = {}
     for name, pin in dependencies.items():
         url, revision = source_url(pin["git"]), pin["rev"]
@@ -297,7 +239,7 @@ def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment
         if len(matches) != 1 or matches[0].get("source") != git_package_identity(url, revision):
             raise ValueError(f"Cargo metadata must select one immutable {name} dependency")
         (package,) = matches
-        _locked_package(lock, package)
+        locked_package(lock, package)
         manifest = Path(package["manifest_path"])
         if (
             not manifest.is_absolute()
@@ -307,11 +249,8 @@ def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment
         ):
             raise ValueError("Cargo Git dependency must have an ordinary manifest")
         crate = manifest.resolve(strict=True).parent
-        identity = _command(
-            ["git", "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"],
-            crate,
-            inspection_environment(env),
-            operation="Git checkout identity",
+        identity = inspection_runner(crate, env)(
+            "Git checkout identity", "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"
         )
         checkout = pinned_checkout_root(identity, revision)
         if checkout is None:
@@ -438,23 +377,17 @@ class CargoDependencies:
         self.roots, self.targets = sorted(set(packages)), sorted(set(targets))
         self.env = _offline_environment(env)
         self._archive_index = archive_index
-        selected, workspace, features = {}, set(), {}
         target_metadata = {} if _metadata is None else _metadata
-        for target in self.targets:
+
+        def metadata(target):
             if target not in target_metadata:
-                target_metadata[target] = _locked_metadata(self.root, target, self.env)
-            try:
-                packages, members, target_features = selected_packages(
-                    target_metadata[target], self.roots
-                )
-            except ValueError as error:
-                raise RuntimeError(str(error)) from error
-            workspace.update(members)
-            for identity, package in packages.items():
-                if identity in selected and selected[identity] != package:
-                    raise RuntimeError("Cargo package descriptor changed between targets")
-                selected[identity] = package
-                features.setdefault(identity, {})[target] = target_features[identity]
+                target_metadata[target] = locked_metadata(self.root, target, self.env)
+            return target_metadata[target]
+
+        try:
+            selected, workspace, features = select_targets(metadata, self.roots, self.targets)
+        except ValueError as error:
+            raise RuntimeError(str(error)) from error
         order = lambda p: (p["name"], p["version"], p.get("source") or "")
         self.packages = sorted(selected.values(), key=order)
         self.workspace_packages = [p for p in self.packages if p["id"] in workspace]
@@ -481,11 +414,7 @@ class CargoDependencies:
         source = _source(package["source"])
         revision = urlsplit(source.partition("+")[2]).fragment
         crate = Path(package["manifest_path"]).parent
-        env = dict(
-            inspection_environment(repository_environment(self.env)),
-            GIT_ALLOW_PROTOCOL="",
-            GIT_OPTIONAL_LOCKS="0",
-        )
+        git = inspection_runner(crate, self.env)
         required = set()
         manifest = crate / "Cargo.toml"
         manifest_bytes = None
@@ -505,9 +434,6 @@ class CargoDependencies:
                 for parent in crate.parents
                 if parent.is_relative_to(repository)
             }
-
-        def git(operation, *args):
-            return _command(["git", *INSPECTION_OPTIONS, *args], crate, env, operation=operation)
 
         try:
             repository, verified = verify_checkout(
@@ -532,7 +458,7 @@ class CargoDependencies:
             "Cargo.toml": _read(self.root / "Cargo.toml"),
             "Cargo.lock": _read(self.root / "Cargo.lock"),
         }
-        locked_packages = _lock_index(workspace["Cargo.lock"])
+        locked_packages = lock_index(workspace["Cargo.lock"])
         for name in (
             "rust-toolchain.toml",
             "rust-toolchain",
@@ -551,7 +477,7 @@ class CargoDependencies:
                 "features": self._features[package["id"]],
             }
             if package["id"] in self._workspace:
-                _locked_package(locked_packages, package)
+                locked_package(locked_packages, package)
                 crate = Path(package["manifest_path"]).parent
                 if not crate.resolve().is_relative_to(self.root) or source is not None:
                     raise RuntimeError("Workspace package escapes the selected root")
@@ -566,7 +492,7 @@ class CargoDependencies:
                 record.update(source="workspace", inputs=_hashes(files))
             elif source and source.startswith(("registry+", "sparse+")):
                 _source(source)
-                locked = _locked_package(locked_packages, package)
+                locked = locked_package(locked_packages, package)
                 registry, _ = self._registry(package, locked)
                 record.update(source=source, checksum=locked["checksum"], inputs=registry.files)
                 remaps.add(
@@ -576,7 +502,7 @@ class CargoDependencies:
                     )
                 )
             elif source and source.startswith("git+"):
-                _locked_package(locked_packages, package)
+                locked_package(locked_packages, package)
                 repository, files = self._git(package)
                 record.update(source=source, inputs=_hashes(files))
                 remaps.add((repository, "/cargo/git/" + source.rsplit("#", 1)[1]))
@@ -597,7 +523,7 @@ class CargoDependencies:
         """Set stable remaps from the same verified inputs returned as provenance."""
         flags = rustflags(env)
         sysroot = Path(
-            _command(
+            offline_command(
                 ["rustc", "--print", "sysroot"],
                 self.root,
                 self.env,
@@ -633,11 +559,11 @@ class CargoDependencies:
             for package in self.packages
             if (package.get("source") or "").startswith(("registry+", "sparse+"))
         ]
-        locked_packages = _lock_index(_read(self.root / "Cargo.lock")) if packages else {}
+        locked_packages = lock_index(_read(self.root / "Cargo.lock")) if packages else {}
         selected = set()
         for package in packages:
             _source(package["source"])
-            locked = _locked_package(locked_packages, package)
+            locked = locked_package(locked_packages, package)
             registry, manifest = self._registry(package, locked)
             name = package["name"] + "-" + package["version"]
             if not _GENERATED.fullmatch(name):
