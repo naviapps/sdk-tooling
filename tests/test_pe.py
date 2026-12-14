@@ -1,8 +1,10 @@
 """Portable receipts and synthetic PE checks; no Windows binary is executed."""
 
 import struct
+import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -84,9 +86,78 @@ class PEInspection(unittest.TestCase):
                 allow_import=lambda name: name in {"kernel32.dll", "bcryptprimitives.dll"},
             )
 
-    def test_each_architecture_is_checked_without_execution(self):
-        for machine in (0x8664, 0xAA64):
-            self.assertEqual(self.inspect(fixture(machine), machine)["imports"], ["kernel32.dll"])
+    def test_one_compilation_inspects_two_independent_images(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(sdk.subprocess, "run", wraps=sdk.subprocess.run) as run,
+        ):
+            library = Path(directory) / "worker-x64.dll"
+            library.write_bytes(fixture(exported=b"pgr_first"))
+            other = library.with_name("worker-arm64.dll")
+            other.write_bytes(fixture(0xAA64, b"bcryptprimitives.dll", b"pgr_second"))
+
+            with sdk.pe_inspector() as inspect:
+                with self.assertRaisesRegex(ValueError, "public C header"):
+                    inspect(library, 0x8664, ["pgr_\0invalid"])
+                run.assert_not_called()
+                self.assertEqual(
+                    inspect(library, 0x8664, ["pgr_first"]),
+                    {"machine": "0x8664", "exports": ["pgr_first"], "imports": ["kernel32.dll"]},
+                )
+                self.assertEqual(
+                    inspect(other, 0xAA64, ["pgr_second"]),
+                    {
+                        "machine": "0xaa64",
+                        "exports": ["pgr_second"],
+                        "imports": ["bcryptprimitives.dll"],
+                    },
+                )
+
+            self.assertEqual(run.call_count, 3)
+            compile_command, first_scan, second_scan = (call.args[0] for call in run.call_args_list)
+            executable = compile_command[compile_command.index("-o") + 1]
+            self.assertEqual(first_scan, [executable, library.absolute(), "8664"])
+            self.assertEqual(second_scan, [executable, other.absolute(), "aa64"])
+            self.assertFalse(executable.exists())
+
+    def test_pe_inspector_rejects_drift_before_or_during_a_later_scan(self):
+        for file in ("source", "executable"):
+            for during_scan in (False, True):
+                with self.subTest(file=file, during_scan=during_scan):
+                    self._check_inspector_drift(file, during_scan)
+
+    def _check_inspector_drift(self, file, during_scan):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "pe.rs"
+            source.write_bytes(b"original source")
+            paths = {"source": source}
+
+            @contextmanager
+            def compile_tool(_, executable, **options):
+                executable.write_bytes(b"compiled tool")
+                paths["executable"] = executable
+                yield
+
+            def run(command, **options):
+                if during_scan and scan.call_count == 2:
+                    paths[file].write_bytes(b"changed")
+                return subprocess.CompletedProcess(command, 0, b"kernel32.dll\0", b"")
+
+            with (
+                patch.object(sdk, "PE_INSPECTOR", source),
+                patch.object(rust_tools, "compiled_tool", side_effect=compile_tool) as compiler,
+                patch.object(sdk.subprocess, "run", side_effect=run) as scan,
+                sdk.pe_inspector() as inspect,
+            ):
+                library = root / "metadata.dll"
+                inspect(library, 0x8664, ["pgr_test"])
+                if not during_scan:
+                    paths[file].write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "inspector.*changed during inspection"):
+                    inspect(library, 0x8664, ["pgr_test"])
+                self.assertEqual(scan.call_count, 2 if during_scan else 1)
+                self.assertEqual(compiler.call_count, 1)
 
     def test_wrong_architecture_export_and_runtime_dependency_are_rejected(self):
         for data in (

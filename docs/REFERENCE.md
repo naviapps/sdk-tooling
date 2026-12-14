@@ -571,6 +571,11 @@ exports and delay imports fail verification. The native verifier rejects the
 separately installed VC/UCRT runtime dependencies. SDKs can supply a narrower
 import policy to the portable verifier.
 
+Drivers that inspect several times during one product's acceptance can open
+`windows.pe_inspector` with the selected environment and target. It compiles the
+inspector on the first request and checks its source and executable bytes before
+and after every scan. Use `windows.inspect_pe` for a single inspection.
+
 Windows builds use a shared `FfiProduct` and `windows.build_library` for native
 MSVC compilation. Native selection verifies that the developer shell puts
 the chosen toolchain's `cl.exe` and `link.exe` first on its search path and that
