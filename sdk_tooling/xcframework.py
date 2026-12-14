@@ -37,7 +37,7 @@ from .manifest import (
 from .native_plan import select_product
 from .registry_sources import RegistryArchiveIndex
 
-MACHO_INSPECTOR = Path("crates/macos-inspector/src/main.rs")
+MACHO_INSPECTOR = Path("crates/macos-inspector/src/lib.rs")
 
 
 @contextmanager
