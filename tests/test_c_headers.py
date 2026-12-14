@@ -46,6 +46,7 @@ class CHeaderTests(unittest.TestCase):
             patch.object(c_headers.quality, "tool", return_value="pinned-cbindgen")
         )
         self.generator = self.enterContext(patch.object(c_abi.subprocess, "check_output"))
+        self.generator.return_value = b"void fixture_run(void);\n"
         self.metadata = self.enterContext(
             patch.object(
                 c_headers.subprocess,
@@ -66,7 +67,7 @@ class CHeaderTests(unittest.TestCase):
                 f"{directory}/Cargo.toml",
                 (
                     f'[package]\nname = "{module.lower()}"\n'
-                    f'[package.metadata.c-bindings]\nmodule = "{module}"\n{umbrella}'
+                    f'[package.metadata.c-bindings]\nmodule = "{module}"\ngenerated = true\n{umbrella}'
                 ).encode("utf-8"),
             )
             self.write(f"{directory}/cbindgen.toml", b'language = "C"\n')
@@ -86,7 +87,7 @@ class CHeaderTests(unittest.TestCase):
             b"void alpha_windows_run(void);\r\n",
         ]
         self.assertEqual(main(["c-headers", "generate", "--product", "alpha"]), 0)
-        self.tool.assert_called_once_with(self.root, "cbindgen", "cargo:cbindgen")
+        self.tool.assert_called_once_with(self.root, "cbindgen", "cargo:cbindgen", env=None)
         self.assertEqual(
             (self.root / "crates/ffi/include/alpha.h").read_bytes(),
             b"void alpha_run(void);\n",
@@ -108,31 +109,8 @@ class CHeaderTests(unittest.TestCase):
         builder.assert_called_once()
         self.assertEqual(builder.call_args.kwargs["symbol_prefix"], "alpha_")
 
-    def test_check_reports_stale_or_missing_output_without_writing(self):
-        self.generator.return_value = b"void beta_run(void);\n"
-        header = self.write("crates/beta/include/beta.h", b"stale header\n")
-        module_map = self.root / "crates/beta/module.modulemap"
-
-        with self.assertRaises(ValueError) as error:
-            main(["c-headers", "check", "--product", "beta"])
-
-        message = str(error.exception)
-        self.assertIn("crates/beta/include/beta.h", message)
-        self.assertIn("crates/beta/module.modulemap", message)
-        self.assertIn("c-headers generate", message)
-        self.assertEqual(header.read_bytes(), b"stale header\n")
-        self.assertFalse(module_map.exists())
-        self.assertEqual(main(["c-headers", "generate", "--product", "beta"]), 0)
-        self.assertEqual(
-            module_map.read_bytes(),
-            b'framework module CBeta {\n  header "beta.h"\n  export *\n}\n',
-        )
-        self.assertEqual(main(["c-headers", "check", "--product", "beta"]), 0)
-
-    def test_generated_mode_stages_headers_and_checks_the_installed_framework(self):
+    def test_stages_headers_and_checks_the_installed_framework(self):
         crate = self.root / "crates/ffi"
-        manifest = crate / "Cargo.toml"
-        manifest.write_bytes(manifest.read_bytes() + b"generated = true\n")
         portable_header = b"void alpha_run(void);\n"
         windows_header = b"void alpha_windows_run(void);\n"
         module_map = b'framework module CAlpha {\n  umbrella header "alpha.h"\n  export *\n}\n'
@@ -143,13 +121,7 @@ class CHeaderTests(unittest.TestCase):
             return portable_header
 
         self.generator.side_effect = invoke
-        self.assertTrue(c_headers.has_generated_products(self.root))
-        with patch.object(c_headers, "_package", wraps=c_headers._package) as read_package:
-            c_headers.prepare_generated(self.root)
-        self.assertEqual(
-            [call.args[0] for call in read_package.call_args_list],
-            [crate, self.root / "crates/beta"],
-        )
+        c_headers.prepare_generated(self.root, product="alpha")
         self.assertFalse((self.root / "crates/beta/include").exists())
         staged = crate
         self.assertEqual((staged / "include/alpha.h").read_bytes(), portable_header)
@@ -176,19 +148,23 @@ class CHeaderTests(unittest.TestCase):
         self.assertFalse((crate / "include/alpha.h").exists())
         self.assertEqual((crate / "module.modulemap").read_bytes(), module_map)
 
-    def test_automatic_generation_skips_handwritten_headers(self):
-        self.assertFalse(c_headers.has_generated_products(self.root))
-        c_headers.prepare_generated(self.root)
-        c_headers.prepare_generated(self.root, verify=True)
+    def test_automatic_generation_requires_source_generation_for_every_product(self):
+        manifest = self.root / "crates/beta/Cargo.toml"
+        manifest.write_bytes(
+            manifest.read_bytes().replace(b"generated = true", b"generated = false")
+        )
+        header = self.write("crates/beta/include/beta.h", b"retained header\n")
+
+        with self.assertRaisesRegex(ValueError, "Declare generated = true"):
+            c_headers.prepare_generated(self.root)
+
         self.tool.assert_not_called()
         self.generator.assert_not_called()
-
-        self.generator.assert_not_called()
+        self.assertFalse((self.root / "crates/ffi/include").exists())
+        self.assertEqual(header.read_bytes(), b"retained header\n")
 
     def test_xcframework_verify_compares_and_stages_generated_headers_once(self):
         crate = self.root / "crates/ffi"
-        manifest = crate / "Cargo.toml"
-        manifest.write_bytes(manifest.read_bytes() + b"generated = true\n")
         portable = b"void alpha_run(void);\n"
         windows = b"void alpha_windows_run(void);\n"
         self.generator.side_effect = [portable, windows, portable, windows]
@@ -328,6 +304,10 @@ class CHeaderTests(unittest.TestCase):
         )
         self.assertEqual(
             (self.root / "crates/beta/include/beta.h").read_bytes(), b"void cbeta_run(void);\n"
+        )
+        self.assertEqual(
+            (self.root / "crates/beta/module.modulemap").read_bytes(),
+            b'framework module CBeta {\n  header "beta.h"\n  export *\n}\n',
         )
 
     def test_target_only_dependency_metadata_keeps_portable_headers_unfiltered(self):

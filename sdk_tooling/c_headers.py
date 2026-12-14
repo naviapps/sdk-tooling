@@ -25,29 +25,18 @@ def _ordinary_path(path, *, allow_missing=False):
     return path
 
 
-def _selected_packages(root, product, *, generated_only=False):
-    root, products = product_options(root, required=not generated_only)
-    if not products:
-        return root, []
+def generated_declarations(root, product=None, *, required=False):
+    """Select products that generate their C headers and module maps from Rust."""
+    root, products = product_options(root, required=required or product is not None)
     selected = [select_product(products, product)] if product is not None else products.values()
     packages = []
     for options in selected:
         ffi = root / options.get("ffi", DEFAULT_FFI)
         package, settings = _package(ffi)
-        if not generated_only or settings.get("generated", False):
-            packages.append((ffi, package, settings, options["symbol_prefix"]))
+        if settings.get("generated") is not True:
+            raise ValueError(f"Declare generated = true for the C bindings in {ffi}/Cargo.toml")
+        packages.append((ffi, package, settings, options["symbol_prefix"]))
     return root, packages
-
-
-def has_generated_products(root):
-    """Whether the SDK opted into build-time C header generation."""
-    return bool(_selected_packages(root, None, generated_only=True)[1])
-
-
-def has_mixed_declarations(root):
-    """Whether the SDK has both generated and checked-in C declarations."""
-    _, packages = _selected_packages(root, None)
-    return {settings.get("generated", False) for _, _, settings, _ in packages} == {False, True}
 
 
 def _bundled_framework(root, module):
@@ -78,8 +67,7 @@ def _render_header(executable, config, source, package, *, process, dependency_m
 
 def _render(root, packages, executable, env=None):
     outputs = {}
-    retained = {}
-    generated = {}
+    bundled = {}
     process = {"cwd": root}
     if env is not None:
         process["env"] = env
@@ -123,14 +111,10 @@ def _render(root, packages, executable, env=None):
                     windows, ffi / "src/windows.rs", package
                 )
             outputs.update(files)
-            if settings.get("generated", False):
-                framework = _bundled_framework(root, module) / "Versions/A"
-                retained[framework / "Modules/module.modulemap"] = files[module_map]
-                retained[framework / "Headers" / name] = files[header]
-                generated.update(files)
-            else:
-                retained.update(files)
-    return outputs, retained, generated
+            framework = _bundled_framework(root, module) / "Versions/A"
+            bundled[framework / "Modules/module.modulemap"] = files[module_map]
+            bundled[framework / "Headers" / name] = files[header]
+    return outputs, bundled
 
 
 def _different(outputs):
@@ -157,35 +141,27 @@ def _publish(root, outputs):
             stage_file(source, path)
 
 
-def _verify_retained(root, retained):
-    if changed := _different(retained):
+def _verify_bundled(root, bundled):
+    if changed := _different(bundled):
         names = ", ".join(path.relative_to(root).as_posix() for path in changed)
         raise ValueError(
-            f"Generated C headers or module maps differ: {names}. "
-            "Run sdk-tooling c-headers generate or rebuild the affected XCFramework."
+            f"Generated C headers or module maps differ: {names}. Rebuild the affected XCFramework."
         )
 
 
-def prepare_generated(root, *, env=None, product=None, verify=False):
-    """Generate opted-in declarations, optionally verifying the bundled copies first."""
-    root, packages = _selected_packages(root, product, generated_only=True)
+def prepare_generated(root, *, env=None, product=None, verify=False, required=False):
+    """Generate native declarations, optionally verifying the bundled copies first."""
+    root, packages = generated_declarations(root, product, required=required)
     if packages:
         executable = quality.tool(root, "cbindgen", "cargo:cbindgen", env=env)
-        outputs, retained, _ = _render(root, packages, executable, env)
+        outputs, bundled = _render(root, packages, executable, env)
         if verify:
-            _verify_retained(root, retained)
+            _verify_bundled(root, bundled)
         _publish(root, outputs)
 
 
 def run_operation(args, *, root):
-    root, packages = _selected_packages(root, args.product or None)
-    executable = quality.tool(root, "cbindgen", "cargo:cbindgen")
-    outputs, retained, generated = _render(root, packages, executable)
-    if args.operation == "generate":
-        _publish(root, outputs)
-        return
-    _verify_retained(root, retained)
-    _publish(root, generated)
+    prepare_generated(root, product=args.product, verify=args.operation == "check", required=True)
 
 
 def add_command(commands):

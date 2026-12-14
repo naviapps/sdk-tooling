@@ -123,7 +123,9 @@ class HostedWindowsTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, environment, clear=True),
-            patch.object(hosted_windows.c_headers, "has_generated_products", return_value=True),
+            patch.object(
+                hosted_windows.c_headers, "generated_declarations", return_value=(sdk, [object()])
+            ),
             patch.object(hosted_windows.c_headers, "prepare_generated") as generated,
             patch.object(hosted_windows.subprocess, "run", side_effect=run),
         ):
@@ -207,7 +209,9 @@ class HostedWindowsTests(unittest.TestCase):
         with (
             patch.object(Path, "cwd", return_value=sdk),
             patch.dict(os.environ, flags, clear=True),
-            patch.object(hosted_windows.c_headers, "has_generated_products", return_value=True),
+            patch.object(
+                hosted_windows.c_headers, "generated_declarations", return_value=(sdk, [object()])
+            ),
             patch.object(hosted_windows.c_headers, "prepare_generated") as generated,
             patch.object(hosted_windows.subprocess, "run") as run,
         ):
@@ -233,7 +237,9 @@ class HostedWindowsTests(unittest.TestCase):
         with (
             patch.object(Path, "cwd", return_value=root),
             patch.dict(os.environ, env, clear=True),
-            patch.object(hosted_windows.c_headers, "has_generated_products", return_value=True),
+            patch.object(
+                hosted_windows.c_headers, "generated_declarations", return_value=(root, [object()])
+            ),
             patch.object(hosted_windows.windows_delivery, "accept_manifest") as accept,
             patch.object(hosted_windows, "python_command") as python,
         ):

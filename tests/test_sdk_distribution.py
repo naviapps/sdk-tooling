@@ -401,7 +401,7 @@ class DistributionTests(unittest.TestCase):
             source.mkdir()
             git = partial(fixture_git, source)
             git("init", "--quiet", "--initial-branch=main")
-            self.write_native_products(source, False)
+            self.write_native_products(source, True)
             (source / "Package.swift").touch()
             (source / "mise.toml").touch()
             git("add", "--", ".")
@@ -457,7 +457,7 @@ class DistributionTests(unittest.TestCase):
                 ],
             )
 
-    def test_hosted_archive_checks_mixed_c_declarations_before_archiving(self):
+    def test_hosted_archive_rejects_checked_in_declarations_before_running_the_producer(self):
         with tempfile.TemporaryDirectory() as disposable:
             source = Path(disposable).resolve()
             self.write_native_products(source, True, False)
@@ -468,30 +468,21 @@ class DistributionTests(unittest.TestCase):
             output = source / "archive"
             revision = "a" * 40
             plan = {"macos": [["sdk-tooling", "xcframework", "--ensure"]]}
-            cli = (sys.executable, "-I", "-B", str(launcher))
             execute = DISPATCH["execute"]
 
             with patch.dict(execute.__globals__) as globals_:
-                checked = globals_["run"] = Mock(
-                    side_effect=["", json.dumps(plan), None, None, None]
-                )
-                execute(
-                    source,
-                    "macos",
-                    plan,
-                    {"GITHUB_SHA": revision},
-                    tooling,
-                    xcframework_output=output,
-                )
-            self.assertEqual(
-                [call.args[2:] for call in checked.call_args_list][1:],
-                [
-                    (*cli, "distribution", "plan"),
-                    (*cli, "distribution", "check", "--platform", "macos"),
-                    (*cli, "c-headers", "check"),
-                    (*cli, "xcframework-archive", "--output", str(output), "--revision", revision),
-                ],
-            )
+                checked = globals_["run"] = Mock(return_value="")
+                with self.assertRaisesRegex(ValueError, "Declare generated = true"):
+                    execute(
+                        source,
+                        "macos",
+                        plan,
+                        {"GITHUB_SHA": revision},
+                        tooling,
+                        xcframework_output=output,
+                    )
+            checked.assert_called_once()
+            self.assertEqual(checked.call_args.args[2:4], ("git", "ls-tree"))
 
     def test_sdk_child_identity_replaces_workflow_sha_without_credentials(self):
         environment = {

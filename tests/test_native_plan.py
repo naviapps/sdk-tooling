@@ -21,7 +21,8 @@ class NativePlanTests(unittest.TestCase):
             ffi.mkdir(parents=True)
             (ffi / "Cargo.toml").write_text(
                 f'[package]\nname = "{name}"\n[package.metadata.xcframework]\n'
-                f'bundle-identifier = "org.example.{name}"\n',
+                f'bundle-identifier = "org.example.{name}"\n[package.metadata.c-bindings]\n'
+                f'module = "C{name}"\ngenerated = true\n',
                 encoding="utf-8",
             )
             (ffi / "include").mkdir()
@@ -68,7 +69,7 @@ receipt = "{receipt}"
     def test_rejects_malformed_or_case_aliased_bundle_identifiers(self):
         self.write_specs("beta.json")
         beta = self.root / "crates/beta/Cargo.toml"
-        source = '[package]\nname = "beta"\n'
+        source = '[package]\nname = "beta"\n[package.metadata.c-bindings]\nmodule = "Cbeta"\n'
         beta.write_text(source)
         with self.assertRaisesRegex(ValueError, "Declare bundle-identifier"):
             xcframeworks(self.root)
@@ -84,7 +85,7 @@ receipt = "{receipt}"
 
     def test_manifest_can_omit_native(self):
         (self.root / "sdk-tooling.toml").write_text("[checks]\n", encoding="utf-8")
-        self.assertFalse(c_headers.has_generated_products(self.root))
+        self.assertEqual(c_headers.generated_declarations(self.root), (self.root, []))
         with self.assertRaisesRegex(ValueError, r"Declare \[native\]"):
             xcframeworks(self.root)
 
@@ -115,7 +116,6 @@ receipt = "{receipt}"
             cargo = ffi / "Cargo.toml"
             with cargo.open("a", encoding="utf-8") as stream:
                 stream.write(
-                    f'[package.metadata.c-bindings]\nmodule = "C{crate}"\ngenerated = true\n'
                     f"[dependencies]\nrenamed = {{ {dependency} }}\n"
                     'optional = { path = "../absent", optional = true }\n'
                     "[target.'cfg(windows)'.dependencies]\n"

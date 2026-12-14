@@ -133,7 +133,8 @@ def run(sdk_root, command):
 
 
 def _run_acceptance(sdk_root, accept, env, temp, *, use_cache):
-    if not c_headers.has_generated_products(sdk_root):
+    _, products = c_headers.generated_declarations(sdk_root)
+    if not products:
         accept(env=env)
         return
 

@@ -160,6 +160,7 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
         swift_package = "Package.swift" in tracked
         if swift_package and "mise.toml" not in tracked:
             raise ValueError("Swift distribution requires a checked-in mise.toml")
+        c_headers.generated_declarations(source, required=True)
 
     if platform != "windows" and (source / "mise.toml").is_file():
         run(source, env, "mise", "trust", "mise.toml")
@@ -180,10 +181,6 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
         run(source, env, "mise", "run", "--skip-deps", "test")
         run(source, env, *prefix, *sdk_cli, "swift-consumer", "--distribution")
 
-    # Producers that accept the required [tooling] section verify generated declarations
-    # in the archive. Mixed SDKs also need the check of their checked-in declarations.
-    if c_headers.has_mixed_declarations(source):
-        run(source, env, *prefix, *sdk_cli, "c-headers", "check")
     run(
         source,
         env,

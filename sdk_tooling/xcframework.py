@@ -100,7 +100,7 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("The XCFramework module map must declare its module name")
         self.module = module_map[1]
         bindings = c_binding_settings(self.ffi, self.manifest["package"])
-        if bindings.get("generated", False) and self.module != macos_module(self.ffi, bindings):
+        if self.module != macos_module(self.ffi, bindings):
             raise ValueError("The generated XCFramework module map differs from Cargo metadata")
         settings = self.manifest["package"].get("metadata", {}).get("xcframework", {})
         if not isinstance(settings, dict) or settings.keys() != {"bundle-identifier"}:

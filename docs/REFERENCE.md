@@ -287,9 +287,8 @@ inherited Python overrides. Trust for the checkout's mise config is scoped to
 the subprocesses.
 
 SDK-owned native specifications describe the shared `ffi.FfiProduct`.
-Cargo manifests supply package and library names. For generated bindings,
+Cargo manifests supply package and library names.
 `package.metadata.c-bindings.module` supplies the framework's module name.
-Checked-in module maps continue to supply the name for handwritten bindings.
 `xcframework.XcframeworkBuilder` uses the declaration to build the macOS
 artifact. The SDK selects its C symbol prefix, minimum macOS version and
 component receipt. Set the framework's [bundle identifier] in the FFI crate's
@@ -477,8 +476,7 @@ The archive command checks the clean checkout before preparing generated
 declarations and again before publishing. Use a new destination outside the SDK checkout.
 Hosted distribution runs the archive with the producer that accepts the SDK's
 `[tooling]` declaration and matches its distribution plan. The archive checks
-generated declarations against the bundled copies. SDKs with both generated and
-checked-in declarations also run `c-headers check` before archiving.
+generated declarations against the bundled copies.
 
 ```sh
 sdk-tooling xcframework-archive --output /absolute/path/to/archives

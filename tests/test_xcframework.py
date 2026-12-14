@@ -19,7 +19,10 @@ from tests.filesystem_fixtures import symlink_or_skip
 NATIVE_SPECIFICATION = (
     '[[native.artifacts]]\nid = "fixture"\nsymbol_prefix = "fixture_"\nminimum_macos = "26.0"\n'
 )
-XCFRAMEWORK_METADATA = '[package.metadata.xcframework]\nbundle-identifier="org.example.fixture"\n'
+XCFRAMEWORK_METADATA = (
+    '[package.metadata.xcframework]\nbundle-identifier="org.example.fixture"\n'
+    '[package.metadata.c-bindings]\nmodule="CFixture"\ngenerated=true\n'
+)
 
 
 class NativeInputsTests(unittest.TestCase):
@@ -236,6 +239,7 @@ class NativeInputsTests(unittest.TestCase):
         )
         with (
             tempfile.TemporaryDirectory() as work,
+            patch.object(c_framework, "prepare_generated") as generate,
             patch.object(xcframework, "framework_inspector", return_value=nullcontext(Mock())),
             patch.object(macos_framework, "verify_signature"),
             patch.object(XcframeworkBuilder, "probe_abi", side_effect=change_during_probe),
@@ -243,6 +247,7 @@ class NativeInputsTests(unittest.TestCase):
             c_framework._stage_generated_c(
                 self.root, Path(work).resolve(), framework, self.builder.receipt
             )
+        generate.assert_called_once_with(self.root, product="fixture", verify=True)
 
     def test_installed_c_accepts_the_same_manifest_inputs_as_the_producer(self):
         self.builder = xcframework.xcframework(self.root)
