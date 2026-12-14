@@ -723,7 +723,11 @@ The [shared source workflow](#shared-source-workflow) calls the
 Use `sdk-tooling check-binding c` to compile and execute the fixture named by
 `[checks.bindings].abi_fixture`. The default macOS framework comes from
 `[checks.rust_c.c].framework`. Pass `--library` to check another accepted library.
-The compilation uses Clang on macOS or MSVC on Windows.
+The compilation defaults to C11 with Clang on macOS or MSVC on Windows.
+Set `[checks.bindings].macos_c_standard = "c17"` for a macOS fixture that
+requires C17. Set `macos_address_sanitizer = true` in the same table to compile
+and run the fixture with Clang's AddressSanitizer. Both settings apply only on
+macOS.
 
 The standalone Windows C fixture selects verified native MSVC tools and checks
 the staged SDK DLL and linked fixture executable match the selected architecture.

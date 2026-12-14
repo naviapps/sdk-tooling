@@ -31,6 +31,8 @@ class BindingChecksTests(unittest.TestCase):
                 """[checks.bindings]
 abi_fixture = "ffi/tests/ownership.c"
 ffi = "ffi"
+macos_c_standard = "c17"
+macos_address_sanitizer = true
 
 [checks.rust_c.c]
 framework = "Artifacts/CExample.framework"
@@ -51,6 +53,8 @@ framework = "Artifacts/CExample.framework"
                 work_parent=root / ".native-build",
                 argv=[],
                 windows_x64=False,
+                macos_c_standard="c17",
+                macos_address_sanitizer=True,
             )
             self.assertEqual([call[0] for call in actions.mock_calls], ["prepare", "check"])
 
@@ -62,10 +66,6 @@ framework = "Artifacts/CExample.framework"
             library = root / "libFixture.dylib"
             source = root / "probe.c"
             native.write_text("int fixture(void) { return 17; }\n", encoding="utf-8")
-            source.write_text(
-                "extern int fixture(void);\nint main(void) { return fixture() == 17 ? 0 : 1; }\n",
-                encoding="utf-8",
-            )
             subprocess.run(
                 [
                     "xcrun",
@@ -79,10 +79,26 @@ framework = "Artifacts/CExample.framework"
                 ],
                 check=True,
             )
-            binding_checks.check_c(
-                source=source,
-                include_dirs=(root,),
-                library=library,
-                work_parent=root / "check",
-                argv=[],
-            )
+            for version, sanitizer, options in (
+                ("201112L", 0, {}),
+                ("201710L", 1, {"macos_c_standard": "c17", "macos_address_sanitizer": True}),
+            ):
+                with self.subTest(version=version, sanitizer=sanitizer):
+                    source.write_text(
+                        f"""
+#if __STDC_VERSION__ != {version} || __has_feature(address_sanitizer) != {sanitizer}
+#error Unexpected C binding compile options
+#endif
+extern int fixture(void);
+int main(void) {{ return fixture() == 17 ? 0 : 1; }}
+""",
+                        encoding="utf-8",
+                    )
+                    binding_checks.check_c(
+                        source=source,
+                        include_dirs=(root,),
+                        library=library,
+                        work_parent=root / "check",
+                        argv=[],
+                        **options,
+                    )

@@ -25,7 +25,17 @@ def _fixture_parser():
     return parser
 
 
-def check_c(*, source, include_dirs, library, work_parent, argv=None, windows_x64=False):
+def check_c(
+    *,
+    source,
+    include_dirs,
+    library,
+    work_parent,
+    argv=None,
+    windows_x64=False,
+    macos_c_standard="c11",
+    macos_address_sanitizer=False,
+):
     args = _fixture_parser().parse_args(argv)
     if windows_x64 and args.windows_architecture not in (None, "x64"):
         raise ValueError("This SDK tests its C fixture on Windows x64")
@@ -51,6 +61,7 @@ def check_c(*, source, include_dirs, library, work_parent, argv=None, windows_x6
             compiler_options = {
                 "compiler": (tools / "cl.exe",),
                 "style": "msvc",
+                "standard": "c11",
                 "libraries": (import_library,),
             }
         elif sys.platform == "darwin":
@@ -60,17 +71,20 @@ def check_c(*, source, include_dirs, library, work_parent, argv=None, windows_x6
             )
             rpath = framework.parent if framework else library.parent
             executable = work / "abi"
+            flags = ("-Xlinker", "-rpath", "-Xlinker", str(rpath))
+            if macos_address_sanitizer:
+                flags += ("-fsanitize=address",)
             compiler_options = {
                 "compiler": ("xcrun", "clang"),
+                "standard": macos_c_standard,
                 "libraries": (library,),
-                "flags": ("-Xlinker", "-rpath", "-Xlinker", str(rpath)),
+                "flags": flags,
             }
         else:
             raise ValueError("C acceptance requires native macOS or Windows")
         c_compiler.compile_c(
             source,
             output=executable,
-            standard="c11",
             include_dirs=include_dirs,
             env=env,
             cwd=work,
@@ -98,6 +112,12 @@ def run_check(*, root, argv):
     ffi = _inside(root, config.get("ffi", "crates/ffi"), "bindings.ffi")
     source = _inside(root, config.get("abi_fixture"), "bindings.abi_fixture")
     windows_x64 = _boolean(config.get("windows_x64", False), "bindings.windows_x64")
+    macos_c_standard = config.get("macos_c_standard", "c11")
+    if macos_c_standard not in ("c11", "c17"):
+        raise ValueError("bindings.macos_c_standard must be c11 or c17")
+    macos_address_sanitizer = _boolean(
+        config.get("macos_address_sanitizer", False), "bindings.macos_address_sanitizer"
+    )
     c_headers.prepare_generated(root)
     check_c(
         source=source,
@@ -106,6 +126,8 @@ def run_check(*, root, argv):
         work_parent=root / ".native-build",
         argv=argv,
         windows_x64=windows_x64,
+        macos_c_standard=macos_c_standard,
+        macos_address_sanitizer=macos_address_sanitizer,
     )
     print(f"{root.name} C ABI fixture passed.")
 
