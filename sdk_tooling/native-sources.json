@@ -4,6 +4,7 @@
   "cargo-build": "sdk_tooling/cargo_build.py",
   "git-sources": "sdk_tooling/git_sources.py",
   "macos-framework": "sdk_tooling/macos_framework.py",
+  "macos-inspector": "crates/macos-inspector/src/main.rs",
   "macos-source": "sdk_tooling/macos_source.py",
   "manifest": "sdk_tooling/manifest.py",
   "quality-core": "sdk_tooling/quality_core.py",

@@ -129,60 +129,8 @@ def _run(*arguments, env):
     return subprocess.check_output(list(map(str, arguments)), env=env, text=True).strip()
 
 
-def _macho_slices(library, *command, env, heading="architecture"):
-    output = subprocess.check_output(["xcrun", *command, str(library)], env=env, text=True)
-    prefix, *sections = re.split(
-        rf"^{re.escape(str(library))} \({heading} (\w+)\):\n", output, flags=re.M
-    )
-    if prefix.strip("\n") or len(sections) != 4:
-        raise ValueError("Expected one Mach-O inspection result per architecture")
-    slices = dict(zip(sections[::2], sections[1::2], strict=True))
-    if slices.keys() != ARCHITECTURES:
-        raise ValueError("Expected one Mach-O inspection result per architecture")
-    return slices
-
-
 def framework_install_name(module):
     return f"@rpath/{module}.framework/Versions/A/{module}"
-
-
-def verify_platform(library, *, minimum_macos, install_name, env=None):
-    architectures = _run("xcrun", "lipo", "-archs", library, env=env).split()
-    if len(architectures) != len(ARCHITECTURES) or set(architectures) != ARCHITECTURES:
-        raise ValueError("Native framework must contain exactly arm64 and x86_64")
-
-    for output in _macho_slices(library, "vtool", "-show-build", env=env).values():
-        if re.findall(r"^\s*platform (\S+)", output, re.M) != ["MACOS"] or re.findall(
-            r"^\s*minos (\S+)", output, re.M
-        ) != [minimum_macos]:
-            raise ValueError("Native platform/minimum OS differs from the required macOS version")
-    install_names = _macho_slices(library, "otool", "-arch", "all", "-D", env=env)
-    for architecture, actual in install_names.items():
-        if actual != install_name + "\n":
-            raise ValueError(f"Native framework install name differs on {architecture}")
-
-
-def verify_symbols(library, *, expected_exports, env=None):
-    expected = sorted(expected_exports)
-    if not expected or len(set(expected)) != len(expected):
-        raise ValueError("The framework requires distinct public exports")
-    slices = _macho_slices(
-        library, "nm", "-arch", "all", "-gjU", env=env, heading="for architecture"
-    )
-    for architecture, output in slices.items():
-        actual = sorted(output.strip("\n").splitlines())
-        if actual != expected:
-            differences = sorted(set(actual) ^ set(expected))
-            message = str(differences) if differences else "duplicate exports"
-            raise ValueError(
-                f"Native exports differ from the C header on {architecture}: {message}"
-            )
-
-
-def verify_library(library, *, minimum_macos, install_name, expected_exports, env=None):
-    """Inspect both slices for the expected platform, install name and C ABI symbols."""
-    verify_platform(library, minimum_macos=minimum_macos, install_name=install_name, env=env)
-    verify_symbols(library, expected_exports=expected_exports, env=env)
 
 
 def verify_signature(framework, *, env=None):

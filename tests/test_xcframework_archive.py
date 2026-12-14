@@ -4,6 +4,7 @@ import os
 import stat
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -49,6 +50,13 @@ class XcframeworkArchiveTests(unittest.TestCase):
             artifact=self.artifact,
             receipt=self.receipt,
             _verify_receipt=Mock(),
+        )
+        self.inspect = Mock()
+        self.open_inspector = self.enterContext(
+            patch(
+                "sdk_tooling.xcframework_archive.framework_inspector",
+                return_value=nullcontext(self.inspect),
+            )
         )
         self.select_products = self.enterContext(
             patch(
@@ -123,7 +131,36 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.assertEqual(self.product._verify_receipt.call_count, 2)
         for call in self.product._verify_receipt.call_args_list:
             self.assertEqual(call.args, (json.loads(self.receipt.read_bytes()),))
-            self.assertEqual(call.kwargs, {"inspect_native": True})
+            self.assertEqual(call.kwargs, {"inspect_native": True, "inspector": self.inspect})
+
+    def test_validates_all_archived_products_with_one_inspector_session(self):
+        artifact = self.artifact.with_name("CSecond.xcframework")
+        receipt = self.receipt.with_name("second-native-build.json")
+        artifact.mkdir()
+        (artifact / "CSecond").write_bytes(b"second framework binary")
+        record = {"outputs": hashes(files(artifact), self.sdk)}
+        receipt.write_text(json.dumps(record), encoding="utf-8")
+        with (self.sdk / ".gitignore").open("a", encoding="utf-8") as ignore:
+            ignore.write("/Artifacts/CSecond.xcframework/\n/Artifacts/second-native-build.json\n")
+        fixture_git(self.sdk, "add", ".gitignore")
+        fixture_git(self.sdk, "commit", "--quiet", "-m", "Ignore the second framework")
+        second = SimpleNamespace(
+            root=self.sdk,
+            module="CSecond",
+            artifact=artifact,
+            receipt=receipt,
+            _verify_receipt=Mock(),
+        )
+        self.select_products.return_value["second"] = second
+
+        index = archive_xcframeworks(self.sdk, self.workspace / "archive")
+
+        self.assertEqual(set(json.loads(index.read_bytes())["artifacts"]), {"CFixture", "CSecond"})
+        self.open_inspector.assert_called_once()
+        second._verify_receipt.assert_called_once_with(
+            record, inspect_native=True, inspector=self.inspect
+        )
+        self.assertIs(self.product._verify_receipt.call_args.kwargs["inspector"], self.inspect)
 
     def test_rejects_source_edits_and_unowned_artifacts(self):
         destination = self.workspace / "archive"

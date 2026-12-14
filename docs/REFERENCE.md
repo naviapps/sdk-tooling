@@ -329,8 +329,8 @@ and reject parent paths or symlinked ancestors.
 Applications with product-owned receipts can use the standalone native helpers
 from a pinned SDK Tooling revision. The [native source catalog](../sdk_tooling/native-sources.json)
 maps stable roles to source paths in that revision. Each Python source loads
-independently with the standard library. The `windows-pe` role supplies Rust
-source for the caller to compile. Consumers can select these files from a Git
+independently with the standard library. The `macos-inspector` and `windows-pe`
+roles supply standalone Rust source for the caller to compile. Consumers can select these files from a Git
 source archive and verify a SHA-256 over the selected contents before use.
 File moves update the catalog while the role names and their callable interfaces
 stay stable.
@@ -348,10 +348,13 @@ locked Cargo metadata needed for dependency parsing.
 
 Pass the two dylib paths, relative header names and bytes, the module map and
 notice bytes to `create_xcframework`. It stages a versioned framework and signs
-it ad hoc before running Xcode's XCFramework packager. Before publication, use
-`verify_library` from the `macos-framework` role to check the packaged Mach-O
-architecture, minimum OS, install name and public symbols. Use `verify_signature`
-to check the packaged framework's signature.
+it ad hoc before running Xcode's XCFramework packager. Before publication, open
+`macho_inspector(source, cwd=checkout, env=environment)` from the `rust-tools`
+role with the verified `macos-inspector` source bytes. The context compiles the
+inspector once and yields a callable accepting a library path, `minimum_macos`,
+`install_name` and `expected_exports`. It checks both slices from one read of
+the library. Use `verify_signature` from the `macos-framework` role to check the
+packaged framework's signature.
 Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
 SHA-256 digests of regular files and literal in-bundle symlinks. It checks the
 same member paths and modes as the ZIP writer. The caller owns its input

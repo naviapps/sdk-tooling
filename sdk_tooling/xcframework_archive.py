@@ -11,7 +11,7 @@ from .artifacts import build_lock, copy_sha256, file_sha256, write_json
 from .c_headers import prepare_generated
 from .git_context import checkout_status
 from .macos_framework import framework_link_sha256, framework_members
-from .xcframework import xcframeworks
+from .xcframework import framework_inspector, xcframeworks
 
 INDEX = "xcframeworks.json"
 
@@ -92,8 +92,9 @@ def archive_xcframeworks(root, output, *, revision=None):
                 names.add(name.casefold())
             raw = product.receipt.read_bytes()
             receipts.append((raw, json.loads(raw.decode("utf-8"))))
-        for product, (_, record) in zip(products, receipts, strict=True):
-            product._verify_receipt(record, inspect_native=True)
+        with framework_inspector(cwd=root) as inspector:
+            for product, (_, record) in zip(products, receipts, strict=True):
+                product._verify_receipt(record, inspect_native=True, inspector=inspector)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix="sdk-framework-") as temporary:
             stage = Path(temporary) / "archive"
             stage.mkdir()

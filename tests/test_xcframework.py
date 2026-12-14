@@ -5,13 +5,19 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from sdk_tooling import ffi, macos_framework, windows, xcframework
+from sdk_tooling import ffi, macos_framework, rust_tools, windows, xcframework
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
-from sdk_tooling.xcframework import DEP_INFO_PARSER, XcframeworkBuilder, dep_info_sources
+from sdk_tooling.xcframework import (
+    DEP_INFO_PARSER,
+    MACHO_INSPECTOR,
+    XcframeworkBuilder,
+    dep_info_sources,
+)
 from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
 from tests.filesystem_fixtures import symlink_or_skip
 
@@ -184,11 +190,13 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.ffi.CargoDependencies") as cargo,
             patch("sdk_tooling.xcframework.run") as run,
             patch("sdk_tooling.xcframework.subprocess.run") as subprocess_run,
+            patch.object(xcframework, "framework_inspector") as inspector,
         ):
             (builder or self.builder).verify(inspect_native=False)
         cargo.assert_not_called()
         run.assert_not_called()
         subprocess_run.assert_not_called()
+        inspector.assert_not_called()
 
     def production_sources(self, builder=None, paths=None):
         with patch(
@@ -232,8 +240,7 @@ class NativeInputsTests(unittest.TestCase):
         )
         with (
             tempfile.TemporaryDirectory() as work,
-            patch.object(XcframeworkBuilder, "verify_platform"),
-            patch.object(XcframeworkBuilder, "verify_symbols"),
+            patch.object(xcframework, "framework_inspector", return_value=nullcontext(Mock())),
             patch.object(macos_framework, "verify_signature"),
             patch.object(XcframeworkBuilder, "probe_abi", side_effect=change_during_probe),
         ):
@@ -281,58 +288,54 @@ class NativeInputsTests(unittest.TestCase):
                 finally:
                     path.write_bytes(original)
 
-    def test_verify_symbols_checks_each_slice_from_one_inspection(self):
-        library = self.root / "fixture with spaces.[sdk]" / "CFixture"
-        arm64 = f"\n{library} (for architecture arm64):\n_fixture_abi_version\n"
-        x64 = f"\n{library} (for architecture x86_64):\n_fixture_abi_version\n"
-        with patch(
-            "sdk_tooling.xcframework.subprocess.check_output", return_value=x64 + arm64
-        ) as nm:
-            self.builder.verify_symbols(library)
-            nm.assert_called_once_with(
-                ["xcrun", "nm", "-arch", "all", "-gjU", str(library)], env=None, text=True
-            )
-            for sections, message in (
-                (arm64 + x64.replace("_fixture_abi_version", "_unexpected"), "C header on x86_64"),
-                (x64 + arm64.replace("_fixture_abi_version", "_unexpected"), "C header on arm64"),
-                (arm64 + x64 + "_fixture_abi_version\n", "duplicate exports"),
-                (arm64, "one Mach-O inspection"),
-                (arm64 + arm64, "one Mach-O inspection"),
+    def test_framework_verifier_passes_the_receipted_native_contract_once(self):
+        receipt = self.accept([])
+        framework = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework"
+        library = framework / "CFixture"
+        env = {"RUSTC": "pinned-rustc"}
+        inspect = Mock()
+
+        with (
+            patch.object(
+                xcframework, "framework_inspector", return_value=nullcontext(inspect)
+            ) as open_inspector,
+            patch.object(macos_framework, "verify_signature") as signature,
+            patch.object(self.builder, "probe_abi") as probe,
+        ):
+            self.builder.verify(env=env)
+
+        open_inspector.assert_called_once_with(cwd=self.root, env=env)
+        inspect.assert_called_once_with(
+            library,
+            minimum_macos="26.0",
+            install_name="@rpath/CFixture.framework/Versions/A/CFixture",
+            expected_exports={"_fixture_abi_version"},
+            expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
+        )
+        signature.assert_called_once_with(framework, env=env)
+        self.assertEqual(probe.call_args.args, (library, env))
+
+    def test_framework_inspector_rejects_source_outside_the_build_receipt(self):
+        inspect = Mock()
+        library = self.root / "CFixture"
+        env = {"RUSTC": "pinned-rustc"}
+        policy = {
+            "minimum_macos": "26.0",
+            "install_name": "@rpath/CFixture.framework/Versions/A/CFixture",
+            "expected_exports": {"_fixture_abi_version"},
+        }
+        source_digest = self.builder.tool_inputs()[MACHO_INSPECTOR.as_posix()]
+        with (
+            patch.object(rust_tools, "macho_inspector", return_value=nullcontext(inspect)),
+            xcframework.framework_inspector(cwd=self.root, env=env) as verify,
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "inspector source differs from the build receipt"
             ):
-                nm.return_value = sections
-                with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                    self.builder.verify_symbols(library)
-
-    def test_verify_platform_requires_the_framework_install_name_in_each_slice(self):
-        library = self.root / "fixture with spaces.[sdk]" / "CFixture"
-        architecture_order = ("x86_64", "arm64")
-        expected = "@rpath/CFixture.framework/Versions/A/CFixture\n"
-        identifiers = dict.fromkeys(architecture_order, expected)
-        builds = dict.fromkeys(architecture_order, "  platform MACOS\n     minos 26.0\n")
-
-        def inspect(command, *, env, text, cwd=None):
-            self.assertEqual(command[-1], str(library))
-            if command[1] == "lipo":
-                return "x86_64 arm64\n"
-            fields = {"vtool": builds, "otool": identifiers}[command[1]]
-            return "".join(f"{library} (architecture {arch}):\n{fields[arch]}" for arch in fields)
-
-        with patch("sdk_tooling.xcframework.subprocess.check_output", side_effect=inspect):
-            self.builder.verify_platform(library)
-            for architecture in identifiers:
-                with self.subTest(architecture=architecture):
-                    identifiers[architecture] = expected.rstrip() + " \n"
-                    with self.assertRaisesRegex(
-                        ValueError, "install name differs on " + architecture
-                    ):
-                        self.builder.verify_platform(library)
-                    identifiers[architecture] = expected
-            builds["arm64"] = "  platform MACOS\n     minos 27.0\n"
-            with self.assertRaisesRegex(ValueError, "platform/minimum OS differs"):
-                self.builder.verify_platform(library)
-            del builds["arm64"]
-            with self.assertRaisesRegex(ValueError, "one Mach-O inspection result"):
-                self.builder.verify_platform(library)
+                verify(library, expected_sha256="0" * 64, **policy)
+            inspect.assert_not_called()
+            verify(library, expected_sha256=source_digest, **policy)
+        inspect.assert_called_once_with(library, **policy)
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires Xcode framework tools")
     def test_framework_stage_carries_caller_files_and_native_contract(self):
@@ -384,12 +387,19 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(info["CFBundleIdentifier"], "org.example.fixture")
         self.assertEqual(info["MinimumOSVersion"], "26.0")
         macos_framework.verify_signature(framework)
-        macos_framework.verify_library(
-            framework / "CFixture",
-            minimum_macos="26.0",
-            install_name=install_name,
-            expected_exports={"_fixture_abi_version"},
-        )
+        inspector_source = Path(xcframework.__file__).resolve().parents[1] / MACHO_INSPECTOR
+        binary = (framework / "CFixture").resolve()
+        policy = {"minimum_macos": "26.0", "install_name": install_name}
+        with (
+            patch.object(
+                rust_tools, "compile_arguments", wraps=rust_tools.compile_arguments
+            ) as compile,
+            rust_tools.macho_inspector(inspector_source.read_bytes()) as inspect,
+        ):
+            inspect(binary, expected_exports={"_fixture_abi_version"}, **policy)
+            with self.assertRaisesRegex(ValueError, "Native exports differ"):
+                inspect(binary, expected_exports={"_unexpected"}, **policy)
+        compile.assert_called_once()
 
     def test_scoped_notices_and_specification_exclude_unrelated_host_material(self):
         self.write("ThirdParty/Product/LICENSE", "product-only notice")
@@ -524,6 +534,9 @@ class NativeInputsTests(unittest.TestCase):
         parser = tooling / DEP_INFO_PARSER
         parser.parent.mkdir(parents=True)
         parser.write_text("parser", encoding="utf-8")
+        mac_inspector = tooling / MACHO_INSPECTOR
+        mac_inspector.parent.mkdir(parents=True)
+        mac_inspector.write_text("Mach-O inspector", encoding="utf-8")
         inspector = tooling / windows.PE_INSPECTOR
         inspector.parent.mkdir(parents=True)
         inspector.write_text("inspector", encoding="utf-8")
@@ -548,7 +561,12 @@ class NativeInputsTests(unittest.TestCase):
             self.assertEqual(
                 set(mac_inputs),
                 expected_shared
-                | {"xcframework.py", "macos_framework.py", DEP_INFO_PARSER.as_posix()},
+                | {
+                    "xcframework.py",
+                    "macos_framework.py",
+                    DEP_INFO_PARSER.as_posix(),
+                    MACHO_INSPECTOR.as_posix(),
+                },
             )
             (destination / "native-build.json").write_text(
                 json.dumps(
@@ -577,6 +595,10 @@ class NativeInputsTests(unittest.TestCase):
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
             mac_inputs = self.builder.tool_inputs()
+            mac_inspector.write_text("new Mach-O inspector", encoding="utf-8")
+            self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
+            self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
+            mac_inspector.write_text("Mach-O inspector", encoding="utf-8")
             inspector.write_text("new PE inspector", encoding="utf-8")
             self.assertEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
@@ -862,7 +884,7 @@ class NativeInputsTests(unittest.TestCase):
         publish_framework = xcframework.publish_framework
         for failure, message in stages:
 
-            def inspect_symbols(library, env):
+            def inspect_library(library, **_):
                 self.assertTrue(library.is_relative_to(self.root / ".native-build"))
                 self.assertEqual(library.read_bytes(), b"packaged binary")
                 if failure == "symbols":
@@ -883,6 +905,7 @@ class NativeInputsTests(unittest.TestCase):
 
                 publish_framework(bundle, receipt, destination, verify_changed_library)
 
+            inspect = Mock(side_effect=inspect_library)
             with (
                 self.subTest(failure=failure),
                 patch("sdk_tooling.xcframework.sys.platform", "darwin"),
@@ -896,10 +919,7 @@ class NativeInputsTests(unittest.TestCase):
                 patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
                 patch.object(macos_framework, "create_xcframework", side_effect=assemble),
                 patch.object(macos_framework, "verify_signature") as signature,
-                patch.object(self.builder, "verify_platform"),
-                patch.object(
-                    self.builder, "verify_symbols", side_effect=inspect_symbols
-                ) as symbols,
+                patch.object(xcframework, "framework_inspector", return_value=nullcontext(inspect)),
                 patch.object(self.builder, "probe_abi") as probe,
                 patch.object(
                     xcframework, "publish_framework", side_effect=change_placed_library
@@ -907,7 +927,7 @@ class NativeInputsTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, message),
             ):
                 self.builder.build()
-            symbols.assert_called_once()
+            inspect.assert_called_once()
             if failure == "symbols":
                 publish.assert_not_called()
             else:
@@ -1111,9 +1131,9 @@ class NativeInputsTests(unittest.TestCase):
         receipt["outputs"] = hashes(files(self.builder.artifact), self.root)
         self.builder.receipt.write_text(json.dumps(receipt))
 
+        inspect = Mock()
         with (
-            patch.object(self.builder, "verify_platform"),
-            patch.object(self.builder, "verify_symbols") as verify_symbols,
+            patch.object(xcframework, "framework_inspector", return_value=nullcontext(inspect)),
             patch.object(self.builder, "compile_abi_probe"),
             patch.object(self.builder, "run_abi_probe"),
             patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
@@ -1123,8 +1143,8 @@ class NativeInputsTests(unittest.TestCase):
             self.builder.verify()
             digest.assert_called_once_with(library)
 
-            # Symbol inspection is between the receipt comparison and the ABI probe.
-            verify_symbols.side_effect = lambda *_: binary.write_bytes(b"changed binary")
+            # Mach-O inspection is between the receipt comparison and the ABI probe.
+            inspect.side_effect = lambda *args, **kwargs: binary.write_bytes(b"changed binary")
             with self.assertRaisesRegex(ValueError, "changed during the ABI probe"):
                 self.builder.verify()
 

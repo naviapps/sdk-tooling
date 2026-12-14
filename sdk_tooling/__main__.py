@@ -8,35 +8,36 @@ from pathlib import Path
 
 def _xcframework(args, *, root):
     from .c_headers import prepare_generated
-    from .xcframework import xcframework, xcframeworks
+    from .xcframework import framework_inspector, xcframework, xcframeworks
 
     root = args.root or root
     prepare_generated(root, product=args.product, verify=args.verify)
     products = [xcframework(root, args.product)] if args.product else xcframeworks(root).values()
-    for product in products:
-        if args.verify:
-            product.verify()
-            continue
-        if args.ensure:
-            if any(
-                path.is_symlink()
-                for path in (product.artifact.parent, product.artifact, product.receipt)
-            ):
-                raise ValueError("XCFramework and receipt must use ordinary local paths")
-            try:
-                product.verify()
-            except (
-                AttributeError,
-                FileNotFoundError,
-                KeyError,
-                TypeError,
-                ValueError,
-                subprocess.CalledProcessError,
-            ) as error:
-                print(f"Rebuilding {product.module}: {error}", file=sys.stderr)
-            else:
+    with framework_inspector(cwd=root) as inspector:
+        for product in products:
+            if args.verify:
+                product.verify(inspector=inspector)
                 continue
-        product.build()
+            if args.ensure:
+                if any(
+                    path.is_symlink()
+                    for path in (product.artifact.parent, product.artifact, product.receipt)
+                ):
+                    raise ValueError("XCFramework and receipt must use ordinary local paths")
+                try:
+                    product.verify(inspector=inspector)
+                except (
+                    AttributeError,
+                    FileNotFoundError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    subprocess.CalledProcessError,
+                ) as error:
+                    print(f"Rebuilding {product.module}: {error}", file=sys.stderr)
+                else:
+                    continue
+            product.build(inspector=inspector)
     return 0
 
 

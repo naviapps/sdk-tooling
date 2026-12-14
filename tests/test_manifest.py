@@ -23,8 +23,7 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(path.resolve(strict=True), path)
                 source = path.read_bytes()
                 self.assertTrue(source)
-                if role == "windows-pe":
-                    self.assertEqual(path.suffix, ".rs")
+                if path.suffix == ".rs":
                     continue
                 self.assertEqual(path.suffix, ".py")
                 for node in ast.walk(ast.parse(source, filename=str(path))):

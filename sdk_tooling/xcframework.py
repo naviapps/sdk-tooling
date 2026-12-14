@@ -1,5 +1,6 @@
 """Build and verify independent macOS XCFrameworks for Rust C ABIs."""
 
+import hashlib
 import json
 import os
 import plistlib
@@ -7,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from . import c_abi, macos_framework, rust_tools
@@ -37,6 +39,30 @@ from .native_plan import select_product
 from .registry_sources import RegistryArchiveIndex
 
 DEP_INFO_PARSER = Path("crates/rustc-dep-info/src/main.rs")
+MACHO_INSPECTOR = Path("crates/macos-inspector/src/main.rs")
+
+
+@contextmanager
+def framework_inspector(*, cwd=None, env=None):
+    """Create a shared inspector whose source must match each producer receipt."""
+    source = Path(__file__).resolve().parents[1] / MACHO_INSPECTOR
+    if not source.is_file() or source.resolve() != source:
+        raise ValueError("Expected ordinary Mach-O inspector source")
+    data = source.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    with rust_tools.macho_inspector(data, cwd=cwd, env=env) as run:
+
+        def inspect(library, *, expected_sha256, minimum_macos, install_name, expected_exports):
+            if digest != expected_sha256:
+                raise ValueError("Mach-O inspector source differs from the build receipt")
+            run(
+                library,
+                minimum_macos=minimum_macos,
+                install_name=install_name,
+                expected_exports=expected_exports,
+            )
+
+        yield inspect
 
 
 def dep_info_sources(paths, *, expected_sha256, cwd, env):
@@ -156,7 +182,7 @@ class XcframeworkBuilder(FfiProduct):
         root = Path(__file__).resolve().parents[1]
         return tool_input_hashes(
             Path(__file__), Path(rust_tools.__file__), Path(macos_framework.__file__)
-        ) | hashes([root / DEP_INFO_PARSER], root)
+        ) | hashes([root / DEP_INFO_PARSER, root / MACHO_INSPECTOR], root)
 
     def _production_sources(self, parser_sha256, env=None):
         selected = set()
@@ -317,23 +343,15 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("No public C functions match the SDK's declared prefix")
         return {"_" + name for name in symbols}
 
-    def verify_symbols(self, library, env=None):
-        macos_framework.verify_symbols(library, expected_exports=self.public_symbols(), env=env)
-
     @property
     def _install_name(self):
         return macos_framework.framework_install_name(self.module)
 
-    def verify_platform(self, library, env=None):
-        macos_framework.verify_platform(
-            library, minimum_macos=self.minimum_macos, install_name=self._install_name, env=env
-        )
-
-    def verify(self, env=None, *, inspect_native=True):
+    def verify(self, env=None, *, inspect_native=True, inspector=None):
         receipt = json.loads(self.receipt.read_text())
-        self._verify_receipt(receipt, env=env, inspect_native=inspect_native)
+        self._verify_receipt(receipt, env=env, inspect_native=inspect_native, inspector=inspector)
 
-    def _verify_receipt(self, receipt, *, env=None, inspect_native, placement=None):
+    def _verify_receipt(self, receipt, *, env=None, inspect_native, placement=None, inspector=None):
         env = env or os.environ.copy()
         if macos_framework.framework_receipt_configuration(receipt) != self.configuration:
             raise ValueError("Native build contract changed; rebuild with the pinned tooling")
@@ -364,7 +382,12 @@ class XcframeworkBuilder(FfiProduct):
         ):
             raise ValueError("Native ABI receipt differs from the public headers")
         self._verify_framework(
-            self.artifact, receipt, relative_to=self.root, env=env, inspect_native=inspect_native
+            self.artifact,
+            receipt,
+            relative_to=self.root,
+            env=env,
+            inspect_native=inspect_native,
+            inspector=inspector,
         )
         if placement is not None and _framework_placement(self.artifact) != placement:
             raise ValueError("Installed framework file identity changed")
@@ -373,7 +396,9 @@ class XcframeworkBuilder(FfiProduct):
             + self.module
         )
 
-    def _verify_framework(self, artifact, receipt, *, relative_to, env, inspect_native):
+    def _verify_framework(
+        self, artifact, receipt, *, relative_to, env, inspect_native, inspector=None
+    ):
         framework = artifact / "macos-arm64_x86_64" / (self.module + ".framework")
         info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
         if info["MinimumOSVersion"] != self.minimum_macos:
@@ -388,8 +413,19 @@ class XcframeworkBuilder(FfiProduct):
             digest = receipt["outputs"].get(binary.relative_to(relative_to).as_posix())
             if digest is None:
                 raise ValueError("Native framework library is missing from its receipt")
-            self.verify_platform(library, env)
-            self.verify_symbols(library, env)
+            session = (
+                framework_inspector(cwd=self.root, env=env)
+                if inspector is None
+                else nullcontext(inspector)
+            )
+            with session as inspect:
+                inspect(
+                    binary,
+                    expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
+                    minimum_macos=self.minimum_macos,
+                    install_name=self._install_name,
+                    expected_exports=self.public_symbols(),
+                )
             macos_framework.verify_signature(framework, env=env)
             self.probe_abi(library, env, expected_sha256=digest)
 
@@ -419,9 +455,9 @@ class XcframeworkBuilder(FfiProduct):
         if file_sha256(library) != expected_sha256:
             raise ValueError("Native framework changed during the ABI probe")
 
-    def build(self, env=None):
+    def build(self, env=None, *, inspector=None):
         with build_lock(self.root / ".native-build"):
-            self._build(env)
+            self._build(env, inspector=inspector)
 
     def _installed_product(self):
         destination = self.artifact.parent
@@ -436,7 +472,7 @@ class XcframeworkBuilder(FfiProduct):
             paths.append(self.receipt)
         return self.artifact.is_dir(), hashes(paths, self.root)
 
-    def _build(self, env):
+    def _build(self, env, *, inspector=None):
         if sys.platform != "darwin":
             raise ValueError("XCFramework generation requires native macOS tools")
         env = dict(env or os.environ, MACOSX_DEPLOYMENT_TARGET=self.minimum_macos)
@@ -524,7 +560,9 @@ class XcframeworkBuilder(FfiProduct):
                     "Third-party notices changed during build; staged output was not installed"
                 )
             placement = _framework_placement(output)
-            self._verify_framework(output, record, relative_to=work, env=env, inspect_native=True)
+            self._verify_framework(
+                output, record, relative_to=work, env=env, inspect_native=True, inspector=inspector
+            )
             if (
                 self.dependency_provenance(env, targets=self.targets, archive_index=archive_index)
                 != dependencies

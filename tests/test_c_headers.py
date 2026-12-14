@@ -209,7 +209,8 @@ class CHeaderTests(unittest.TestCase):
             installed.write_bytes(portable)
             self.assertEqual(main(command), 0)
             builder.assert_called_once_with(self.root, "alpha")
-            builder.return_value.verify.assert_called_once_with()
+            builder.return_value.verify.assert_called_once()
+            self.assertTrue(callable(builder.return_value.verify.call_args.kwargs["inspector"]))
 
         self.assertEqual(self.generator.call_count, 4)
         self.assertEqual((crate / "include/alpha.h").read_bytes(), portable)
