@@ -240,13 +240,14 @@ consumer against the resulting binaries. It uploads
 targets still load their artifacts from the SDK checkout.
 
 Commit the SDK sources and keep generated frameworks outside Git. The macOS
-plan can prepare frameworks with `["sdk-tooling", "xcframework", "--ensure"]`.
+plan prepares its frameworks, for example with
+`["sdk-tooling", "xcframework", "--ensure"]`.
 Declare any required setup commands in the plan, including
 `["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]`
 and `["cargo", "fetch", "--locked"]` as needed. A Windows plan
 can start with `["rustup", "install", "--no-self-update"]` to prepare the
-checkout's pinned toolchain. The hosted workflow verifies and reuses a matching
-framework build for the standalone Swift check and archive.
+checkout's pinned toolchain. The standalone Swift check uses the frameworks
+from the macOS plan, and archiving verifies the generated outputs and receipts.
 Set `prepare-native: true` in the SDK source workflow. Provide
 `mise run prepare-native` to generate the local framework and declare it as a
 dependency of Swift and C checks that use the framework. If Swift needs other

@@ -176,7 +176,6 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
     if xcframework_output is None:
         return
 
-    run(source, env, *prefix, *sdk_cli, "xcframework", "--ensure")
     if swift_package:
         run(source, env, "mise", "run", "--skip-deps", "test")
         run(source, env, *prefix, *sdk_cli, "swift-consumer", "--distribution")

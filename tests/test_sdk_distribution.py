@@ -383,7 +383,6 @@ class DistributionTests(unittest.TestCase):
                     ),
                     (*cli, "distribution", "plan"),
                     (*cli, "distribution", "check", "--platform", "macos"),
-                    (*cli, "xcframework", "--ensure"),
                     (
                         *cli,
                         "xcframework-archive",
@@ -444,7 +443,6 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(
                 [call.args[2:] for call in checked.call_args_list][5:],
                 [
-                    (*prefix, *cli, "xcframework", "--ensure"),
                     ("mise", "run", "--skip-deps", "test"),
                     (*prefix, *cli, "swift-consumer", "--distribution"),
                     (
@@ -475,7 +473,7 @@ class DistributionTests(unittest.TestCase):
 
             with patch.dict(execute.__globals__) as globals_:
                 checked = globals_["run"] = Mock(
-                    side_effect=["", json.dumps(plan), None, None, None, None]
+                    side_effect=["", json.dumps(plan), None, None, None]
                 )
                 execute(
                     source,
@@ -490,7 +488,6 @@ class DistributionTests(unittest.TestCase):
                 [
                     (*cli, "distribution", "plan"),
                     (*cli, "distribution", "check", "--platform", "macos"),
-                    (*cli, "xcframework", "--ensure"),
                     (*cli, "c-headers", "check"),
                     (*cli, "xcframework-archive", "--output", str(output), "--revision", revision),
                 ],
