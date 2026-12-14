@@ -181,8 +181,9 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
         run(source, env, "mise", "run", "--skip-deps", "test")
         run(source, env, *prefix, *sdk_cli, "swift-consumer", "--distribution")
 
-    # Check both checked-in and generated declarations before archiving.
-    if c_headers.has_generated_products(source):
+    # Producers that accept the required [tooling] section verify generated declarations
+    # in the archive. Mixed SDKs also need the check of their checked-in declarations.
+    if c_headers.has_mixed_declarations(source):
         run(source, env, *prefix, *sdk_cli, "c-headers", "check")
     run(
         source,

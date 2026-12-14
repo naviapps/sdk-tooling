@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
+from sdk_tooling import c_abi, c_headers
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.macos_framework import framework_inventory
 from sdk_tooling.xcframework_archive import archive_xcframeworks
@@ -172,6 +173,56 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.select_products.assert_not_called()
         self.product._verify_receipt.assert_not_called()
         self.assertFalse(destination.exists())
+
+    def test_matching_receipt_cannot_admit_a_stale_generated_header(self):
+        manifest = self.sdk / "sdk-tooling.toml"
+        manifest.write_text(
+            '[[native.artifacts]]\nid = "fixture"\nsymbol_prefix = "fixture_"\n',
+            encoding="utf-8",
+        )
+        ffi = self.sdk / "crates/ffi"
+        (ffi / "src").mkdir(parents=True)
+        (ffi / "src/lib.rs").touch()
+        (ffi / "cbindgen.toml").touch()
+        (ffi / "Cargo.toml").write_text(
+            '[package]\nname = "fixture"\n'
+            '[package.metadata.c-bindings]\nmodule = "CFixture"\ngenerated = true\n',
+            encoding="utf-8",
+        )
+        with (self.sdk / ".gitignore").open("a", encoding="utf-8") as ignore:
+            ignore.write("/crates/ffi/include/fixture.h\n/crates/ffi/module.modulemap\n")
+        fixture_git(self.sdk, "add", "--all")
+        fixture_git(self.sdk, "commit", "--quiet", "-m", "Declare generated C headers")
+
+        retained = self.artifact / "macos-arm64_x86_64/CFixture.framework/Versions/A"
+        header = retained / "Headers/fixture.h"
+        module_map = retained / "Modules/module.modulemap"
+        header.parent.mkdir(parents=True)
+        module_map.parent.mkdir()
+        module_map.write_bytes(c_abi.module_map("CFixture", "fixture.h", umbrella=True))
+        fresh_header = b"void fixture_current(void);\n"
+        header.write_bytes(b"void fixture_stale(void);\n")
+        self.record()
+        destination = self.workspace / "archive"
+
+        with (
+            patch.object(c_headers.quality, "tool", return_value="cbindgen"),
+            patch.object(c_abi, "render_header", return_value=fresh_header),
+        ):
+            with self.assertRaisesRegex(ValueError, "Generated C headers or module maps differ"):
+                archive_xcframeworks(self.sdk, destination)
+            self.product._verify_receipt.assert_not_called()
+            self.assertFalse(destination.exists())
+            self.assertFalse((ffi / "include/fixture.h").exists())
+
+            header.write_bytes(fresh_header)
+            self.record()
+            index = archive_xcframeworks(self.sdk, destination)
+        self.assertTrue(index.is_file())
+        with ZipFile(destination / "CFixture.xcframework.zip") as archive:
+            self.assertEqual(
+                archive.read(header.relative_to(self.artifact.parent).as_posix()), fresh_header
+            )
 
     def test_rejects_an_escaping_symlink_and_drift_from_verified_receipt(self):
         destination = self.workspace / "archive"

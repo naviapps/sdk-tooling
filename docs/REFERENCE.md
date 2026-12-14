@@ -473,6 +473,10 @@ Build, verify, and archive with the same SDK Tooling revision. Commit source and
 retained notice inputs. Ignore generated declarations, frameworks, and receipts.
 The archive command checks the clean checkout before preparing generated
 declarations and again before publishing. Use a new destination outside the SDK checkout.
+Hosted distribution runs the archive with the producer that accepts the SDK's
+`[tooling]` declaration and matches its distribution plan. The archive checks
+generated declarations against the bundled copies. SDKs with both generated and
+checked-in declarations also run `c-headers check` before archiving.
 
 ```sh
 sdk-tooling xcframework-archive --output /absolute/path/to/archives

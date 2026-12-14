@@ -44,6 +44,12 @@ def has_generated_products(root):
     return bool(_selected_packages(root, None, generated_only=True)[1])
 
 
+def has_mixed_declarations(root):
+    """Whether the SDK has both generated and checked-in C declarations."""
+    _, packages = _selected_packages(root, None)
+    return {settings.get("generated", False) for _, _, settings, _ in packages} == {False, True}
+
+
 def _bundled_framework(root, module):
     return (
         root

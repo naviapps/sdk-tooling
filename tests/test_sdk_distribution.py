@@ -21,6 +21,24 @@ DISPATCH = runpy.run_path(str(SCRIPT))
 
 
 class DistributionTests(unittest.TestCase):
+    def write_native_products(self, source, *generated):
+        artifacts = []
+        for index, mode in enumerate(generated, start=1):
+            name = f"product{index}"
+            ffi = source / "crates" / name
+            ffi.mkdir(parents=True)
+            (ffi / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\n'
+                "[package.metadata.c-bindings]\n"
+                f'module = "CProduct{index}"\ngenerated = {json.dumps(mode)}\n',
+                encoding="utf-8",
+            )
+            artifacts.append(
+                f'[[native.artifacts]]\nid = "{name}"\nsymbol_prefix = "{name}_"\n'
+                f'ffi = "crates/{name}"\nminimum_macos = "26.0"\n'
+            )
+        (source / "sdk-tooling.toml").write_text("\n".join(artifacts), encoding="utf-8")
+
     def distribution_plan(self, content):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable)
@@ -317,8 +335,9 @@ class DistributionTests(unittest.TestCase):
             source.mkdir()
             git = partial(fixture_git, source)
             git("init", "--quiet", "--initial-branch=main")
+            self.write_native_products(source, True)
             (source / ".gitignore").write_text("/Artifacts/\n", encoding="utf-8")
-            git("add", "--", ".gitignore")
+            git("add", "--", ".")
             git("commit", "--quiet", "-m", "Source-only SDK")
             revision = git("rev-parse", "HEAD")
             runner = root / "pinned tooling/ci/run_sdk_tooling.py"
@@ -383,9 +402,10 @@ class DistributionTests(unittest.TestCase):
             source.mkdir()
             git = partial(fixture_git, source)
             git("init", "--quiet", "--initial-branch=main")
+            self.write_native_products(source, False)
             (source / "Package.swift").touch()
             (source / "mise.toml").touch()
-            git("add", "--", "Package.swift", "mise.toml")
+            git("add", "--", ".")
             git("commit", "--quiet", "-m", "Source-only Swift SDK")
             revision = git("rev-parse", "HEAD")
             tooling = root / "pinned tooling"
@@ -436,6 +456,43 @@ class DistributionTests(unittest.TestCase):
                         "--revision",
                         revision,
                     ),
+                ],
+            )
+
+    def test_hosted_archive_checks_mixed_c_declarations_before_archiving(self):
+        with tempfile.TemporaryDirectory() as disposable:
+            source = Path(disposable).resolve()
+            self.write_native_products(source, True, False)
+            tooling = source / "tooling"
+            launcher = tooling / "ci/run_sdk_tooling.py"
+            launcher.parent.mkdir(parents=True)
+            launcher.touch()
+            output = source / "archive"
+            revision = "a" * 40
+            plan = {"macos": [["sdk-tooling", "xcframework", "--ensure"]]}
+            cli = (sys.executable, "-I", "-B", str(launcher))
+            execute = DISPATCH["execute"]
+
+            with patch.dict(execute.__globals__) as globals_:
+                checked = globals_["run"] = Mock(
+                    side_effect=["", json.dumps(plan), None, None, None, None]
+                )
+                execute(
+                    source,
+                    "macos",
+                    plan,
+                    {"GITHUB_SHA": revision},
+                    tooling,
+                    xcframework_output=output,
+                )
+            self.assertEqual(
+                [call.args[2:] for call in checked.call_args_list][1:],
+                [
+                    (*cli, "distribution", "plan"),
+                    (*cli, "distribution", "check", "--platform", "macos"),
+                    (*cli, "xcframework", "--ensure"),
+                    (*cli, "c-headers", "check"),
+                    (*cli, "xcframework-archive", "--output", str(output), "--revision", revision),
                 ],
             )
 
