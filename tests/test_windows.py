@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sdk_tooling import windows_msvc, workspaces
-from sdk_tooling.artifacts import files, hashes, stage_native
+from sdk_tooling.artifacts import file_sha256, files, hashes, publish, stage_native
 from sdk_tooling.windows import (
     MSVC_TARGETS,
     build_library,
@@ -447,8 +447,44 @@ class WindowsPublicationTests(unittest.TestCase):
                 ValueError, "Native staging changed the accepted artifact bytes"
             ),
         ):
-            probe_abi(builder, library, imports, root / "msvc", {}, "x64")
+            probe_abi(
+                builder,
+                library,
+                imports,
+                root / "msvc",
+                {},
+                "x64",
+                expected_sha256=(file_sha256(library), file_sha256(imports)),
+            )
         builder.compile_abi_probe.assert_not_called()
+        builder.run_abi_probe.assert_not_called()
+        self.assertEqual(list(root.iterdir()), [output])
+
+    def test_abi_probe_rejects_changed_copy_before_execution(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        output = root / "win-x64"
+        output.mkdir()
+        library, imports = (output / name for name in ("fixture.dll", "fixture.dll.lib"))
+        library.write_bytes(b"known DLL")
+        imports.write_bytes(b"known imports")
+        builder = Mock()
+
+        def compile_probe(executable, **_):
+            executable.with_name(library.name).write_bytes(b"replacement fixture")
+            write_pe(executable, 0x8664)
+            return executable
+
+        builder.compile_abi_probe.side_effect = compile_probe
+        with self.assertRaisesRegex(ValueError, "changed before the ABI probe ran"):
+            probe_abi(
+                builder,
+                library,
+                imports,
+                root / "msvc",
+                {},
+                "x64",
+                expected_sha256=(file_sha256(library), file_sha256(imports)),
+            )
         builder.run_abi_probe.assert_not_called()
         self.assertEqual(list(root.iterdir()), [output])
 
@@ -490,7 +526,15 @@ class WindowsPublicationTests(unittest.TestCase):
             patch.object(workspaces.time, "sleep") as wait,
             self.assertRaisesRegex(ValueError, "changed during the ABI probe"),
         ):
-            probe_abi(builder, library, imports, root / "msvc", {}, "x64")
+            probe_abi(
+                builder,
+                library,
+                imports,
+                root / "msvc",
+                {},
+                "x64",
+                expected_sha256=(file_sha256(library), file_sha256(imports)),
+            )
         wait.assert_called_once()
         self.assertEqual(library.read_bytes(), b"known DLL")
         self.assertEqual(list(root.iterdir()), [output])
@@ -507,7 +551,8 @@ class WindowsPublicationTests(unittest.TestCase):
         )
         return [FIXTURE_UNIT]
 
-    def build(self, builder, *, environment=None, **options):
+    def build(self, builder, *, environment=None, probe=None, **options):
+        options.setdefault("inspect", lambda path: {"exports": ["fixture_run"]})
         with (
             patch("sdk_tooling.windows.sys.platform", "win32"),
             patch(
@@ -515,17 +560,91 @@ class WindowsPublicationTests(unittest.TestCase):
                 return_value="rustc 1.99.1 fixture\nhost: aarch64-pc-windows-msvc\n",
             ),
             patch("sdk_tooling.windows.compile_units", side_effect=self.compile),
-            patch("sdk_tooling.windows.probe_abi"),
+            patch("sdk_tooling.windows.probe_abi", side_effect=probe),
         ):
             target = MSVC_TARGETS[options.get("architecture", "arm64")]
             graph, _ = builder.prepare_dependencies.return_value
             graph.configure_remaps.return_value = builder.dependency_provenance({}, [target])
-            return build_library(
-                builder,
-                environment or {},
-                inspect=lambda path: {"exports": ["fixture_run"]},
-                **options,
-            )
+            return build_library(builder, environment or {}, **options)
+
+    def test_pe_inspection_and_probe_share_the_staged_package(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        builder = self.fixture(root)
+        inspection = {"exports": ["fixture_run"], "imports": ["kernel32.dll"]}
+        events = []
+
+        def arrange(stage, _):
+            events.append("layout")
+            (stage / "layout.txt").write_bytes(b"ready")
+
+        def inspect(library):
+            events.append("inspect")
+            self.assertTrue(library.parent.parent.name.startswith("stage-"))
+            self.assertEqual(library.with_name("layout.txt").read_bytes(), b"ready")
+            return inspection
+
+        def probe(_, library, imports, tools, env, architecture, *, expected_sha256):
+            events.append("probe")
+            self.assertEqual(expected_sha256, (file_sha256(library), file_sha256(imports)))
+
+        built = self.build(builder, inspect=inspect, stage_extra=arrange, probe=probe)
+        self.assertEqual(events, ["layout", "inspect", "probe"])
+        reverify = Mock(return_value=inspection)
+        _, receipt = verify_artifact(builder, inspect=reverify)
+        reverify.assert_called_once_with(built / "fixture.dll")
+        self.assertEqual(receipt["inspection"], inspection)
+
+    def test_default_pe_verification_uses_the_staged_dll_and_public_exports(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        builder = self.fixture(root)
+        include = builder.ffi / "include"
+        include.mkdir(parents=True)
+        (include / "fixture.h").write_text("int fixture_run(void);\n")
+
+        with patch("sdk_tooling.windows.inspect_pe", return_value={"imports": []}) as inspect:
+            built = self.build(builder, inspect=None)
+        inspect.assert_called_once()
+        library, machine, symbols = inspect.call_args.args
+        self.assertTrue(library.parent.parent.name.startswith("stage-"))
+        self.assertEqual(library.name, "fixture.dll")
+        self.assertEqual((machine, symbols), (0xAA64, {"fixture_run"}))
+        _, receipt = verify_artifact(builder)
+        self.assertEqual(built.name, "win-arm64")
+        self.assertEqual(receipt["inspection"], {"exports": ["fixture_run"]})
+
+    def test_staged_images_are_bound_before_layout_and_inspection(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        builder = self.fixture(root)
+        built = self.build(builder)
+        previous = hashes(files(built), built)
+
+        for step, changed in (
+            ("layout", "fixture.dll"),
+            ("layout", "fixture.dll.lib"),
+            ("inspection", "fixture.dll"),
+            ("inspection", "fixture.dll.lib"),
+        ):
+            with self.subTest(step=step, changed=changed):
+
+                def arrange(stage, _):
+                    if step == "layout":
+                        (stage / changed).write_bytes(b"replacement fixture")
+
+                def inspect(library):
+                    self.assertEqual(step, "inspection")
+                    image = library.with_name(changed)
+                    replacement = image.with_suffix(".replacement")
+                    replacement.write_bytes(image.read_bytes())
+                    replacement.replace(image)
+                    return {"exports": ["fixture_run"]}
+
+                probe = Mock()
+                with self.assertRaisesRegex(
+                    ValueError, "Staged Windows DLL or import library changed"
+                ):
+                    self.build(builder, inspect=inspect, stage_extra=arrange, probe=probe)
+                probe.assert_not_called()
+                self.assertEqual(hashes(files(built), built), previous)
 
     def test_dll_build_preserves_encoded_flag_precedence_and_reuses_static_crt(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -591,17 +710,32 @@ class WindowsPublicationTests(unittest.TestCase):
             builder = self.fixture(Path(temporary).resolve())
             result = self.build(builder)
             original = hashes(files(result), result)
-            with (
-                patch("sdk_tooling.windows.hashes", wraps=hashes) as fingerprint,
-                patch(
-                    "sdk_tooling.windows.verify_artifact",
-                    side_effect=ValueError("fixture rejection"),
-                ),
+            for changed, diagnostic in (
+                ("fixture.dll", "changed identity"),
+                ("native-build.json", "receipt changed"),
             ):
-                with self.assertRaisesRegex(ValueError, "fixture rejection"):
+
+                def publish_changed(stage, destination, verify):
+                    def verify_changed():
+                        path = destination / changed
+                        if changed == "native-build.json":
+                            with path.open("ab") as receipt:
+                                receipt.write(b"\n")
+                        else:
+                            replacement = path.with_suffix(".replacement")
+                            replacement.write_bytes(path.read_bytes())
+                            replacement.replace(path)
+                        verify()
+
+                    publish(stage, destination, verify_changed)
+
+                with (
+                    self.subTest(changed=changed),
+                    patch("sdk_tooling.windows.publish", side_effect=publish_changed),
+                    self.assertRaisesRegex(ValueError, diagnostic),
+                ):
                     self.build(builder)
-            self.assertNotIn(result, [call.args[1] for call in fingerprint.call_args_list])
-            self.assertEqual(hashes(files(result), result), original)
+                self.assertEqual(hashes(files(result), result), original)
             (result / "not-owned.txt").write_text("preserve")
             with self.assertRaisesRegex(ValueError, "outside its previous receipt"):
                 self.build(builder)

@@ -588,7 +588,10 @@ native builds. Multi-library SDKs select separate
 `output_root` paths under their `.native-build` directory. The lock remains per checkout. SDK callbacks
 supply source-policy fingerprints, portable PE/import inspection and extra package
 layout. Shared code checks compiler pins, static CRT flags, source/dependency drift,
-owned output membership and transactional publication. Receipts use
+owned output membership and transactional publication. It inspects the staged DLL
+after arranging the package and matches the DLL and import library to the build
+outputs before running the ABI probe. The PE inspection and ABI probe each run
+once per staged build. Publication verifies the same files and receipt. Receipts use
 `native-build.json` and record the backend. Windows runtime acceptance is a
 separate check. `verify_artifact` always rechecks retained bytes and
 source/tool policy; the caller supplies `inspect` for PE inspection and
