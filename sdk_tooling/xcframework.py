@@ -72,6 +72,10 @@ def abi_probe_architecture():
     return architecture
 
 
+def _framework_modes(bundle):
+    return {name: mode for _, name, mode, _ in macos_framework.framework_members(bundle)}
+
+
 class XcframeworkBuilder(FfiProduct):
     def __init__(
         self,
@@ -350,7 +354,16 @@ class XcframeworkBuilder(FfiProduct):
             or receipt.get("abiProbeArchitecture") not in {"arm64", "x86_64"}
         ):
             raise ValueError("Native ABI receipt differs from the public headers")
-        framework = self.artifact / "macos-arm64_x86_64" / (self.module + ".framework")
+        self._verify_framework(
+            self.artifact, receipt, relative_to=self.root, env=env, inspect_native=inspect_native
+        )
+        print(
+            "Native artifact matches production sources, toolchain, ABI and retained notices: "
+            + self.module
+        )
+
+    def _verify_framework(self, artifact, receipt, *, relative_to, env, inspect_native):
+        framework = artifact / "macos-arm64_x86_64" / (self.module + ".framework")
         info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
         if info["MinimumOSVersion"] != self.minimum_macos:
             raise ValueError("Framework metadata differs from the SDK minimum OS")
@@ -361,17 +374,13 @@ class XcframeworkBuilder(FfiProduct):
             binary = library.resolve(strict=True)
             if not binary.is_relative_to(framework.resolve()):
                 raise ValueError("Native framework library escapes its bundle")
-            digest = receipt["outputs"].get(binary.relative_to(self.root).as_posix())
+            digest = receipt["outputs"].get(binary.relative_to(relative_to).as_posix())
             if digest is None:
                 raise ValueError("Native framework library is missing from its receipt")
             self.verify_platform(library, env)
             self.verify_symbols(library, env)
             macos_framework.verify_signature(framework, env=env)
             self.probe_abi(library, env, expected_sha256=digest)
-        print(
-            "Native artifact matches production sources, toolchain, ABI and retained notices: "
-            + self.module
-        )
 
     def probe_abi(self, library, env, *, expected_sha256=None):
         architecture = abi_probe_architecture()
@@ -473,7 +482,6 @@ class XcframeworkBuilder(FfiProduct):
                 },
                 module_map=self.module_map.read_bytes(),
                 notices=self.notices(notice_files),
-                expected_exports=self.public_symbols(),
                 env=env,
             )
             record = dict(
@@ -501,6 +509,8 @@ class XcframeworkBuilder(FfiProduct):
                 raise ValueError(
                     "Third-party notices changed during build; staged output was not installed"
                 )
+            modes = _framework_modes(output)
+            self._verify_framework(output, record, relative_to=work, env=env, inspect_native=True)
             if (
                 self.dependency_provenance(env, targets=self.targets) != dependencies
                 or self.build_sources() != before
@@ -512,10 +522,20 @@ class XcframeworkBuilder(FfiProduct):
                 raise ValueError(
                     "SDK source or artifact changed during build; staged output was not installed"
                 )
+
+            def verify_installation():
+                if (
+                    self.receipt.is_symlink()
+                    or json.loads(self.receipt.read_bytes()) != record
+                    or _framework_modes(self.artifact) != modes
+                ):
+                    raise ValueError("Installed framework receipt or permissions changed")
+                self._verify_receipt(record, env=env, inspect_native=False)
+
             if destination.exists():
-                publish_framework(output, receipt, destination, lambda: self.verify(env))
+                publish_framework(output, receipt, destination, verify_installation)
             else:
-                publish(stage, destination, lambda: self.verify(env))
+                publish(stage, destination, verify_installation)
 
 
 def xcframeworks(root=None, *, product=None):

@@ -346,11 +346,11 @@ declarations. The caller supplies the selected cbindgen executable and any
 locked Cargo metadata needed for dependency parsing.
 
 Pass the two dylib paths, relative header names and bytes, the module map and
-notice bytes to `create_xcframework`. It stages a versioned framework, checks the
-Mach-O slices and signs the bundle ad hoc before running Xcode's XCFramework
-packager. In the same `macos-framework` role, `verify_library`
-checks the architecture, minimum OS, install name and
-public symbols. `verify_signature` checks the staged framework's signature.
+notice bytes to `create_xcframework`. It stages a versioned framework and signs
+it ad hoc before running Xcode's XCFramework packager. Before publication, use
+`verify_library` from the `macos-framework` role to check the packaged Mach-O
+architecture, minimum OS, install name and public symbols. Use `verify_signature`
+to check the packaged framework's signature.
 Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
 SHA-256 digests of regular files and literal in-bundle symlinks. It checks the
 same member paths and modes as the ZIP writer. The caller owns its input

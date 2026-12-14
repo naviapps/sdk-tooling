@@ -214,7 +214,6 @@ def create_xcframework(
     headers,
     module_map,
     notices,
-    expected_exports,
     env=None,
 ):
     """Create a locally signed, versioned XCFramework within caller-owned staging."""
@@ -242,13 +241,6 @@ def create_xcframework(
     library = contents / module
     _run("xcrun", "lipo", "-create", *libraries, "-output", library, env=env)
     _run("xcrun", "strip", "-S", library, env=env)
-    verify_library(
-        library,
-        minimum_macos=minimum_macos,
-        install_name=framework_install_name(module),
-        expected_exports=expected_exports,
-        env=env,
-    )
     for name, data in header_files:
         destination = contents / "Headers" / name
         destination.parent.mkdir(parents=True, exist_ok=True)

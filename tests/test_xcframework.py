@@ -374,7 +374,6 @@ class NativeInputsTests(unittest.TestCase):
             headers={"public/Foo.h": header},
             module_map=module_map,
             notices=notice,
-            expected_exports={"_fixture_abi_version"},
         )
         framework = output / "macos-arm64_x86_64/CFixture.framework"
         self.assertEqual((framework / "Headers/public/Foo.h").read_bytes(), header)
@@ -836,6 +835,77 @@ class NativeInputsTests(unittest.TestCase):
         self.assertFalse((self.root / "ThirdParty/fixture-registry-1.0.0").exists())
         publish.assert_not_called()
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
+
+    def test_validate_packaged_framework_before_publishing_and_preserve_it_on_install(self):
+        framework_path = "macos-arm64_x86_64/CFixture.framework"
+        baseline = self.accept([])
+        provenance = baseline["dependencies"]
+        graph = Mock(workspace_packages=[])
+        graph.configure_remaps.return_value = provenance
+        notices = Mock(registry_notices=lambda **_: {})
+        stages = [("symbols", "Native exports differ")]
+        if os.name != "nt":
+            stages.append(("permissions", "Installed framework receipt or permissions changed"))
+
+        def assemble(output, *args, **kwargs):
+            framework = output / framework_path
+            (framework / "Resources").mkdir(parents=True)
+            (framework / "Resources/Info.plist").write_bytes(
+                (self.builder.artifact / framework_path / "Resources/Info.plist").read_bytes()
+            )
+            library = framework / "CFixture"
+            library.write_bytes(b"packaged binary")
+            library.chmod(0o755)
+
+        def change_permissions(bundle, receipt, destination, verify):
+            def verify_changed_mode():
+                (destination / bundle.name / framework_path / "CFixture").chmod(0o644)
+                verify()
+
+            publish_framework(bundle, receipt, destination, verify_changed_mode)
+
+        publish_framework = xcframework.publish_framework
+        for failure, message in stages:
+
+            def inspect_symbols(library, env):
+                self.assertTrue(library.is_relative_to(self.root / ".native-build"))
+                self.assertEqual(library.read_bytes(), b"packaged binary")
+                if failure == "symbols":
+                    raise ValueError("Native exports differ")
+
+            with (
+                self.subTest(failure=failure),
+                patch("sdk_tooling.xcframework.sys.platform", "darwin"),
+                patch.object(xcframework, "run", return_value="rustc 1.99.1 fixture"),
+                patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
+                patch.object(self.builder, "dependency_provenance", return_value=provenance),
+                patch.object(xcframework, "dep_info_sources", return_value=self.production),
+                patch.object(
+                    xcframework, "compile_darwin_slices", return_value=([], baseline["cargoBuild"])
+                ),
+                patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
+                patch.object(macos_framework, "create_xcframework", side_effect=assemble),
+                patch.object(macos_framework, "verify_signature") as signature,
+                patch.object(self.builder, "verify_platform"),
+                patch.object(
+                    self.builder, "verify_symbols", side_effect=inspect_symbols
+                ) as symbols,
+                patch.object(self.builder, "probe_abi") as probe,
+                patch.object(
+                    xcframework, "publish_framework", side_effect=change_permissions
+                ) as publish,
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                self.builder.build()
+            symbols.assert_called_once()
+            if failure == "symbols":
+                publish.assert_not_called()
+            else:
+                signature.assert_called_once()
+                probe.assert_called_once()
+                publish.assert_called_once()
+            self.assertEqual(baseline["outputs"], hashes(files(self.builder.artifact), self.root))
+            self.assertEqual(baseline, json.loads(self.builder.receipt.read_text()))
 
     def test_unsafe_or_output_overlapping_input_roots_are_rejected(self):
         for name in (".git", "Artifacts", "target", ".native-build", "crates/core/output"):
