@@ -721,23 +721,18 @@ The [shared source workflow](#shared-source-workflow) calls the
 
 ### C ABI checks
 
-Use `sdk-tooling check-binding c` to compile and execute the fixture named by
-`[checks.bindings].abi_fixture`. The default macOS framework comes from
+On macOS, use `sdk-tooling check-binding c` to compile and execute the fixture
+named by `[checks.bindings].abi_fixture`. The default framework comes from
 `[checks.rust_c.c].framework`. Pass `--library` to check another accepted library.
-The compilation defaults to C11 with Clang on macOS or MSVC on Windows.
-Set `[checks.bindings].macos_c_standard = "c17"` for a macOS fixture that
-requires C17. Set `macos_address_sanitizer = true` in the same table to compile
-and run the fixture with Clang's AddressSanitizer. Both settings apply only on
-macOS.
+Clang defaults to C11. Set `[checks.bindings].macos_c_standard = "c17"` for a
+fixture that requires C17. Set `macos_address_sanitizer = true` in the same table
+to compile and run the fixture with AddressSanitizer.
 
-The standalone Windows C fixture selects verified native MSVC tools and checks
-the staged SDK DLL and linked fixture executable match the selected architecture.
-It launches the fixture with the DLL beside it. The default target matches the
-native host. To run an x64 DLL on native ARM64 Windows, pass
-`--windows-architecture x64` and select an accepted x64 DLL with `--library`.
-Keep the MSVC import library beside the DLL. This uses ARM64-hosted MSVC and
-reports successful execution under x64 emulation.
-The SDK selects its default fixtures and native acceptance policy.
+On Windows, run `sdk-tooling windows accept` or the SDK's declared Windows
+fixture. The x64 acceptance gate uses verified MSVC tools and runs C fixtures
+with the receipt-verified DLL, import library and headers. ARM64 hosts execute
+these x64 fixtures under emulation. The SDK selects its fixtures and acceptance
+policy.
 Native x64 delivery clears the inherited Cargo runner for the x64 MSVC target
 before applying SDK-specific build options, so a launcher runner is not used
 for the hosted or local Windows checks.

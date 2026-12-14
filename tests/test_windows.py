@@ -5,9 +5,9 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import DEFAULT, Mock, patch
+from unittest.mock import Mock, patch
 
-from sdk_tooling import binding_checks, c_compiler, windows_msvc, workspaces
+from sdk_tooling import windows_msvc, workspaces
 from sdk_tooling.artifacts import files, hashes, stage_native
 from sdk_tooling.windows import (
     MSVC_TARGETS,
@@ -394,128 +394,6 @@ class WindowsToolsTests(unittest.TestCase):
                 "x64",
                 include_resources=True,
             )
-
-
-class WindowsCConsumerTests(unittest.TestCase):
-    def test_standalone_c_checks_host_and_both_images_before_execution(self):
-        for host, target, dll, executable, expected, should_build in (
-            (None, None, 0x8664, 0x8664, "requires native Python", False),
-            ("arm64", None, 0x8664, 0x8664, "target-native arm64", False),
-            ("arm64", None, 0xAA64, 0x8664, "target-native arm64", True),
-            ("arm64", None, 0xAA64, 0xAA64, None, True),
-            ("x64", None, 0x8664, 0x8664, None, True),
-            ("x64", "x64", 0x8664, 0x8664, None, True),
-            ("arm64", "x64", 0x8664, 0x8664, None, True),
-            ("arm64", "x64", 0xAA64, 0x8664, "target-native x64", False),
-            ("arm64", "x64", 0x8664, 0xAA64, "target-native x64", True),
-            ("x64", "arm64", 0xAA64, 0xAA64, "matching native Windows host", False),
-        ):
-            with (
-                self.subTest(host=host, target=target, dll=dll, executable=executable),
-                tempfile.TemporaryDirectory() as temporary,
-            ):
-                root = Path(temporary).resolve()
-                library = root / "sdk.dll"
-                imports = root / "sdk.dll.lib"
-                work_parent = root / "work"
-                tools = root / "verified ms tools"
-                write_pe(library, dll)
-                imports.write_bytes(b"SDK import library")
-
-                def compile_c(source, *, output, **options):
-                    self.assertEqual(options["compiler"], (tools / "cl.exe",))
-                    self.assertEqual(options["libraries"], (imports,))
-                    self.assertEqual(options["env"], {"PATH": "verified-path"})
-                    self.assertEqual(
-                        (output.parent / library.name).read_bytes(), library.read_bytes()
-                    )
-                    write_pe(output, executable)
-
-                def run(command, *, cwd, env, check):
-                    self.assertEqual(command, [str(cwd / "abi.exe")])
-                    self.assertEqual((cwd / library.name).read_bytes(), library.read_bytes())
-                    self.assertTrue(check)
-                    if host == "arm64" and target == "x64":
-                        error = PermissionError("abi.exe is still locked")
-                        error.winerror = 5
-                        cleanup.side_effect = [error, DEFAULT]
-
-                def check_c():
-                    binding_checks.check_c(
-                        source=root / "main.c",
-                        include_dirs=(),
-                        library=library,
-                        work_parent=work_parent,
-                        argv=["--windows-architecture", target] if target else [],
-                    )
-
-                with (
-                    patch.object(binding_checks.sys, "platform", "win32"),
-                    patch.object(
-                        binding_checks.windows,
-                        "host_architecture",
-                        return_value=host,
-                        side_effect=None
-                        if host
-                        else ValueError("C acceptance requires native Python"),
-                    ) as architecture,
-                    patch.object(
-                        binding_checks.windows,
-                        "native_msvc_environment",
-                        return_value=({"PATH": "verified-path"}, tools),
-                    ) as native_environment,
-                    patch.object(c_compiler, "compile_c", side_effect=compile_c) as build,
-                    patch.object(binding_checks.subprocess, "run", side_effect=run) as launch,
-                    patch.object(
-                        tempfile.TemporaryDirectory,
-                        "_rmtree",
-                        wraps=tempfile.TemporaryDirectory._rmtree,
-                    ) as cleanup,
-                    patch.object(workspaces.time, "sleep") as sleep,
-                    patch("builtins.print") as print_result,
-                ):
-                    if expected:
-                        with self.assertRaisesRegex(ValueError, expected):
-                            check_c()
-                        launch.assert_not_called()
-                    else:
-                        check_c()
-                        launch.assert_called_once()
-                    architecture.assert_called_once()
-                    if should_build:
-                        native_environment.assert_called_once_with(host, target_architecture=target)
-                        build.assert_called_once()
-                    else:
-                        native_environment.assert_not_called()
-                        build.assert_not_called()
-                    if expected is None and host == "arm64" and target == "x64":
-                        sleep.assert_called_once()
-                        print_result.assert_called_once_with(
-                            "Windows x64 C fixture passed under emulation on ARM64."
-                        )
-                    else:
-                        sleep.assert_not_called()
-                        print_result.assert_not_called()
-                self.assertEqual(list(work_parent.glob("c-consumer-*")), [])
-
-    def test_explicit_windows_c_target_requires_a_windows_worker(self):
-        with (
-            patch.object(binding_checks.sys, "platform", "darwin"),
-            patch.object(binding_checks.windows, "host_architecture") as host,
-            patch.object(c_compiler, "compile_c") as build,
-            patch.object(binding_checks.subprocess, "run") as launch,
-            self.assertRaisesRegex(ValueError, "requires a Windows host"),
-        ):
-            binding_checks.check_c(
-                source="abi.c",
-                include_dirs=(),
-                library="fixture",
-                work_parent="unused",
-                argv=["--windows-architecture", "x64"],
-            )
-        host.assert_not_called()
-        build.assert_not_called()
-        launch.assert_not_called()
 
 
 class WindowsPublicationTests(unittest.TestCase):
