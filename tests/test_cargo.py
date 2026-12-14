@@ -286,9 +286,11 @@ class CargoTests(unittest.TestCase):
             )
         (self.root / "Cargo.lock").write_text("version = 4\n\n" + "\n\n".join(sections))
 
-    def dependencies(self, targets=TARGETS):
+    def dependencies(self, targets=TARGETS, *, archive_index=None):
         self.write_lock()
-        return CargoDependencies(self.root, ["sample-ffi"], targets, self.env)
+        return CargoDependencies(
+            self.root, ["sample-ffi"], targets, self.env, archive_index=archive_index
+        )
 
     def select(self, package, target=None, kind=None):
         for triple in (target,) if target else TARGETS:
@@ -323,8 +325,16 @@ class CargoTests(unittest.TestCase):
         product = FfiProduct(
             self.root, symbol_prefix="sample_", notice_packages=("sample-ffi", "other-ffi")
         )
+        archive_index = registry_sources.RegistryArchiveIndex()
+        archive_reads = self.enterContext(
+            patch.object(
+                registry_sources,
+                "_index_verified_archive",
+                wraps=registry_sources._index_verified_archive,
+            )
+        )
         dependencies, notices = product.prepare_dependencies(
-            self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
+            self.env, targets=TARGETS[:2], windows_target=TARGETS[2], archive_index=archive_index
         )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
         self.assertIn("other-only-1.2.3", notices.registry_notices())
@@ -338,10 +348,16 @@ class CargoTests(unittest.TestCase):
 
         self.select(other, target=TARGETS[0])
         original_env = self.env.copy()
-        current = product.dependency_provenance(self.env, targets=TARGETS[:2])
+        current = product.dependency_provenance(
+            self.env, targets=TARGETS[:2], archive_index=archive_index
+        )
         self.assertIn("other-ffi", {p["name"] for p in current["packages"]})
         self.assertEqual([args[-1] for args, _ in self.calls[3:]], sorted(TARGETS[:2]))
         self.assertEqual(self.env, original_env)
+        self.assertCountEqual(
+            [call.args[1] for call in archive_reads.call_args_list],
+            ["public-dep-1.2.3", "other-only-1.2.3"],
+        )
 
     def test_provenance_contains_workspace_build_inputs_without_local_absolute_paths(self):
         (self.root / "crates/core/build.rs").write_text("fn main() {}\n")
@@ -435,6 +451,36 @@ class CargoTests(unittest.TestCase):
         archive.write_bytes(contents + b"changed")
         with self.assertRaisesRegex(ValueError, "locked checksum"):
             registry.reverify()
+
+    def test_cached_archive_index_rereads_archive_and_tree_and_does_not_expose_cached_data(self):
+        crate = Path(self.registry["manifest_path"]).parent
+        archive = self.cache / "cache/index-id/public-dep-1.2.3.crate"
+        contents = archive.read_bytes()
+        checksum = sha(contents)
+        archive_index = registry_sources.RegistryArchiveIndex()
+
+        def inspect():
+            return registry_sources.inspect_registry_source(
+                crate, "public-dep", "1.2.3", checksum, archive_index=archive_index
+            )
+
+        registry, manifest = inspect()
+        expected = registry.files.copy()
+        registry.files.clear()
+        manifest.clear()
+        registry, manifest = inspect()
+        self.assertEqual(registry.files, expected)
+        self.assertEqual(manifest["name"], "public-dep")
+
+        archive.write_bytes(contents + b"changed")
+        with self.assertRaisesRegex(ValueError, "locked checksum"):
+            inspect()
+        archive.write_bytes(contents)
+
+        source = crate / "src/lib.rs"
+        source.write_bytes(source.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "verified locked archive"):
+            inspect()
 
     def test_registry_notice_selection_can_include_nested_archive_files(self):
         package = self.registry_package(
@@ -621,7 +667,7 @@ class CargoTests(unittest.TestCase):
 
     def test_git_requires_exact_lock_identity_clean_head_and_source_bytes(self):
         self.add_git()
-        dependencies = self.dependencies()
+        dependencies = self.dependencies(archive_index=registry_sources.RegistryArchiveIndex())
         provenance = dependencies.provenance()
         private = next(p for p in provenance["packages"] if p["name"] == "private-dep")
         self.assertIn("Cargo.toml", private["inputs"])
@@ -972,7 +1018,8 @@ class CargoTests(unittest.TestCase):
                 (crate / ".cargo_vcs_info.json").write_text("{}")
             return digests
 
-        dependencies = self.dependencies()
+        dependencies = self.dependencies(archive_index=registry_sources.RegistryArchiveIndex())
+        dependencies.provenance()
         with (
             patch.object(registry_sources, "_tree_hashes", side_effect=replace_metadata),
             self.assertRaisesRegex(
@@ -1009,7 +1056,8 @@ class CargoTests(unittest.TestCase):
                 (crate / "LICENSE-MIT").write_bytes(b"Unverified notice")
             return digests
 
-        dependencies = self.dependencies()
+        dependencies = self.dependencies(archive_index=registry_sources.RegistryArchiveIndex())
+        dependencies.provenance()
         with (
             patch.object(registry_sources, "_tree_hashes", side_effect=replace_notice),
             self.assertRaisesRegex(RuntimeError, "verified locked archive"),

@@ -34,6 +34,7 @@ from .manifest import (
     sdk_relative_path,
 )
 from .native_plan import select_product
+from .registry_sources import RegistryArchiveIndex
 
 DEP_INFO_PARSER = Path("crates/rustc-dep-info/src/main.rs")
 
@@ -444,7 +445,10 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
         tool_inputs = self.tool_inputs()
         before = self.build_sources()
-        graph, notice_graph = self.prepare_dependencies(env, targets=self.targets)
+        archive_index = RegistryArchiveIndex()
+        graph, notice_graph = self.prepare_dependencies(
+            env, targets=self.targets, archive_index=archive_index
+        )
         notice_files = self.capture_notices(notice_graph, env)
         dependencies = graph.configure_remaps(env)
         script_roots = self._build_script_roots(graph.workspace_packages)
@@ -522,7 +526,8 @@ class XcframeworkBuilder(FfiProduct):
             placement = _framework_placement(output)
             self._verify_framework(output, record, relative_to=work, env=env, inspect_native=True)
             if (
-                self.dependency_provenance(env, targets=self.targets) != dependencies
+                self.dependency_provenance(env, targets=self.targets, archive_index=archive_index)
+                != dependencies
                 or self.build_sources() != before
                 or self.tool_inputs() != tool_inputs
                 or self._installed_product() != previous_outputs

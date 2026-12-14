@@ -490,6 +490,8 @@ framework's `Resources/ThirdPartyNotices.txt`. Windows packages carry the indivi
 originals and their generated `registry-notices.json` index. For the selected
 normal and build dependency graphs, SDK Tooling checks each Cargo archive against
 `Cargo.lock` and matches the selected notice bytes against the unpacked sources.
+Within one native build, it reuses the archive member hashes while checking the
+compressed archive and unpacked files again on each pass.
 Builds read Cargo's offline cache and write the selected notices to the staged
 artifact. Receipts bind the shipped bytes, and verification uses those hashes
 without needing to populate the Cargo cache.

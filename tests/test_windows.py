@@ -424,7 +424,9 @@ class WindowsPublicationTests(unittest.TestCase):
             ),
             abi_versions=lambda windows: {"fixture_abi_version": 1},
             build_sources=lambda: {"runtime.rs": "first"},
-            dependency_provenance=lambda env, targets: fixture_dependencies(*targets),
+            dependency_provenance=Mock(
+                side_effect=lambda env, targets, **_: fixture_dependencies(*targets)
+            ),
         )
 
     def test_abi_probe_rejects_replaced_inputs_before_compiling(self):
@@ -665,18 +667,31 @@ class WindowsPublicationTests(unittest.TestCase):
             parents = [
                 builder.root / ".native-build/windows" / item for item in ("first", "second")
             ]
+            indices = []
             for parent in parents:
+                builder.dependency_provenance.reset_mock()
                 result = self.build(builder, output_root=parent)
                 self.assertEqual(result, parent / "win-arm64")
+                options = builder.prepare_dependencies.call_args.kwargs
+                self.assertEqual(options["targets"], [MSVC_TARGETS["arm64"]])
+                self.assertEqual(options["windows_target"], MSVC_TARGETS["arm64"])
+                index = options["archive_index"]
+                indices.append(index)
                 self.assertEqual(
-                    builder.prepare_dependencies.call_args.kwargs,
-                    {"targets": [MSVC_TARGETS["arm64"]], "windows_target": MSVC_TARGETS["arm64"]},
+                    [
+                        call.kwargs["archive_index"]
+                        for call in builder.dependency_provenance.call_args_list
+                        if call.kwargs
+                    ],
+                    [index] * 3,
                 )
                 self.assertEqual(
                     (result / "ThirdParty/notice.txt").read_bytes(), b"original\r\nnotice"
                 )
                 _, receipt = verify_artifact(builder, output_root=parent, environment={})
                 self.assertFalse(receipt["windowsRuntimeTested"])
+                self.assertNotIn("archive_index", builder.dependency_provenance.call_args.kwargs)
+            self.assertIsNot(*indices)
             builder.dependency_provenance = lambda env, targets: {"source": "changed"}
             with self.assertRaisesRegex(ValueError, "dependency source"):
                 verify_artifact(builder, output_root=parents[0], environment={})
@@ -754,7 +769,9 @@ class WindowsPublicationTests(unittest.TestCase):
                     if what == "source":
                         builder.build_sources = lambda: {"runtime.rs": "changed"}
                     elif what == "dependency":
-                        builder.dependency_provenance = lambda env, targets: {"source": "changed"}
+                        builder.dependency_provenance = lambda env, targets, **_: {
+                            "source": "changed"
+                        }
                     else:
                         builder.capture_notices.return_value = notices | {
                             "ThirdParty/fixture-1.0.0/original/LICENSE": b"changed notice"

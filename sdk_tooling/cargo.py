@@ -410,13 +410,15 @@ class CargoDependencies:
     """
 
     @classmethod
-    def resolver(cls, root, env):
+    def resolver(cls, root, env, *, archive_index=None):
         """Share Cargo metadata across selections in one preparation phase."""
         root, env = Path(root).resolve(), dict(env)
         metadata = {}
 
         def select(packages, targets):
-            return cls(root, packages, targets, env, _metadata=metadata)
+            return cls(
+                root, packages, targets, env, archive_index=archive_index, _metadata=metadata
+            )
 
         return select
 
@@ -427,6 +429,7 @@ class CargoDependencies:
         targets: Sequence[str],
         env: dict,
         *,
+        archive_index=None,
         _metadata=None,
     ):
         self.root = Path(root).resolve()
@@ -434,6 +437,7 @@ class CargoDependencies:
             raise ValueError("Select package names and at least one target")
         self.roots, self.targets = sorted(set(packages)), sorted(set(targets))
         self.env = _offline_environment(env)
+        self._archive_index = archive_index
         selected, workspace, features = {}, set(), {}
         target_metadata = {} if _metadata is None else _metadata
         for target in self.targets:
@@ -464,7 +468,11 @@ class CargoDependencies:
         crate = Path(package["manifest_path"]).parent
         try:
             return inspect_registry_source(
-                crate, package["name"], package["version"], record.get("checksum", "")
+                crate,
+                package["name"],
+                package["version"],
+                record.get("checksum", ""),
+                archive_index=self._archive_index,
             )
         except ValueError as error:
             raise RuntimeError(str(error)) from error

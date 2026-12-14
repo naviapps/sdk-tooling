@@ -76,6 +76,10 @@ def verify_checksum(content: bytes, checksum: str) -> None:
 def index_archive(content: bytes, directory: str, checksum: str) -> tuple[dict[str, str], bytes]:
     """Return hashes of regular archive members and the original Cargo manifest."""
     verify_checksum(content, checksum)
+    return _index_verified_archive(content, directory)
+
+
+def _index_verified_archive(content: bytes, directory: str) -> tuple[dict[str, str], bytes]:
     digests, manifest = {}, None
     try:
         with tarfile.open(fileobj=io.BytesIO(content), mode="r|gz") as archive:
@@ -101,6 +105,22 @@ def index_archive(content: bytes, directory: str, checksum: str) -> tuple[dict[s
     if manifest is None:
         raise ValueError("Registry archive has no package manifest")
     return dict(sorted(digests.items())), manifest
+
+
+class RegistryArchiveIndex:
+    """Reuse locked archive member hashes within one build."""
+
+    def __init__(self):
+        self._entries = {}
+
+    def index(self, content: bytes, directory: str, checksum: str) -> tuple[dict[str, str], bytes]:
+        verify_checksum(content, checksum)
+        key = directory, checksum
+        if key not in self._entries:
+            digests, manifest = _index_verified_archive(content, directory)
+            self._entries[key] = tuple(digests.items()), manifest
+        digests, manifest = self._entries[key]
+        return dict(digests), manifest
 
 
 def _ordinary_file(path: Path):
@@ -156,7 +176,9 @@ class RegistrySource:
             return source.read()
 
 
-def inspect_registry_source(crate: Path, name: str, version: str, checksum: str):
+def inspect_registry_source(
+    crate: Path, name: str, version: str, checksum: str, *, archive_index=None
+):
     """Verify one locked Cargo source cache entry and return its original package manifest."""
     directory = f"{name}-{version}"
     if crate.name != directory or crate.parent.parent.name != "src":
@@ -168,7 +190,8 @@ def inspect_registry_source(crate: Path, name: str, version: str, checksum: str)
     crate = registry_root / crate.relative_to(root)
     archive = registry_root / "cache" / crate.parent.name / f"{directory}.crate"
     with _ordinary_file(archive) as source:
-        digests, manifest_bytes = index_archive(source.read(), directory, checksum)
+        index = index_archive if archive_index is None else archive_index.index
+        digests, manifest_bytes = index(source.read(), directory, checksum)
     manifest = tomllib.loads(manifest_bytes.decode())["package"]
     if (manifest.get("name"), manifest.get("version")) != (name, version):
         raise ValueError("Registry archive package identity differs")

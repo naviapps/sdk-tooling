@@ -25,6 +25,7 @@ from .artifacts import (
 )
 from .cargo_build import compile_units, rustflags, verify_units
 from .ffi import tool_input_hashes
+from .registry_sources import RegistryArchiveIndex
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
 PE_INSPECTOR = Path("crates/windows-pe/src/main.rs")
@@ -234,6 +235,7 @@ def _verify_receipt(
     source_inputs=None,
     inspect=None,
     environment=None,
+    archive_index=None,
 ):
     target = MSVC_TARGETS[architecture]
     receipt_path = destination / "native-build.json"
@@ -266,10 +268,12 @@ def _verify_receipt(
         raise ValueError("Windows native ABI receipt differs from the public headers or target")
     if inspect and receipt.get("inspection") != inspect(destination / (builder.library + ".dll")):
         raise ValueError("Windows native inspection differs from its receipt")
-    if environment is not None and receipt.get("dependencies") != builder.dependency_provenance(
-        environment, targets=[target]
-    ):
-        raise ValueError("Windows native dependency source differs from its receipt")
+    if environment is not None:
+        options = {"archive_index": archive_index} if archive_index is not None else {}
+        if receipt.get("dependencies") != builder.dependency_provenance(
+            environment, targets=[target], **options
+        ):
+            raise ValueError("Windows native dependency source differs from its receipt")
 
 
 def _native_file_identity(path):
@@ -382,8 +386,9 @@ def build_library(
         if native_host is not None:
             toolchain.update(host=compiler_host, target=target)
         inputs = inputs_for()
+        archive_index = RegistryArchiveIndex()
         graph, notice_graph = builder.prepare_dependencies(
-            env, targets=[target], windows_target=target
+            env, targets=[target], windows_target=target, archive_index=archive_index
         )
         dependencies = graph.configure_remaps(env)
         notices = builder.capture_notices(notice_graph, env)
@@ -397,7 +402,8 @@ def build_library(
         )
         if (
             inputs_for() != inputs
-            or builder.dependency_provenance(env, targets=[target]) != dependencies
+            or builder.dependency_provenance(env, targets=[target], archive_index=archive_index)
+            != dependencies
         ):
             raise ValueError("Native sources or dependencies changed during the Windows build")
         parent.mkdir(parents=True, exist_ok=True)
@@ -482,7 +488,8 @@ def build_library(
             )
             if (
                 inputs_for() != inputs
-                or builder.dependency_provenance(env, targets=[target]) != dependencies
+                or builder.dependency_provenance(env, targets=[target], archive_index=archive_index)
+                != dependencies
                 or builder.capture_notices(notice_graph, env) != notices
             ):
                 raise ValueError(
@@ -529,6 +536,7 @@ def build_library(
                     receipt,
                     source_inputs=inputs_for,
                     environment=env,
+                    archive_index=archive_index,
                 )
                 if tuple(_native_file_identity(destination / p.name) for p in images) != identities:
                     raise ValueError("Installed Windows DLL or import library changed identity")

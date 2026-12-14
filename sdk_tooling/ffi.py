@@ -238,13 +238,17 @@ class FfiProduct:
             + [p for p in files(self.root / "crates") if p.name != ".DS_Store"]
         )
 
-    def prepare_dependencies(self, env, *, targets, windows_target=WINDOWS_X64_TARGET):
-        select = CargoDependencies.resolver(self.root, env)
+    def prepare_dependencies(
+        self, env, *, targets, windows_target=WINDOWS_X64_TARGET, archive_index=None
+    ):
+        select = CargoDependencies.resolver(self.root, env, archive_index=archive_index)
         return (
             select([self.package], targets),
             select(self.notice_packages, (*DARWIN_TARGETS, windows_target)),
         )
 
-    def dependency_provenance(self, env, *, targets):
+    def dependency_provenance(self, env, *, targets, archive_index=None):
         """Resolve and reverify dependency bytes without changing compiler flags."""
-        return CargoDependencies(self.root, [self.package], targets, env).provenance()
+        return CargoDependencies(
+            self.root, [self.package], targets, env, archive_index=archive_index
+        ).provenance()
