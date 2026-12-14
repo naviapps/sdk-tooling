@@ -214,9 +214,6 @@ After host setup, the dispatcher compares the pinned CLI's plan with the plan
 it approved, then runs `distribution check --platform` for that host.
 macOS and Linux use the SDK's mise environment when configured.
 
-When updating the SDK Tooling pin, remove `--driver-prepares-headers` from
-Windows commands. The selected SDK driver owns any header preparation.
-
 The SDK receives its own commit in `GITHUB_SHA`. The dispatcher clears inherited
 checkout credentials and VM Runner source settings. The Windows fixture launcher
 sets `VM_RUNNER_ARTIFACTS_DIR` for the SDK to record its results. Reproduce an
@@ -500,18 +497,14 @@ Builds read Cargo's offline cache and write the selected notices to the staged
 artifact. Receipts bind the shipped bytes, and verification uses those hashes
 without needing to populate the Cargo cache.
 
-When updating a checkout that tracked generated notices, remove the files
-listed in its `ThirdParty/registry-notices.json` and the index in the same commit
-as the tooling pin update. Keep Rust runtime notices and manually retained
-upstream originals.
 Applications with their own notice manifests can use the standalone
-`sdk_tooling/registry_sources.py` module at a pinned revision to index the locked
-archive and select original notice bytes. Set `include_nested=True` when the
-package must also include notices from nested directories, such as vendored code.
+[`registry_sources.py`](../sdk_tooling/registry_sources.py) at a pinned revision.
+It resolves target-specific graphs, looks up exact lock entries, and checks
+registry archives against the unpacked sources. `RegistryInputs.reverify()`
+checks the same inputs before publication. Set `include_nested=True` when
+selecting notices from nested directories, such as vendored code.
 The default graph includes both macOS targets and Windows x64. Explicit Windows
 builds select the Windows target from the build, including on ARM64 hosts.
-Use the tooling pinned by an older SDK revision to verify its historical index.
-Manual upstream notices stay in place.
 
 If a selected registry crate's archive omits license bodies, check the upstream
 commit named by the archive's `.cargo_vcs_info.json`. Retain its original notices.
