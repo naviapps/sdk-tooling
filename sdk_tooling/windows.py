@@ -43,21 +43,8 @@ def native_msvc_environment(architecture, environment=None, *, target_architectu
     env, tools, _ = windows_msvc.select_environment(
         architecture, target, os.environ if environment is None else environment
     )
-    return env, _configure_msvc_target(env, architecture, target, tools)
-
-
-def _configure_msvc_target(env, host, target, tools):
-    triple = MSVC_TARGETS[target]
-    variable = triple.replace("-", "_")
-    if target != host:
-        # cc-rs checks the literal target triple before the underscore alias.
-        aliases = {"cc_" + triple, "cc_" + variable}
-        for key in tuple(env):
-            if key.lower() in aliases:
-                del env[key]
-        env["CC_" + variable] = str(tools["cl.exe"])
-    env["CARGO_TARGET_" + variable.upper() + "_LINKER"] = str(tools["link.exe"])
-    return tools["link.exe"].parent
+    windows_msvc.configure_cargo_target(env, target, tools, use_compiler=target != architecture)
+    return env, tools["link.exe"].parent
 
 
 def _use_static_crt(env):
@@ -290,7 +277,10 @@ def build_library(
         if host_architecture() != native_host:
             raise ValueError(f"Use native {native_host.upper()} Windows to build {architecture}")
         verified, _ = windows_msvc.verify_msvc_selection(env, None, native_host, architecture)
-        selected = _configure_msvc_target(env, native_host, architecture, verified)
+        windows_msvc.configure_cargo_target(
+            env, architecture, verified, use_compiler=architecture != native_host
+        )
+        selected = verified["link.exe"].parent
         if tools is not None and Path(tools).resolve() != selected.resolve():
             raise ValueError("MSVC tools differ from the selected Windows host and target")
         tools = selected

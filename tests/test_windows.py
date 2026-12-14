@@ -212,13 +212,19 @@ class WindowsToolsTests(unittest.TestCase):
             ("x64", "X86_64_PC_WINDOWS_MSVC"),
         ):
             root, expected = self.msvc_tools(arch)
+            initial = self.msvc_environment(root) | {
+                f"CC_{target}": "selected-by-caller.exe",
+                f"CFLAGS_{target}": "/caller-flags",
+            }
             with (
                 self.subTest(arch=arch),
                 self.mock_msvc(root, expected, arch=arch) as command,
             ):
-                env, tools = native_msvc_environment(arch, self.msvc_environment(root))
+                env, tools = native_msvc_environment(arch, initial)
             self.assertEqual(tools, expected)
             self.assertEqual(env[f"CARGO_TARGET_{target}_LINKER"], str(tools / "link.exe"))
+            self.assertEqual(env[f"CC_{target}"], initial[f"CC_{target}"])
+            self.assertEqual(env[f"CFLAGS_{target}"], initial[f"CFLAGS_{target}"])
             self.assertNotIn("CARGO_ENCODED_RUSTFLAGS", env)
             self.assertEqual(command.call_count, 2)
             self.assertIn("-utf8", command.call_args_list[0].args[0])
@@ -240,6 +246,8 @@ class WindowsToolsTests(unittest.TestCase):
                 **self.msvc_environment(root),
                 "Cc_x86_64-pc-windows-msvc": "other-cl.exe",
                 "CC_X86_64_PC_WINDOWS_MSVC": "other-cl.exe",
+                "CFLAGS_X86_64-PC-WINDOWS-MSVC": "/literal-caller-flags",
+                "CFLAGS_X86_64_PC_WINDOWS_MSVC": "/caller-flags",
             }
             with (
                 self.subTest(failure=failure),
@@ -261,6 +269,8 @@ class WindowsToolsTests(unittest.TestCase):
                     self.assertEqual(env["CC_x86_64_pc_windows_msvc"], str(expected / "cl.exe"))
                     self.assertNotIn("CC_X86_64-PC-WINDOWS-MSVC", env)
                     self.assertNotIn("CC_X86_64_PC_WINDOWS_MSVC", env)
+                    self.assertEqual(env["CFLAGS_X86_64-PC-WINDOWS-MSVC"], "/literal-caller-flags")
+                    self.assertEqual(env["CFLAGS_X86_64_PC_WINDOWS_MSVC"], "/caller-flags")
                 self.assertEqual(command.call_count, 2)
                 discover = command.call_args_list[0].args[0]
                 first_component = discover.index("-requires") + 1
@@ -272,6 +282,32 @@ class WindowsToolsTests(unittest.TestCase):
                     ],
                 )
                 self.assertIn("-arch=x64 -host_arch=arm64", command.call_args_list[1].args[0])
+
+    def test_cargo_target_replaces_only_the_explicit_settings_and_their_aliases(self):
+        preserved = {
+            "CC": "fallback-cl.exe",
+            "TARGET_CFLAGS": "/fallback-flags",
+            "CC_aarch64-pc-windows-msvc": "arm64-cl.exe",
+            "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER": "arm64-link.exe",
+        }
+        env = preserved | {
+            "cArGo_TaRgEt_x86_64_pc_windows_msvc_LiNkEr": "inherited-link.exe",
+            "CC_X86_64-PC-WINDOWS-MSVC": "inherited-cl.exe",
+            "CC_X86_64_PC_WINDOWS_MSVC": "inherited-cl.exe",
+            "CFlags_x86_64-pc-windows-msvc": "/MD",
+            "CFLAGS_X86_64_PC_WINDOWS_MSVC": "/MD",
+        }
+        tools = {"cl.exe": Path("selected-cl.exe"), "link.exe": Path("selected-link.exe")}
+        windows_msvc.configure_cargo_target(env, "x64", tools, use_compiler=True, cflags="/MT")
+        self.assertEqual(
+            env,
+            preserved
+            | {
+                "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER": str(tools["link.exe"]),
+                "CC_x86_64_pc_windows_msvc": str(tools["cl.exe"]),
+                "CFLAGS_x86_64_pc_windows_msvc": "/MT",
+            },
+        )
 
     def test_rejects_unknown_msvc_target_before_discovery(self):
         with patch.object(windows_msvc.subprocess, "check_output") as command:

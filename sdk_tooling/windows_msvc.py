@@ -156,6 +156,27 @@ def verify_msvc_selection(env, installation, host, target, *, include_resources=
     return tools, libraries
 
 
+def configure_cargo_target(env, target, tools, *, use_compiler=False, cflags=None):
+    """Apply the verified linker and explicit C overrides to one Cargo target."""
+    if not isinstance(target, str) or target not in MSVC_TARGETS:
+        raise ValueError("Select MSVC target arm64 or x64")
+    triple = MSVC_TARGETS[target]
+    suffix = triple.replace("-", "_")
+    overrides = {}
+    if use_compiler:
+        overrides["CC"] = str(tools["cl.exe"])
+    if cflags is not None:
+        overrides["CFLAGS"] = cflags
+    values = {f"{name}_{suffix}": value for name, value in overrides.items()}
+    values[f"CARGO_TARGET_{suffix.upper()}_LINKER"] = str(tools["link.exe"])
+    # cc-rs also recognizes literal triples, and Windows environment names ignore case.
+    aliases = {name.upper() for name in values} | {f"{name}_{triple.upper()}" for name in overrides}
+    for name in tuple(env):
+        if name.upper() in aliases:
+            del env[name]
+    env.update(values)
+
+
 def _command_path(path):
     if not path.is_absolute() or any(char in str(path) for char in '"%!\r\n\0'):
         raise ValueError("MSVC requires an absolute tool path without command expansion or quotes")
