@@ -545,6 +545,7 @@ class CargoTests(unittest.TestCase):
                     b'[package]\nname = "vendored-dep"\nversion = "1.2.3"\n'
                     b'license-file = "legal/terms.txt"\n'
                 ),
+                "LICENCE": b"Package licence\r\n",
                 "LICENSE": b"Package license\r\n",
                 "legal/terms.txt": b"Declared license\n",
                 "src/vendor/Copying.third-party": b"Vendored license\r\n",
@@ -559,13 +560,18 @@ class CargoTests(unittest.TestCase):
         )
         self.assertEqual(
             registry_sources.select_notices(registry.files, manifest, registry.read),
-            {"LICENSE": b"Package license\r\n", "legal/terms.txt": b"Declared license\n"},
+            {
+                "LICENCE": b"Package licence\r\n",
+                "LICENSE": b"Package license\r\n",
+                "legal/terms.txt": b"Declared license\n",
+            },
         )
         self.assertEqual(
             registry_sources.select_notices(
                 registry.files, manifest, registry.read, include_nested=True
             ),
             {
+                "LICENCE": b"Package licence\r\n",
                 "LICENSE": b"Package license\r\n",
                 "legal/terms.txt": b"Declared license\n",
                 "src/vendor/Copying.third-party": b"Vendored license\r\n",

@@ -346,7 +346,7 @@ def select_notices(
             raise ValueError("Registry source differs from its verified locked archive")
         return data
 
-    prefixes = ("license", "copying", "notice", "copyright")
+    prefixes = ("license", "licence", "copying", "notice", "copyright")
     names = {
         name
         for name in digests
