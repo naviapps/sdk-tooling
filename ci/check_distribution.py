@@ -16,6 +16,7 @@ adapters = import_module("sdk_tooling.adapters")
 c_headers = import_module("sdk_tooling.c_headers")
 manifest = import_module("sdk_tooling.manifest")
 distribution = import_module("sdk_tooling.distribution")
+DARWIN_TARGETS = import_module("sdk_tooling.ffi").DARWIN_TARGETS
 exact_cbindgen_pin = import_module("sdk_tooling.hosted_windows").exact_cbindgen_pin
 git_context = import_module("sdk_tooling.git_context")
 
@@ -176,9 +177,13 @@ def execute(source, platform, plan, env, tooling, *, xcframework_output=None):
         ).splitlines()
     )
     commands = plan[platform]
-    if list(distribution.PREPARE_RUST_COMMAND) not in commands:
-        for command in distribution.rust_preparation(platform):
-            if list(command) not in commands:
+    # The pinned producer has already performed both steps for historical plans.
+    if ["sdk-tooling", "distribution", "prepare-rust"] not in commands:
+        for command in (
+            ["rustup", "target", "add", *DARWIN_TARGETS],
+            ["cargo", "fetch", "--locked"],
+        ):
+            if command not in commands:
                 run(source, env, *prefix, *command)
     build = () if "Artifacts" in tracked else ("--ensure",)
     run(source, env, *prefix, *sdk_cli, "xcframework", *build)

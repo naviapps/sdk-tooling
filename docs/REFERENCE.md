@@ -171,13 +171,6 @@ explicit Make argument can override it.
 `{tooling}` expands to the selected CLI's package root.
 Accepted arguments retain leading and trailing spaces.
 
-Put `["sdk-tooling", "distribution", "prepare-rust"]` before SDK checks that
-need Rust prepared. On macOS it adds the two Darwin targets to the selected
-toolchain and fetches the locked Cargo dependencies. On Windows it installs the
-checkout's Rust toolchain, and the Windows consumer command fetches its locked
-inputs for the selected target. This operation can also run directly from the
-SDK checkout.
-
 ```sh
 sdk-tooling distribution plan --root /path/to/sdk
 sdk-tooling distribution check --root /path/to/sdk
@@ -252,9 +245,12 @@ consumer against the resulting binaries. It uploads
 targets still load their artifacts from the SDK checkout.
 
 For a source-only SDK, the macOS plan can prepare frameworks with
-`["sdk-tooling", "xcframework", "--ensure"]` after installing both Darwin
-Rust targets and fetching locked dependencies. The hosted workflow verifies and
-reuses a matching build for the standalone Swift check and archive. For SDK
+`["sdk-tooling", "xcframework", "--ensure"]`. Before building, declare
+`["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]`
+and `["cargo", "fetch", "--locked"]` in the macOS plan as needed. A Windows plan
+can start with `["rustup", "install", "--no-self-update"]` to prepare the
+checkout's pinned toolchain. The hosted workflow verifies and reuses a matching
+framework build for the standalone Swift check and archive. For SDK
 commits with tracked frameworks, it runs the SDK-owned distribution checks
 against the pristine checkout before rebuilding for the archive.
 Set `prepare-native: true` in the SDK source workflow. Provide

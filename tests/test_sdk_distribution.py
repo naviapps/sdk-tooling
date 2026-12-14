@@ -10,10 +10,8 @@ import unittest
 from functools import partial
 from pathlib import Path
 from textwrap import dedent
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
-from sdk_tooling import distribution
-from sdk_tooling.__main__ import main
 from sdk_tooling.adapters import producer_tooling_revision
 from sdk_tooling.distribution import load_plan
 from tests.git_fixtures import fixture_git
@@ -66,57 +64,6 @@ class DistributionTests(unittest.TestCase):
                     f'[distribution.{platform}]\ncommands = [["make", "check"]]'
                 )
                 self.assertEqual(set(plan), {platform})
-
-    def test_distribution_plan_preserves_rust_preparation_without_running_it(self):
-        with patch.object(distribution.subprocess, "run") as run:
-            plan = self.distribution_plan(
-                """
-                [distribution.macos]
-                commands = [["sdk-tooling", "distribution", "prepare-rust"], ["sdk-tooling", "xcframework", "--ensure"]]
-                """
-            )
-        self.assertEqual(
-            plan, {"macos": [PREPARE_RUST, ["sdk-tooling", "xcframework", "--ensure"]]}
-        )
-        run.assert_not_called()
-
-    def test_prepare_rust_uses_platform_requirements_in_the_selected_checkout(self):
-        with tempfile.TemporaryDirectory(prefix="SDK test ") as disposable:
-            root = Path(disposable).resolve()
-            for platform, commands in (
-                ("darwin", (DARWIN_TARGETS, LOCKED_FETCH)),
-                ("win32", (("rustup", "install", "--no-self-update"),)),
-            ):
-                with (
-                    self.subTest(platform=platform),
-                    patch.object(distribution.sys, "platform", platform),
-                    patch.object(distribution.subprocess, "run") as run,
-                ):
-                    self.assertEqual(main(["distribution", "prepare-rust", "--root", str(root)]), 0)
-                    self.assertEqual(
-                        run.call_args_list,
-                        [call(command, cwd=root, check=True) for command in commands],
-                    )
-
-    def test_prepare_rust_refuses_an_unsupported_platform_before_running_commands(self):
-        with (
-            patch.object(distribution.sys, "platform", "linux"),
-            patch.object(distribution.subprocess, "run") as run,
-            self.assertRaises(SystemExit),
-        ):
-            main(["distribution", "prepare-rust"])
-        run.assert_not_called()
-
-    def test_prepare_rust_stops_before_fetching_when_target_installation_fails(self):
-        root = Path.cwd().resolve()
-        failure = subprocess.CalledProcessError(1, DARWIN_TARGETS)
-        with (
-            patch.object(distribution.sys, "platform", "darwin"),
-            patch.object(distribution.subprocess, "run", side_effect=failure) as run,
-            self.assertRaises(SystemExit),
-        ):
-            main(["distribution", "prepare-rust"])
-        run.assert_called_once_with(DARWIN_TARGETS, cwd=root, check=True)
 
     def test_distribution_plan_rejects_unknown_settings_and_invalid_commands(self):
         plans = (
