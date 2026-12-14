@@ -13,7 +13,7 @@ import tomllib
 from functools import cached_property
 from pathlib import Path
 
-from . import vm_environment
+from . import quality_core, vm_environment
 from .artifacts import canonical_relative
 from .git_context import repository_environment
 
@@ -26,24 +26,6 @@ _DPRINT_CONFIGS = (
     ".config/dprint.json",
     ".config/dprint.jsonc",
 )
-
-EXCLUDED = {
-    ".git",
-    ".jj",
-    ".build",
-    ".native-build",
-    ".vercel",
-    "Artifacts",
-    "ThirdParty",
-    "vendor",
-    "node_modules",
-    "target",
-    "bin",
-    "obj",
-    "build",
-    "DerivedData",
-    "dist",
-}
 
 
 def _manifest_files(root):
@@ -87,38 +69,9 @@ def _manifest_files(root):
 def source_files(root):
     """Select Git source or an explicitly bound CI snapshot, rejecting linked inputs."""
     root = Path(root).resolve(strict=True)
-    names = _manifest_files(root)
-    explicit = names is not None
-    if names is None:
-        command = ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
-        data = subprocess.check_output(command, cwd=root, env=repository_environment())
-        names = sorted(set(data.decode().rstrip("\0").split("\0")) - {""})
-    result = []
-    for name in names:
-        relative = Path(name)
-        directories = relative.parts[:-1]
-        # Match directory names exactly: a Swift target named Target is source,
-        # and an extensionless source file named build is not a build directory.
-        if any(part in EXCLUDED for part in directories):
-            continue
-        path = root / relative
-        if not path.is_file():
-            if explicit:
-                raise ValueError("Selected source is missing or not an ordinary file: " + name)
-            continue
-        resolved = path.resolve()
-        if os.fspath(resolved) != os.fspath(path):
-            # The root is already canonical. Probe the individual components
-            # only when resolution changed the path. Compare exact spellings
-            # to catch links differing only by case on case-sensitive Windows directories.
-            if path.is_symlink() or any(
-                parent.is_symlink() for parent in path.parents if parent != root
-            ):
-                raise ValueError("Static checks require ordinary first-party files: " + name)
-            if not resolved.is_relative_to(root):
-                raise ValueError("Static check input escapes the repository: " + name)
-        result.append(name)
-    return result
+    return quality_core.source_files(
+        root, names=_manifest_files(root), environment=repository_environment()
+    )
 
 
 def tool_pins(root):
@@ -218,93 +171,40 @@ def check(root, *, write=False, languages=None):
     root = Path(root).resolve(strict=True)
     files = source_files(root)
     tools = _DevelopmentTools(root)
-    chosen = set(languages or ("python", "swift", "rust", "shell", "data"))
+    chosen = set(languages or quality_core.LANGUAGES)
     dprint_configuration = next((name for name in _DPRINT_CONFIGS if name in files), None)
 
-    def by_suffix(*suffixes):
-        return ["./" + name for name in files if Path(name).suffix in suffixes]
-
-    if "python" in chosen and (paths := by_suffix(".py")):
-        executable = tools.require("ruff")
-        if not write:
-            run(root, [executable, "check", *paths])
-        run(root, [executable, "format", *([] if write else ["--check"]), *paths])
-    data_paths = []
-    if "data" in chosen:
-        data_paths = [
-            "./" + name
-            for name in files
-            if Path(name).suffix in {".json", ".jsonc", ".toml", ".yml", ".yaml", ".md"}
-            and not Path(name).name.upper().startswith(("CHANGELOG", "HISTORY"))
-        ]
+    def format_paths(data_paths, shell_paths, write):
         if (
             data_paths
             and dprint_configuration is None
             and (not (root / "mise.toml").is_file() or "dprint" not in tools.pins)
         ):
             data_paths = []
-    shell_paths = by_suffix(".sh") if "shell" in chosen and os.name != "nt" else []
-    format_paths = [*data_paths, *(shell_paths if dprint_configuration is not None else [])]
-    if format_paths:
-        format_with_dprint(
-            root,
-            format_paths,
-            write=write,
-            config=dprint_configuration,
-            executable=tools.require("dprint"),
-        )
-    if shell_paths and not write:
-        for path in shell_paths:
-            run(root, ["bash", "-n", path])
-        run(root, [tools.require("shellcheck"), *shell_paths])
-    if "swift" in chosen and (paths := by_suffix(".swift")) and sys.platform == "darwin":
-        run(
-            root,
-            [
-                "xcrun",
-                "swift-format",
-                "format" if write else "lint",
-                *(["--in-place"] if write else ["--strict"]),
-                "--parallel",
-                *paths,
-            ],
-        )
-        if not write:
-            swiftlint_configuration = root / ".swiftlint.yml"
-            if not swiftlint_configuration.is_file():
-                swiftlint_configuration = _default_policy("swiftlint.yml")
-            env = dict(os.environ, SCRIPT_INPUT_FILE_COUNT=str(len(paths)))
-            env.update({f"SCRIPT_INPUT_FILE_{i}": str(root / path) for i, path in enumerate(paths)})
-            run(
+        paths = [*data_paths, *(shell_paths if dprint_configuration is not None else [])]
+        if paths:
+            format_with_dprint(
                 root,
-                [
-                    tools.require("swiftlint"),
-                    "lint",
-                    "--strict",
-                    "--quiet",
-                    "--disable-sourcekit",
-                    "--config",
-                    str(swiftlint_configuration),
-                    "--use-script-input-files",
-                ],
-                env=env,
+                paths,
+                write=write,
+                config=dprint_configuration,
+                executable=tools.require("dprint"),
             )
-    if "rust" in chosen and (root / "Cargo.toml").is_file():
-        for manifest in [root / "Cargo.toml", root / "bindings/web/rust/Cargo.toml"]:
-            if manifest.is_file():
-                run(
-                    root,
-                    [
-                        "cargo",
-                        "fmt",
-                        "--manifest-path",
-                        manifest,
-                        "--all",
-                        *([] if write else ["--", "--check"]),
-                    ],
-                )
-        if not write:
-            run(root, [tools.require("cargo-machete", "github:bnjbvr/cargo-machete"), root])
+
+    def swiftlint_configuration():
+        explicit = root / ".swiftlint.yml"
+        return explicit if explicit.is_file() else _default_policy("swiftlint.yml")
+
+    quality_core.check(
+        root,
+        files,
+        tool=tools.require,
+        run=run,
+        format_paths=format_paths,
+        swiftlint_configuration=swiftlint_configuration,
+        write=write,
+        languages=chosen,
+    )
     if not write and "data" in chosen:
         definitions = [
             "./" + name
@@ -341,9 +241,7 @@ def check(root, *, write=False, languages=None):
 
 def add_arguments(parser):
     parser.add_argument("operation", choices=["check", "format"])
-    parser.add_argument(
-        "--language", action="append", choices=["python", "swift", "rust", "shell", "data"]
-    )
+    parser.add_argument("--language", action="append", choices=quality_core.LANGUAGES)
 
 
 def run_operation(args, *, root):

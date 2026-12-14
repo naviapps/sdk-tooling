@@ -15,7 +15,7 @@ from uuid import uuid4
 from .artifacts import hashes
 from .git_context import repository_environment, source_url
 from .manifest import MANIFEST, tooling_revision
-from .quality import EXCLUDED
+from .quality_core import EXCLUDED
 
 _TOOLING_ROOT = Path(__file__).resolve().parents[1]
 _FIXTURE_SOURCE_EXTENSIONS = {

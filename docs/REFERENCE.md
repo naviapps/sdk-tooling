@@ -709,6 +709,12 @@ uses its selected platform checks.
 Use a distinct concurrency group for each push so each pushed revision completes
 its checks. Pull request runs can supersede each other.
 
+Hosts that already carry a verified native tooling bundle can use its
+`quality-core` role to run the same language checks. The standard-library
+module takes the host's source inventory or Git environment, developer tool
+resolver, and formatter configuration. The host still owns its workflow lint
+policy and chooses when to run the checks.
+
 Run the relevant checks locally while iterating. For shared changes, verify the
 affected SDKs with the updated Tooling checkout before pushing the related
 commits together. Use distribution checks for changes to package contents,

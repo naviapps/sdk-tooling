@@ -96,14 +96,20 @@ class QualityTests(QualityFixture):
     def test_linked_first_party_source_is_rejected(self):
         target = self.write("target/original.py")
         symlink_or_skip(self, self.root / "linked.py", target)
-        with self.assertRaisesRegex(ValueError, "ordinary first-party"):
-            quality.source_files(self.root)
+        fixture_git(self.root, "add", "linked.py")
+        for target_exists in (True, False):
+            with self.subTest(target_exists=target_exists):
+                if not target_exists:
+                    target.unlink()
+                with self.assertRaisesRegex(ValueError, "ordinary first-party"):
+                    quality.source_files(self.root)
 
     def test_tracked_source_below_a_linked_directory_is_rejected(self):
         source = self.write("Sources/Library/main.py")
         fixture_git(self.root, "add", source)
         target = self.root / "target"
         source.parent.rename(target)
+        self.write(".gitignore", "/Sources/Library\n")
         symlink_or_skip(self, source.parent, target, target_is_directory=True)
         with self.assertRaisesRegex(
             ValueError, "ordinary first-party files: Sources/Library/main.py"
