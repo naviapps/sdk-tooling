@@ -299,6 +299,15 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
 
     def test_accepts_workspace_c_and_sdk_fixture_with_exact_evidence(self):
+        runner = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER"
+        inherited = self.env | {runner: "inherited"}
+        self.windows["native_msvc_environment"].return_value = inherited.copy(), self.tools
+
+        def configure_environment(env):
+            self.assertNotIn(runner, env)
+            self.assertEqual(inherited[runner], "inherited")
+            return env
+
         def sdk_fixture(candidate, run):
             self.assertEqual((candidate / self.dll.name).read_bytes(), self.dll.read_bytes())
             self.assertEqual(
@@ -308,13 +317,18 @@ class WindowsAcceptanceTests(unittest.TestCase):
             return {"desktopFixture": {"result": "passed"}}
 
         host = self.accept(
-            receipt_name="fixture-windows.json", sdk_fixture=sdk_fixture, c_flags=("/MT",)
+            receipt_name="fixture-windows.json",
+            sdk_fixture=sdk_fixture,
+            c_flags=("/MT",),
+            configure_environment=configure_environment,
+            environment=inherited,
         )
 
         self.assertEqual(host, "arm64")
         self.windows["native_msvc_environment"].assert_called_once_with(
-            "arm64", None, target_architecture="x64"
+            "arm64", inherited, target_architecture="x64"
         )
+        self.env["RUSTUP_AUTO_INSTALL"] = "0"
         self.headers.assert_called_once_with(self.root, env=self.env)
         self.windows["build_library"].assert_called_once_with(
             self.native,
@@ -327,7 +341,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             inspect=None,
             stage_extra=None,
         )
-        self.assertEqual(self.env["RUSTUP_AUTO_INSTALL"], "0")
+        self.assertEqual(self.command.call_args_list[2].kwargs["env"], self.env)
         candidate = self.compile_c.call_args.kwargs["cwd"]
         self.compile_c.assert_called_once_with(
             self.c_fixture,

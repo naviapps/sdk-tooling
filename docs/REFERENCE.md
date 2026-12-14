@@ -743,6 +743,9 @@ native host. To run an x64 DLL on native ARM64 Windows, pass
 Keep the MSVC import library beside the DLL. This uses ARM64-hosted MSVC and
 reports successful execution under x64 emulation.
 The SDK selects its default fixtures and native acceptance policy.
+Native x64 delivery clears the inherited Cargo runner for the x64 MSVC target
+before applying SDK-specific build options, so a launcher runner is not used
+for the hosted or local Windows checks.
 
 ### External SwiftPM consumers
 

@@ -236,6 +236,8 @@ def accept_x64(
     root = Path(root).resolve(strict=True)
     host = windows.host_architecture()
     env, tools = windows.native_msvc_environment(host, environment, target_architecture="x64")
+    # Native Windows and its x64 emulation run the accepted target directly.
+    env.pop("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", None)
     if configure_environment is not None:
         env = configure_environment(env)
     env["RUSTUP_AUTO_INSTALL"] = "0"
