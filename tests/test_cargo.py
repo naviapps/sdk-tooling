@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -516,6 +517,24 @@ class CargoTests(unittest.TestCase):
         inputs.reverify()
         (registry.crate / "src/lib.rs").write_bytes(b"changed source\n")
         with self.assertRaisesRegex(ValueError, "verified locked archive"):
+            inputs.reverify()
+
+    def test_held_registry_inputs_reject_alias_retargeted_to_identical_cache(self):
+        cargo_home = self.cache.parent
+        alias = self.base / "alias"
+        symlink_or_skip(self, alias, cargo_home, target_is_directory=True)
+        manifest = Path(self.registry["manifest_path"]).relative_to(cargo_home)
+        aliased_package = self.registry | {"manifest_path": str(alias / manifest)}
+        inputs = registry_sources.RegistryInputs()
+        inputs.inspect(aliased_package, self.locked[-1])
+        inputs.reverify()
+
+        replacement = self.base / "replacement"
+        shutil.copytree(cargo_home, replacement)
+        alias.unlink()
+        symlink_or_skip(self, alias, replacement, target_is_directory=True)
+        self.assertEqual((alias / manifest).resolve(strict=True), replacement / manifest)
+        with self.assertRaisesRegex(ValueError, "source path changed"):
             inputs.reverify()
 
     def test_registry_notice_selection_can_include_nested_archive_files(self):
