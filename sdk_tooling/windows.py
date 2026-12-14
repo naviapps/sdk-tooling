@@ -65,12 +65,10 @@ def inspect_pe(
     """Validate a PE32+ DLL using the pinned, dependency-free Rust inspector."""
     source = Path(__file__).resolve().parents[1] / PE_INSPECTOR
     named = sorted(symbols)
-    if any("\0" in name for name in named):
-        raise ValueError("DLL exports differ from the public C header")
-    request = b"".join(name.encode() + b"\0" for name in named)
     rustc = env.get("RUSTC", "rustc") if env else "rustc"
     with workspaces.temporary_workspace(None, prefix="sdk-pe-") as work:
         executable = work / ("sdk-windows-pe.exe" if os.name == "nt" else "sdk-windows-pe")
+        command, request = rust_tools.pe_inspection_request(executable, path, machine, named)
         with rust_tools.compiled_tool(
             source,
             executable,
@@ -85,7 +83,7 @@ def inspect_pe(
                 architecture = next(key for key, value in MSVC_TARGETS.items() if value == target)
                 require_pe_machine(executable, architecture)
             result = subprocess.run(
-                [executable, Path(path).absolute(), f"{machine:x}"],
+                command,
                 input=request,
                 capture_output=True,
                 env=env,

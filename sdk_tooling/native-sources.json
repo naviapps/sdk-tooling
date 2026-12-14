@@ -9,6 +9,7 @@
   "quality-core": "sdk_tooling/quality_core.py",
   "registry-sources": "sdk_tooling/registry_sources.py",
   "runtime-notices": "sdk_tooling/runtime_notices.py",
+  "rust-tools": "sdk_tooling/rust_tools.py",
   "windows-msvc": "sdk_tooling/windows_msvc.py",
   "windows-pe": "crates/windows-pe/src/main.rs"
 }

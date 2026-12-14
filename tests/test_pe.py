@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from sdk_tooling import rust_tools
 from sdk_tooling import windows as sdk
 
 
@@ -42,6 +43,36 @@ def export_table(data, names, addresses):
 
 
 class PEInspection(unittest.TestCase):
+    def test_shared_invocation_preserves_target_linker_and_binary_exports(self):
+        executable = Path("kiseki-pe-inspector.exe")
+        linker = Path.cwd() / "MSVC tools" / "link.exe"
+        self.assertEqual(
+            rust_tools.compile_arguments(
+                executable, target="x86_64-pc-windows-msvc", linker=linker
+            ),
+            [
+                "rustc",
+                "--edition=2024",
+                "--crate-name",
+                "kiseki_pe_inspector",
+                "--target",
+                "x86_64-pc-windows-msvc",
+                "-Ctarget-feature=+crt-static",
+                f"-Clinker={linker}",
+                "-o",
+                executable,
+                "-",
+            ],
+        )
+        library = Path("metadata fixture.dll")
+        args, request = rust_tools.pe_inspection_request(
+            executable, library, 0x8664, ["core_z", "core_a"]
+        )
+        self.assertEqual(args, [executable, library.absolute(), "8664"])
+        self.assertEqual(request, b"core_z\0core_a\0")
+        with self.assertRaisesRegex(ValueError, "C header"):
+            rust_tools.pe_inspection_request(executable, library, 0x8664, ["core_\0extra"])
+
     def inspect(self, data, machine=0x8664, symbols=("pgr_test",)):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "metadata-fixture.dll"
