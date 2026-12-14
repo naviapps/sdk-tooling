@@ -1,9 +1,12 @@
-//! Verify the native contract of a universal macOS framework library.
+//! Inspect compiler inputs and the native contract of a universal macOS framework library.
 
 use std::{
     collections::BTreeSet,
-    env, fs,
-    io::{self, Read},
+    env,
+    ffi::OsString,
+    fs,
+    io::{self, Read, Write},
+    path::Path,
     process::ExitCode,
 };
 
@@ -288,9 +291,8 @@ fn inspect(
     Ok(())
 }
 
-fn run() -> Result<(), String> {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
-    let [library, minimum, install] = arguments.as_slice() else {
+fn inspect_library(arguments: &[OsString]) -> Result<(), String> {
+    let [library, minimum, install] = arguments else {
         return Err("Usage: sdk-macos-inspector LIBRARY MINIMUM_MACOS INSTALL_NAME".into());
     };
     let minimum = minimum
@@ -307,8 +309,84 @@ fn run() -> Result<(), String> {
     inspect(&image, minimum, install.as_encoded_bytes(), &exports)
 }
 
+fn dependency_words(text: &str) -> Result<Vec<String>, &'static str> {
+    // Rustc's Make rules use ASCII separators; Unicode whitespace can be part of a filename.
+    let flattened = text.replace("\\\n", "");
+    let first = flattened
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or_default();
+    let (_, dependencies) = first
+        .split_once(": ")
+        .ok_or("Rust dependency information has no dependency rule")?;
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut characters = dependencies.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\\'
+            && let Some(escaped @ (' ' | '\\' | '#' | '\t')) = characters.peek().copied()
+        {
+            word.push(escaped);
+            characters.next();
+        } else if matches!(character, ' ' | '\t') {
+            if !word.is_empty() {
+                words.push(word.replace("$$", "$"));
+                word.clear();
+            }
+        } else {
+            word.push(character);
+        }
+    }
+    if !word.is_empty() {
+        words.push(word.replace("$$", "$"));
+    }
+    if words.is_empty() {
+        return Err("Rust dependency information contains no sources");
+    }
+    Ok(words)
+}
+
+fn read_rule(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path)
+        .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"))
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+fn write_sources(
+    inputs: impl IntoIterator<Item = io::Result<String>>,
+    mut output: impl Write,
+) -> io::Result<ExitCode> {
+    let mut words = Vec::new();
+    for input in inputs {
+        match dependency_words(&input?) {
+            Ok(parsed) => words.extend(parsed),
+            Err(message) => {
+                eprintln!("{message}");
+                return Ok(ExitCode::from(2));
+            }
+        }
+    }
+    output.write_all(words.join("\n").as_bytes())?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
-    match run() {
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    if let [mode, paths @ ..] = arguments.as_slice()
+        && mode == "--dep-info"
+    {
+        return match write_sources(
+            paths.iter().map(|path| read_rule(Path::new(path))),
+            io::stdout(),
+        ) {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("Error: {error:?}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match inspect_library(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

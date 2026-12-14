@@ -181,3 +181,90 @@ fn rejects_inconsistent_slice_metadata_and_invalid_symbol_ranges() {
     *unterminated.last_mut().unwrap() = b'!';
     assert!(check(&unterminated).is_err(), "unterminated export");
 }
+
+mod dep_info {
+    use super::super::{dependency_words, write_sources};
+    use std::{io, process::ExitCode};
+
+    #[test]
+    fn decodes_make_escapes_without_shell_tokenization() {
+        let text = concat!(
+            "output: /source/a\\ b.rs /source/a\\#b.rs /source/dollar$$.rs \\\n ",
+            r"C:\w\source.rs /source/quoted'file'.rs literal\\path.rs",
+            "\n/source/a\\ b.rs:\n",
+        );
+        assert_eq!(
+            dependency_words(text).unwrap(),
+            [
+                "/source/a b.rs",
+                "/source/a#b.rs",
+                "/source/dollar$.rs",
+                r"C:\w\source.rs",
+                "/source/quoted'file'.rs",
+                r"literal\path.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn selects_the_first_non_comment_rule_even_if_later_rules_are_valid() {
+        assert_eq!(
+            dependency_words("# comment\n\nfirst: left.rs\nsecond: right.rs").unwrap(),
+            ["left.rs"]
+        );
+        assert_eq!(
+            dependency_words("   \nvalid: ok.rs"),
+            Err("Rust dependency information has no dependency rule")
+        );
+    }
+
+    #[test]
+    fn writes_the_complete_sequence_in_file_and_rule_order() {
+        let mut output = Vec::new();
+        let inputs = [
+            Ok("out: first second".into()),
+            Ok("out: second third".into()),
+        ];
+        assert_eq!(
+            write_sources(inputs, &mut output).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(output, b"first\nsecond\nsecond\nthird");
+    }
+
+    #[test]
+    fn a_failed_later_input_leaves_no_partial_output() {
+        let mut output = Vec::new();
+        let inputs = [Ok("out: first".into()), Ok("missing rule".into())];
+        assert_eq!(
+            write_sources(inputs, &mut output).unwrap(),
+            ExitCode::from(2)
+        );
+        assert!(output.is_empty());
+        let inputs = [
+            Ok("out: first".into()),
+            Err(io::ErrorKind::InvalidData.into()),
+        ];
+        assert_eq!(
+            write_sources(inputs, &mut output).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_rule_and_missing_sources_distinctly() {
+        for text in ["", "not a rule", "# comment\n", "output:\tfile"] {
+            assert_eq!(
+                dependency_words(text),
+                Err("Rust dependency information has no dependency rule")
+            );
+        }
+        for text in ["output: ", "output: \t", "output: \\\n"] {
+            assert_eq!(
+                dependency_words(text),
+                Err("Rust dependency information contains no sources")
+            );
+        }
+    }
+}

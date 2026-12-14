@@ -12,12 +12,7 @@ from unittest.mock import Mock, patch
 from sdk_tooling import ffi, macos_framework, rust_tools, windows, xcframework
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
-from sdk_tooling.xcframework import (
-    DEP_INFO_PARSER,
-    MACHO_INSPECTOR,
-    XcframeworkBuilder,
-    dep_info_sources,
-)
+from sdk_tooling.xcframework import MACHO_INSPECTOR, XcframeworkBuilder
 from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
 from tests.filesystem_fixtures import symlink_or_skip
 
@@ -199,11 +194,12 @@ class NativeInputsTests(unittest.TestCase):
         inspector.assert_not_called()
 
     def production_sources(self, builder=None, paths=None):
-        with patch(
-            "sdk_tooling.xcframework.dep_info_sources",
-            return_value=self.production if paths is None else paths,
-        ):
-            return (builder or self.builder)._production_sources("fixture parser digest")
+        inspector = Mock(
+            dependency_sources=Mock(return_value=self.production if paths is None else paths)
+        )
+        return (builder or self.builder)._production_sources(
+            inspector, expected_sha256="fixture inspector digest"
+        )
 
     def test_test_only_rust_edit_does_not_invalidate_production(self):
         before = self.builder.inputs()
@@ -316,7 +312,6 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(probe.call_args.args, (library, env))
 
     def test_framework_inspector_rejects_source_outside_the_build_receipt(self):
-        inspect = Mock()
         library = self.root / "CFixture"
         env = {"RUSTC": "pinned-rustc"}
         policy = {
@@ -324,18 +319,19 @@ class NativeInputsTests(unittest.TestCase):
             "install_name": "@rpath/CFixture.framework/Versions/A/CFixture",
             "expected_exports": {"_fixture_abi_version"},
         }
-        source_digest = self.builder.tool_inputs()[MACHO_INSPECTOR.as_posix()]
         with (
-            patch.object(rust_tools, "macho_inspector", return_value=nullcontext(inspect)),
+            patch.object(rust_tools.subprocess, "run") as run,
             xcframework.framework_inspector(cwd=self.root, env=env) as verify,
         ):
             with self.assertRaisesRegex(
                 ValueError, "inspector source differs from the build receipt"
             ):
                 verify(library, expected_sha256="0" * 64, **policy)
-            inspect.assert_not_called()
-            verify(library, expected_sha256=source_digest, **policy)
-        inspect.assert_called_once_with(library, **policy)
+            with self.assertRaisesRegex(
+                ValueError, "dependency parser differs from its build input"
+            ):
+                list(verify.dependency_sources([], expected_sha256="0" * 64))
+            run.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires Xcode framework tools")
     def test_framework_stage_carries_caller_files_and_native_contract(self):
@@ -389,6 +385,8 @@ class NativeInputsTests(unittest.TestCase):
         macos_framework.verify_signature(framework)
         inspector_source = Path(xcframework.__file__).resolve().parents[1] / MACHO_INSPECTOR
         binary = (framework / "CFixture").resolve()
+        rule = self.write("fixture.d", "fixture: fixture.c\n")
+        tool_digest = self.builder.tool_inputs()[MACHO_INSPECTOR.as_posix()]
         policy = {"minimum_macos": "26.0", "install_name": install_name}
         with (
             patch.object(
@@ -396,6 +394,10 @@ class NativeInputsTests(unittest.TestCase):
             ) as compile,
             rust_tools.macho_inspector(inspector_source.read_bytes()) as inspect,
         ):
+            self.assertEqual(
+                list(inspect.dependency_sources([rule], expected_sha256=tool_digest)),
+                [Path("fixture.c")],
+            )
             inspect(binary, expected_exports={"_fixture_abi_version"}, **policy)
             with self.assertRaisesRegex(ValueError, "Native exports differ"):
                 inspect(binary, expected_exports={"_unexpected"}, **policy)
@@ -500,14 +502,6 @@ class NativeInputsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "escapes"):
             self.builder.inputs()
 
-    def test_dependency_parser_rejects_a_different_snapshot_before_compiling(self):
-        with (
-            patch("sdk_tooling.xcframework.subprocess.run") as run,
-            self.assertRaisesRegex(ValueError, "dependency parser differs from its build input"),
-        ):
-            list(dep_info_sources([], expected_sha256="0" * 64, cwd=self.root, env=os.environ))
-        run.assert_not_called()
-
     def test_native_receipts_track_shared_and_platform_specific_tooling(self):
         tooling = self.root / "tooling"
         package = tooling / "sdk_tooling"
@@ -531,9 +525,6 @@ class NativeInputsTests(unittest.TestCase):
         windows_sources = {"windows.py", "windows_msvc.py", "workspaces.py"}
         for name in expected_shared | windows_sources | {"xcframework.py", "macos_framework.py"}:
             (package / name).write_text(name, encoding="utf-8")
-        parser = tooling / DEP_INFO_PARSER
-        parser.parent.mkdir(parents=True)
-        parser.write_text("parser", encoding="utf-8")
         mac_inspector = tooling / MACHO_INSPECTOR
         mac_inspector.parent.mkdir(parents=True)
         mac_inspector.write_text("Mach-O inspector", encoding="utf-8")
@@ -564,7 +555,6 @@ class NativeInputsTests(unittest.TestCase):
                 | {
                     "xcframework.py",
                     "macos_framework.py",
-                    DEP_INFO_PARSER.as_posix(),
                     MACHO_INSPECTOR.as_posix(),
                 },
             )
@@ -587,7 +577,6 @@ class NativeInputsTests(unittest.TestCase):
             )
             self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
             (package / "xcframework.py").write_text("new framework tool", encoding="utf-8")
-            parser.write_text("new parser", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
             mac_inputs = self.builder.tool_inputs()
@@ -639,19 +628,22 @@ class NativeInputsTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             words = " ".join(str(source).replace(" ", r"\ ") for source in rule)
             path.write_text(f"output: {words}\n")
-        digest = self.builder.tool_inputs()[DEP_INFO_PARSER.as_posix()]
-        self.assertEqual(
-            self.builder._production_sources(digest, os.environ),
-            sorted(self.production),
-        )
+        digest = self.builder.tool_inputs()[MACHO_INSPECTOR.as_posix()]
+        with xcframework.framework_inspector(cwd=self.root) as inspector:
+            self.assertEqual(
+                self.builder._production_sources(inspector, expected_sha256=digest),
+                sorted(self.production),
+            )
 
     @unittest.skipUnless(sys.platform == "darwin", "Native framework producers require macOS")
     def test_dep_info_reports_a_missing_file_as_an_io_error(self):
         missing = self.root / "missing rule.d"
-        digest = self.builder.tool_inputs()[DEP_INFO_PARSER.as_posix()]
-        batch = dep_info_sources([missing], expected_sha256=digest, cwd=self.root, env=os.environ)
-        with self.assertRaises(OSError) as failure:
-            next(batch)
+        digest = self.builder.tool_inputs()[MACHO_INSPECTOR.as_posix()]
+        with (
+            xcframework.framework_inspector(cwd=self.root) as inspector,
+            self.assertRaises(OSError) as failure,
+        ):
+            list(inspector.dependency_sources([missing], expected_sha256=digest))
         self.assertIn(str(missing), str(failure.exception))
 
     def test_local_build_script_keeps_directory_inputs_conservative(self):
@@ -772,7 +764,7 @@ class NativeInputsTests(unittest.TestCase):
             patch(
                 "sdk_tooling.xcframework.compile_darwin_slices", side_effect=cached_build
             ) as cargo,
-            patch("sdk_tooling.xcframework.dep_info_sources", return_value=self.production),
+            patch.object(self.builder, "_production_sources", return_value=self.production),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
             graph = Mock()
@@ -788,19 +780,19 @@ class NativeInputsTests(unittest.TestCase):
         publish.assert_not_called()
         self.assertEqual(artifacts_before, hashes(files(self.root / "Artifacts"), self.root))
 
-    def test_parser_source_change_after_inspection_prevents_publication(self):
+    def test_inspector_source_change_after_inspection_prevents_publication(self):
         self.accept([])
         accepted = hashes(files(self.root / "Artifacts"), self.root)
         before = self.builder.tool_inputs()
-        parser = DEP_INFO_PARSER.as_posix()
-        self.assertIn(parser, before)
-        after = before | {parser: "replacement"}
+        inspector = MACHO_INSPECTOR.as_posix()
+        self.assertIn(inspector, before)
+        after = before | {inspector: "replacement"}
         with (
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
             patch("sdk_tooling.xcframework.run", return_value="rustc 1.99.1 fixture"),
             patch.object(self.builder, "tool_inputs", side_effect=[before, after]),
             patch.object(self.builder, "prepare_dependencies") as dependencies,
-            patch("sdk_tooling.xcframework.dep_info_sources", return_value=self.production),
+            patch.object(self.builder, "_production_sources", return_value=self.production),
             patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=([], {})),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
@@ -840,7 +832,7 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
             patch("sdk_tooling.xcframework.run", return_value="rustc 1.99.1 fixture"),
             patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
-            patch("sdk_tooling.xcframework.dep_info_sources", return_value=self.production),
+            patch.object(self.builder, "_production_sources", return_value=self.production),
             patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=(libraries, units)),
             patch("sdk_tooling.xcframework.abi_probe_architecture", return_value="arm64"),
             patch("sdk_tooling.macos_framework.create_xcframework") as assemble,
@@ -912,7 +904,7 @@ class NativeInputsTests(unittest.TestCase):
                 patch.object(xcframework, "run", return_value="rustc 1.99.1 fixture"),
                 patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
                 patch.object(self.builder, "dependency_provenance", return_value=provenance),
-                patch.object(xcframework, "dep_info_sources", return_value=self.production),
+                patch.object(self.builder, "_production_sources", return_value=self.production),
                 patch.object(
                     xcframework, "compile_darwin_slices", return_value=([], baseline["cargoBuild"])
                 ),

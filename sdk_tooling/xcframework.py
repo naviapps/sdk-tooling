@@ -1,6 +1,5 @@
 """Build and verify independent macOS XCFrameworks for Rust C ABIs."""
 
-import hashlib
 import json
 import os
 import plistlib
@@ -38,54 +37,17 @@ from .manifest import (
 from .native_plan import select_product
 from .registry_sources import RegistryArchiveIndex
 
-DEP_INFO_PARSER = Path("crates/rustc-dep-info/src/main.rs")
 MACHO_INSPECTOR = Path("crates/macos-inspector/src/main.rs")
 
 
 @contextmanager
 def framework_inspector(*, cwd=None, env=None):
-    """Create a shared inspector whose source must match each producer receipt."""
+    """Open the shared inspector for build inputs and staged frameworks."""
     source = Path(__file__).resolve().parents[1] / MACHO_INSPECTOR
     if not source.is_file() or source.resolve() != source:
         raise ValueError("Expected ordinary Mach-O inspector source")
-    data = source.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    with rust_tools.macho_inspector(data, cwd=cwd, env=env) as run:
-
-        def inspect(library, *, expected_sha256, minimum_macos, install_name, expected_exports):
-            if digest != expected_sha256:
-                raise ValueError("Mach-O inspector source differs from the build receipt")
-            run(
-                library,
-                minimum_macos=minimum_macos,
-                install_name=install_name,
-                expected_exports=expected_exports,
-            )
-
-        yield inspect
-
-
-def dep_info_sources(paths, *, expected_sha256, cwd, env):
-    """Read compiler dependency rules using the producer's selected Rust compiler."""
-    parser = Path(__file__).resolve().parents[1] / DEP_INFO_PARSER
-    with tempfile.TemporaryDirectory(prefix="sdk-dep-info-") as temporary:
-        checker = Path(temporary) / "sdk-rustc-dep-info"
-        with rust_tools.compiled_tool(
-            parser,
-            checker,
-            cwd=cwd,
-            env=env,
-            label="The Rust dependency parser",
-            digest=expected_sha256,
-        ):
-            result = subprocess.run([checker, *paths], capture_output=True, timeout=120)
-            if result.returncode == 2:
-                raise ValueError(result.stderr.decode().strip())
-            if result.returncode == 1 and result.stderr and not result.stdout:
-                raise OSError(result.stderr.decode().strip())
-            result.check_returncode()
-        if result.stdout:
-            yield from map(Path, result.stdout.decode().split("\n"))
+    with rust_tools.macho_inspector(source.read_bytes(), cwd=cwd, env=env) as inspector:
+        yield inspector
 
 
 def run(*arguments, env=None, cwd=None):
@@ -182,15 +144,15 @@ class XcframeworkBuilder(FfiProduct):
         root = Path(__file__).resolve().parents[1]
         return tool_input_hashes(
             Path(__file__), Path(rust_tools.__file__), Path(macos_framework.__file__)
-        ) | hashes([root / DEP_INFO_PARSER, root / MACHO_INSPECTOR], root)
+        ) | hashes([root / MACHO_INSPECTOR], root)
 
-    def _production_sources(self, parser_sha256, env=None):
+    def _production_sources(self, inspector, *, expected_sha256):
         selected = set()
         deps = [
             self.target_directory / target / "release" / ("lib" + self.library + ".d")
             for target in self.targets
         ]
-        for path in dep_info_sources(deps, expected_sha256=parser_sha256, cwd=self.root, env=env):
+        for path in inspector.dependency_sources(deps, expected_sha256=expected_sha256):
             path = path.resolve()
             if path.is_relative_to(self.root) and not path.is_relative_to(
                 self.target_directory.resolve()
@@ -413,12 +375,7 @@ class XcframeworkBuilder(FfiProduct):
             digest = receipt["outputs"].get(binary.relative_to(relative_to).as_posix())
             if digest is None:
                 raise ValueError("Native framework library is missing from its receipt")
-            session = (
-                framework_inspector(cwd=self.root, env=env)
-                if inspector is None
-                else nullcontext(inspector)
-            )
-            with session as inspect:
+            with self._inspection_session(inspector, env) as inspect:
                 inspect(
                     binary,
                     expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
@@ -456,8 +413,19 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("Native framework changed during the ABI probe")
 
     def build(self, env=None, *, inspector=None):
-        with build_lock(self.root / ".native-build"):
-            self._build(env, inspector=inspector)
+        if sys.platform != "darwin":
+            raise ValueError("XCFramework generation requires native macOS tools")
+        environment = dict(env or os.environ, MACOSX_DEPLOYMENT_TARGET=self.minimum_macos)
+        with (
+            build_lock(self.root / ".native-build"),
+            self._inspection_session(inspector, environment) as session,
+        ):
+            self._build(environment, inspector=session)
+
+    def _inspection_session(self, inspector, env):
+        if inspector is None:
+            return framework_inspector(cwd=self.root, env=env)
+        return nullcontext(inspector)
 
     def _installed_product(self):
         destination = self.artifact.parent
@@ -472,10 +440,7 @@ class XcframeworkBuilder(FfiProduct):
             paths.append(self.receipt)
         return self.artifact.is_dir(), hashes(paths, self.root)
 
-    def _build(self, env, *, inspector=None):
-        if sys.platform != "darwin":
-            raise ValueError("XCFramework generation requires native macOS tools")
-        env = dict(env or os.environ, MACOSX_DEPLOYMENT_TARGET=self.minimum_macos)
+    def _build(self, env, *, inspector):
         compiler = run("rustc", "--version", "--verbose", env=env)
         if not compiler.startswith("rustc " + self.compiler + " "):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
@@ -502,7 +467,9 @@ class XcframeworkBuilder(FfiProduct):
             target_directory=self.target_directory,
             env=env,
         )
-        production = self._production_sources(tool_inputs[DEP_INFO_PARSER.as_posix()], env)
+        production = self._production_sources(
+            inspector, expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()]
+        )
         source_inputs, script_directories = self._input_snapshot(
             production, build_script_roots=script_roots
         )

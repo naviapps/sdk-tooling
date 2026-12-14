@@ -54,8 +54,9 @@ impl Rules {
     }
 
     fn read(&self, files: &[&Path]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_sdk-rustc-dep-info"))
+        Command::new(env!("CARGO_BIN_EXE_sdk-macos-inspector"))
             .current_dir(&self.0)
+            .arg("--dep-info")
             .args(files)
             .stdin(Stdio::null())
             .output()
