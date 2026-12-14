@@ -116,36 +116,19 @@ runtime checks and downloadable artifacts.
 
 ## SDK checkouts
 
-Follow the SDK's contributor setup. On macOS, select full Xcode and install the
-pinned tools from the SDK checkout:
+Follow the SDK's contributor setup from its checkout. Use full Xcode on macOS
+and fetch locked Cargo dependencies before running offline Rust checks.
 
 ```sh
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 mise trust mise.toml
 mise install
+mise run check
 ```
 
-Adjust `DEVELOPER_DIR` for your installation. Formatting and compilation use the
-same Xcode. For Rust SDKs, follow that SDK's instructions to fetch the locked
-Cargo dependencies before running its offline checks.
-Run `mise run check` for the SDK's default checks. Its contributor guide lists
-standalone consumer checks and focused language test commands.
-The [shared source workflow][shared source workflow] runs the
-same source and consumer checks on GitHub-hosted runners.
-
-SDKs that declare `[native]` use the pinned CLI from `mise.toml` for local
-distribution checks and SDK-owned Python fixtures. A prepared VM can use a
-checksummed source bundle and local Git mirror supplied by its host.
-
-### Tool ownership
-
-| Scope               | Tools and version authority                                                                                                                                                                                                                                 |
-| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Repository checks   | `mise.toml` selects Python, formatters and linters. `uv` runs the pinned CLI.                                                                                                                                                                               |
-| Rust producers      | `rust-toolchain.toml` selects Rust, rustfmt and Clippy. Install only the standard-library targets needed by the job: both Darwin targets for universal frameworks, the appropriate MSVC target for Windows, or the WebAssembly target for browser bindings. |
-| macOS SDKs          | Select full Xcode for Swift, SwiftPM, swift-format, Clang, `xcodebuild` and Mach-O inspection. Use the macOS signing tools for framework checks. Do not install separate copies of these tools through mise.                                                |
-| Native Windows SDKs | Use Python and Rust for the host architecture, Visual Studio C++ tools and the Windows SDK.                                                                                                                                                                 |
-| Optional jobs       | Web bindings and release packaging have separate prerequisites. Windows DLLs are built and exercised on Windows.                                                                                                                                            |
+`mise.toml` pins the CLI and check tools. `rust-toolchain.toml` pins the Rust
+toolchain. Select the targets required by the SDK's distribution plan. Use the
+same Xcode for formatting and compilation. The [shared source workflow] runs
+the SDK's source and consumer checks on GitHub-hosted runners.
 
 ### Windows on Arm
 
@@ -156,36 +139,14 @@ Run the declared Windows plan on its required fixture with
 
 ## SDK repository layout
 
-Keep each language's build conventions and place tests with their owning interface:
+Use the language conventions for Swift targets, Rust package tests and optional
+web bindings. Keep installed consumers in `fixtures/consumers` and live platform
+checks in `fixtures/acceptance`. Declare SDK-specific packaging and verification
+in `[distribution]`.
 
-- `Sources/<Target>` and `Tests/<TargetTests>` contain Swift targets and tests.
-  Document API contracts on the public declarations and link usage guides from the SDK README.
-- `crates/<role>` contains independent Rust packages. Each package owns its
-  `src`, `tests`, `examples` and `benches`; C ABI callers live in the FFI package's
-  `tests/c` directory.
-- Optional `bindings/web` contains the independent browser adapter and its tests.
-- `fixtures/consumers/<language>` contains independent package and public interface
-  consumers. Each consumer selects its inputs explicitly.
-- `fixtures/acceptance/{macos,windows,browser}` contains disposable hosts that
-  exercise real OS or browser behavior.
-- `distribution` contains SDK-specific packaging and verification code and tests
-  for that code. The SDK selects the commands in `[distribution]`.
-- `Artifacts` contains generated native binaries and their build receipts.
-  `ThirdParty` retains Rust runtime notices and any upstream originals that
-  Cargo archives do not carry. The build takes archive-owned notices from the
-  locked Cargo archives.
-- `docs` contains cross-language guides. Reusable build mechanisms stay in this
-  repository, and VM lifecycle and isolation stay in `vm-runner`.
-
-In this repository, `sdk_tooling` is the installed Python package, `crates`
-contains its Rust helpers, and `ci` contains the
-GitHub distribution dispatcher and its source checkout entry point.
-
-Do not add empty directories for unsupported languages or split small modules
-merely to match a larger SDK. Keep generated output such as `.native-build`,
-`Artifacts` and `target` ignored. In particular, a live build lock is generated
-runtime state, not a tracked source file; never unlink an active lock when cleaning
-or changing its tracking status.
+Ignore generated output including `.native-build`, `Artifacts` and `target`.
+Preserve active native build locks during cleanup. `ThirdParty` retains runtime
+notices and originals absent from the locked Cargo archives.
 
 ## Ownership boundaries
 
