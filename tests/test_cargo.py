@@ -1338,14 +1338,23 @@ class RuntimeRetentionTests(unittest.TestCase):
 
     def test_public_source_manifest_validates_version_hashes_revision_and_archive_identity(self):
         manifest = self.source_manifest()
+        expected = manifest["files"].copy()
+        relative = "notices/LICENSE-MIT"
+        (self.source / "notices").mkdir()
+        (self.source / "LICENSE-MIT").rename(self.source / relative)
+        manifest["files"]["LICENSE-MIT"] = expected["LICENSE-MIT"] | {"path": relative}
+        manifest["provenance"]["repository"] = "rust-lang/rust"
+        (self.source / "provenance.json").write_text(json.dumps(manifest))
+
         result = self.retain()
         self.assertEqual(result["provenance"]["kind"], "public-source-manifest")
+        self.assertEqual(result["provenance"]["repository"], runtime_notices.RUST_REPOSITORY)
         self.assertEqual(result["provenance"]["sourceArchiveSHA256"], "b" * 64)
         self.assertEqual(
             result["provenance"]["sourceManifestSHA256"],
             sha((self.source / "provenance.json").read_bytes()),
         )
-        self.assertEqual(result["files"], manifest["files"])
+        self.assertEqual(result["files"], expected)
 
     def test_source_manifest_corrupt_file_fails_without_sdk_writes(self):
         self.source_manifest()
@@ -1400,38 +1409,37 @@ class RuntimeRetentionTests(unittest.TestCase):
         self.assertEqual(self.env, original_env)
         self.assertEqual(self.command.call_count, 2)
 
-    def test_legacy_runtime_provenance_is_explicit_and_original_bytes_are_preserved(self):
+    def test_retained_runtime_provenance_preserves_original_bytes_and_requires_public_origin(self):
         manifest = self.retain()
-        manifest.pop("provenance")
-        manifest["compiler"] = f"release: 1.99.1\ncommit-hash: {self.revision}\n"
         path = self.destination / "provenance.json"
         raw = json.dumps(manifest, indent=4).encode() + b"\r\n"
         path.write_bytes(raw)
 
-        with self.assertRaisesRegex(ValueError, "requires the full Rust release commit"):
-            runtime_notices.read_retained(self.destination, "1.99.1")
-        retained, originals = runtime_notices.read_retained(
-            self.destination, "1.99.1", allow_legacy=True, exact=True
-        )
+        retained, originals = runtime_notices.read_retained(self.destination, "1.99.1", exact=True)
         self.assertEqual(retained, manifest)
         self.assertEqual(originals["provenance.json"], raw)
         self.command.assert_not_called()
 
         self.install_compiler_fixture()
         self.assertEqual(
-            runtime_notices.library_notice(
-                self.root, retained, "1.99.1", env=self.env, allow_legacy=True
-            ),
-            self.files[runtime_notices.LIBRARY_NOTICE],
+            runtime_notices.notice_files(self.root, self.destination, env=self.env, exact=True),
+            self.files | {"provenance.json": raw},
         )
 
-        (self.destination / "unowned").write_text("outside the retained Rust files")
+        self.command.reset_mock()
+        unowned = self.destination / "unowned"
+        unowned.write_text("outside the retained Rust files")
         with self.assertRaisesRegex(ValueError, "unowned path"):
-            runtime_notices.read_retained(self.destination, "1.99.1", allow_legacy=True, exact=True)
-        manifest["compiler"] += "release: 1.99.1\n"
+            runtime_notices.notice_files(self.root, self.destination, env=self.env, exact=True)
+        self.command.assert_not_called()
+        unowned.unlink()
+
+        manifest.pop("provenance")
+        manifest["compiler"] = f"release: 1.99.1\ncommit-hash: {self.revision}\n"
         path.write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(ValueError, "release and commit"):
-            runtime_notices.read_retained(self.destination, "1.99.1", allow_legacy=True)
+        with self.assertRaisesRegex(ValueError, "requires the full Rust release commit"):
+            runtime_notices.notice_files(self.root, self.destination, env=self.env, exact=True)
+        self.command.assert_not_called()
 
     def test_retained_runtime_rejects_repeated_fields_before_compiler_resolution(self):
         self.retain()

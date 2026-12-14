@@ -610,116 +610,12 @@ def _runtime_input(reader, *arguments, **options):
 def runtime_notice_files(root: Path, env: dict, *, notice_directory="ThirdParty"):
     """Read verified runtime notice bytes for their logical paths in an artifact."""
     root = Path(root).resolve()
-    pinned = _runtime_input(runtime_notices.rust_pin, root)
-    destination = _runtime_destination(root, notice_directory)
-    manifest, files = _runtime_input(runtime_notices.read_retained, destination, pinned)
-    data = _runtime_input(
-        runtime_notices.library_notice, root, manifest, pinned, env=_offline_environment(env)
+    return _runtime_input(
+        runtime_notices.notice_files,
+        root,
+        _runtime_destination(root, notice_directory),
+        env=_offline_environment(env),
     )
-    return files | {runtime_notices.LIBRARY_NOTICE: data}
-
-
-def _runtime_source(source, pinned):
-    """Read one explicitly selected public source, never another SDK's copy."""
-    base = Path(source)
-    if base.name.lower() == "rust" and base.parent.name.lower() == "thirdparty":
-        raise RuntimeError("Another SDK's retained Rust notices are not an upstream source")
-    if base.is_symlink() or not base.is_dir():
-        raise RuntimeError("Explicit Rust notice source must be a real directory")
-    manifest_path = base / "provenance.json"
-    if manifest_path.exists() or manifest_path.is_symlink():
-        raw = _read(manifest_path)
-        manifest = json.loads(raw, object_pairs_hook=_distinct_fields)
-        origin = manifest.get("provenance", {})
-        if manifest.get("version") != pinned:
-            raise RuntimeError("Explicit Rust notice source version differs from the SDK pin")
-        if (
-            origin.get("repository")
-            not in (
-                "rust-lang/rust",
-                runtime_notices.RUST_REPOSITORY,
-                "https://github.com/rust-lang/rust.git",
-            )
-            or not re.fullmatch(r"[a-f0-9]{40}", origin.get("revision", ""))
-            or set(manifest.get("files", {})) != set(runtime_notices.RUNTIME_NOTICES)
-        ):
-            raise RuntimeError(
-                "Explicit Rust notice source lacks public Rust revision/hash provenance"
-            )
-        proof = {
-            "kind": "public-source-manifest",
-            "repository": runtime_notices.RUST_REPOSITORY,
-            "revision": origin["revision"],
-            "sourceManifestSHA256": _hash(raw),
-        }
-        if "sourceArchiveURL" in origin or "sourceArchiveSHA256" in origin:
-            url = urlsplit(origin.get("sourceArchiveURL", ""))
-            checksum = origin.get("sourceArchiveSHA256", "")
-            if (
-                url.scheme != "https"
-                or url.netloc != "static.rust-lang.org"
-                or url.query
-                or url.fragment
-                or not url.path.startswith("/dist/")
-                or pinned not in url.path
-                or not _SHA256.fullmatch(checksum)
-            ):
-                raise RuntimeError(
-                    "Explicit Rust archive provenance differs from the pinned public source"
-                )
-            proof.update(sourceArchiveURL=origin["sourceArchiveURL"], sourceArchiveSHA256=checksum)
-        files = {}
-        for name in runtime_notices.RUNTIME_NOTICES:
-            record = manifest["files"][name]
-            relative = _relative(record.get("path", name)).as_posix()
-            path = base / relative
-            # Resolve directory links too; even an explicit manifest cannot
-            # borrow notice bytes from outside its selected source tree.
-            if not path.resolve().is_relative_to(base.resolve()):
-                raise RuntimeError("Rust source notice path escapes its selected tree")
-            data = _read(path)
-            if not data or record.get("bytes") != len(data) or record.get("sha256") != _hash(data):
-                raise RuntimeError("Rust source notice differs from its explicit provenance")
-            files[name] = data
-        return files, proof
-
-    # Public Rust release source/distribution trees carry their own version
-    # and full commit stamp. No Git checkout operation or network is needed.
-    stamp = base / "version" if (base / "version").exists() else base / "src/version"
-    stamp_bytes = _read(stamp)
-    version = stamp_bytes.decode().strip().split()
-    if not version or version[0] != pinned:
-        raise RuntimeError("Explicit Rust source tree version differs from the SDK pin")
-    revision = _read(base / "git-commit-hash").decode().strip()
-    if not re.fullmatch(r"[a-f0-9]{40}", revision):
-        raise RuntimeError("Rust source tree requires its full release commit stamp")
-    proof = {
-        "kind": "public-release-tree",
-        "repository": runtime_notices.RUST_REPOSITORY,
-        "revision": revision,
-        "versionFile": stamp.relative_to(base).as_posix(),
-        "versionFileSHA256": _hash(stamp_bytes),
-    }
-    docs = base / "share/doc/rust"
-
-    files, paths = {}, {}
-    for name in runtime_notices.RUNTIME_NOTICES:
-        path = base / name if (base / name).exists() else docs / name
-        if not path.is_file():
-            raise RuntimeError(
-                "Pinned Rust notice source is incomplete ("
-                + name
-                + "); supply a complete verified public source"
-            )
-        if not path.resolve().is_relative_to(base.resolve()):
-            raise RuntimeError("Rust source notice path escapes its selected tree")
-        data = _read(path)
-        if not data:
-            raise RuntimeError("Pinned Rust source contains an empty notice: " + name)
-        files[name] = data
-        paths[name] = path.relative_to(base).as_posix()
-    proof["sourceFiles"] = paths
-    return files, proof
 
 
 def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directory="ThirdParty"):
@@ -754,10 +650,9 @@ def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directo
             return retained
     if supplied is None:
         raise RuntimeError("Supply a verified public Rust notice source for initial retention")
-    files, proof = _runtime_source(supplied, pinned)
-    records = {name: runtime_notices.notice_record(data) for name, data in files.items()}
+    manifest, files = _runtime_input(runtime_notices.source_manifest, supplied, pinned)
     if retained is not None:
-        if records != retained["files"]:
+        if manifest["files"] != retained["files"]:
             raise RuntimeError(
                 "Explicit Rust source differs from already retained notice hashes; no upgrade performed"
             )
@@ -773,13 +668,6 @@ def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directo
             raise RuntimeError(
                 "Existing Rust notice differs from selected pinned source; preserving originals"
             )
-    manifest = {
-        "schemaVersion": 1,
-        "component": "Rust runtime and standard library",
-        "version": pinned,
-        "provenance": proof,
-        "files": records,
-    }
     third_party = destination.parent
     third_party.mkdir(parents=True, exist_ok=True)
     created_directory = not destination.exists()

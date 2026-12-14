@@ -1,4 +1,4 @@
-"""Read the Rust runtime notice originals and the selected compiler's library notice."""
+"""Verify Rust runtime notices from public sources and the selected compiler."""
 
 import hashlib
 import json
@@ -7,7 +7,8 @@ import re
 import stat
 import subprocess
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 LIBRARY_NOTICE = "COPYRIGHT-library.html"
 ORIGINALS = ("LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT")
@@ -35,7 +36,7 @@ def _read_file(path, limit):
         )
         if not stat.S_ISREG(metadata.st_mode) or reparse_point:
             raise ValueError("Source or notice must be a regular file")
-        if metadata.st_size > limit:
+        if limit is not None and metadata.st_size > limit:
             raise ValueError("Source or notice exceeds its size limit")
         data = stream.read(metadata.st_size + 1)
         if len(data) != metadata.st_size:
@@ -96,6 +97,135 @@ def _verify_directory(directory):
         raise ValueError("Rust notice directory must be an ordinary directory")
 
 
+def _source_file(directory, name, *, limit=None):
+    if not isinstance(name, str):
+        raise ValueError("Unsafe relative source or notice path")
+    relative = PurePosixPath(name)
+    if (
+        not relative.parts
+        or relative.is_absolute()
+        or "\\" in name
+        or any(part == ".." or ":" in part for part in relative.parts)
+    ):
+        raise ValueError("Unsafe relative source or notice path")
+    path = directory.joinpath(*relative.parts)
+    if not path.resolve().is_relative_to(directory):
+        raise ValueError("Rust source notice path escapes its selected tree")
+    return _read_file(path, limit)
+
+
+def _public_manifest(directory, pinned):
+    raw = _source_file(directory, "provenance.json", limit=_MAXIMUM_METADATA_BYTES)
+    manifest = json.loads(raw, object_pairs_hook=_distinct_fields)
+    if not isinstance(manifest, dict) or manifest.get("version") != pinned:
+        raise ValueError("Explicit Rust notice source version differs from the SDK pin")
+    origin = manifest.get("provenance")
+    records = manifest.get("files")
+    if (
+        not isinstance(origin, dict)
+        or origin.get("repository")
+        not in ("rust-lang/rust", RUST_REPOSITORY, RUST_REPOSITORY + ".git")
+        or not isinstance(origin.get("revision"), str)
+        or not _REVISION.fullmatch(origin["revision"])
+        or not isinstance(records, dict)
+        or records.keys() != set(RUNTIME_NOTICES)
+    ):
+        raise ValueError("Explicit Rust notice source lacks public Rust revision/hash provenance")
+    proof = {
+        "kind": "public-source-manifest",
+        "repository": RUST_REPOSITORY,
+        "revision": origin["revision"],
+        "sourceManifestSHA256": notice_record(raw)["sha256"],
+    }
+    if "sourceArchiveURL" in origin or "sourceArchiveSHA256" in origin:
+        archive = origin.get("sourceArchiveURL")
+        checksum = origin.get("sourceArchiveSHA256")
+        url = urlsplit(archive) if isinstance(archive, str) else None
+        if (
+            url is None
+            or url.scheme != "https"
+            or url.netloc != "static.rust-lang.org"
+            or url.query
+            or url.fragment
+            or not url.path.startswith("/dist/")
+            or pinned not in url.path
+            or not isinstance(checksum, str)
+            or not _SHA256.fullmatch(checksum)
+        ):
+            raise ValueError(
+                "Explicit Rust archive provenance differs from the pinned public source"
+            )
+        proof.update(sourceArchiveURL=archive, sourceArchiveSHA256=checksum)
+    files = {}
+    for name, record in records.items():
+        if not isinstance(record, dict):
+            raise ValueError("Rust source notice differs from its explicit provenance")
+        data = _source_file(directory, record.get("path", name))
+        if (
+            not data
+            or record.get("bytes") != len(data)
+            or record.get("sha256") != notice_record(data)["sha256"]
+        ):
+            raise ValueError("Rust source notice differs from its explicit provenance")
+        files[name] = data
+    return files, proof
+
+
+def _release_tree(directory, pinned):
+    stamp = "version" if (directory / "version").exists() else "src/version"
+    stamp_bytes = _source_file(directory, stamp, limit=_MAXIMUM_METADATA_BYTES)
+    version = stamp_bytes.decode().strip().split()
+    if not version or version[0] != pinned:
+        raise ValueError("Explicit Rust source tree version differs from the SDK pin")
+    revision = (
+        _source_file(directory, "git-commit-hash", limit=_MAXIMUM_METADATA_BYTES).decode().strip()
+    )
+    if not _REVISION.fullmatch(revision):
+        raise ValueError("Rust source tree requires its full release commit stamp")
+    files, paths = {}, {}
+    for name in RUNTIME_NOTICES:
+        relative = name if (directory / name).exists() else f"share/doc/rust/{name}"
+        if not (directory / relative).is_file():
+            raise ValueError(
+                f"Pinned Rust notice source is incomplete ({name}); supply a complete verified public source"
+            )
+        data = _source_file(directory, relative)
+        if not data:
+            raise ValueError("Pinned Rust source contains an empty notice: " + name)
+        files[name] = data
+        paths[name] = relative
+    return files, {
+        "kind": "public-release-tree",
+        "repository": RUST_REPOSITORY,
+        "revision": revision,
+        "versionFile": stamp,
+        "versionFileSHA256": notice_record(stamp_bytes)["sha256"],
+        "sourceFiles": paths,
+    }
+
+
+def source_manifest(source, version):
+    """Verify an explicit Rust source and return its retained manifest and notice bytes."""
+    directory = Path(source)
+    if directory.name.lower() == "rust" and directory.parent.name.lower() == "thirdparty":
+        raise ValueError("Another SDK's retained Rust notices are not an upstream source")
+    _verify_directory(directory)
+    directory = directory.resolve(strict=True)
+    manifest = directory / "provenance.json"
+    files, proof = (
+        _public_manifest(directory, version)
+        if manifest.exists() or manifest.is_symlink()
+        else _release_tree(directory, version)
+    )
+    return {
+        "schemaVersion": 1,
+        "component": "Rust runtime and standard library",
+        "version": version,
+        "provenance": proof,
+        "files": {name: notice_record(data) for name, data in files.items()},
+    }, files
+
+
 def read_files(directory, manifest, names):
     """Read original files beneath a selected notice directory."""
     directory = Path(directory)
@@ -123,7 +253,7 @@ def _compiler_report_revision(report, version):
     return revisions[0]
 
 
-def _retained_revision(manifest, version, *, allow_legacy):
+def _retained_revision(manifest, version):
     actual = manifest.get("version") if isinstance(manifest, dict) else None
     if not _version(actual) or (version is not None and actual != version):
         raise ValueError("Retained Rust runtime provenance differs from the pinned compiler")
@@ -136,12 +266,10 @@ def _retained_revision(manifest, version, *, allow_legacy):
             and _REVISION.fullmatch(revision)
         ):
             return revision
-    if allow_legacy and "provenance" not in manifest and isinstance(manifest.get("compiler"), str):
-        return _compiler_report_revision(manifest["compiler"], actual)
     raise ValueError("Retained Rust runtime provenance requires the full Rust release commit")
 
 
-def read_retained(directory, version=None, *, allow_legacy=False, exact=False):
+def read_retained(directory, version=None, *, exact=False):
     """Verify retained originals and return the unmodified provenance bytes without rustc."""
     directory = Path(directory)
     manifest_path = directory / "provenance.json"
@@ -153,7 +281,7 @@ def read_retained(directory, version=None, *, allow_legacy=False, exact=False):
         )
     raw = _read_file(manifest_path, _MAXIMUM_METADATA_BYTES)
     manifest = json.loads(raw, object_pairs_hook=_distinct_fields)
-    _retained_revision(manifest, version, allow_legacy=allow_legacy)
+    _retained_revision(manifest, version)
     files = read_files(directory, manifest, ORIGINALS)
     files["provenance.json"] = raw
     if exact and {path.name for path in directory.iterdir()} != files.keys():
@@ -181,9 +309,9 @@ def compiler_revision(root, version, *, env=None, compiler=None):
     return _compiler_report_revision(report, version)
 
 
-def library_notice(root, manifest, version, *, env=None, compiler=None, allow_legacy=False):
+def library_notice(root, manifest, version, *, env=None, compiler=None):
     """Read the exact standard-library notice installed by the selected rustc."""
-    expected = _retained_revision(manifest, version, allow_legacy=allow_legacy)
+    expected = _retained_revision(manifest, version)
     recorded = _file_records(manifest)[LIBRARY_NOTICE]
     if compiler_revision(root, version, env=env, compiler=compiler) != expected:
         raise ValueError("Rust compiler differs from the retained notice release and commit")
@@ -198,3 +326,12 @@ def library_notice(root, manifest, version, *, env=None, compiler=None, allow_le
     if resolved != notice:
         raise ValueError("Rust compiler library notice contains a symlink")
     return verified_notice(_read_file(notice, recorded["bytes"]), manifest, LIBRARY_NOTICE)
+
+
+def notice_files(root, directory, *, env=None, compiler=None, exact=False):
+    """Return retained originals and the verified installed standard-library notice."""
+    version = rust_pin(root)
+    manifest, files = read_retained(directory, version, exact=exact)
+    return files | {
+        LIBRARY_NOTICE: library_notice(root, manifest, version, env=env, compiler=compiler)
+    }

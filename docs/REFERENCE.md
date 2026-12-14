@@ -558,8 +558,12 @@ this file in a minimal toolchain. Artifact verification uses the receipt without
 running the compiler or downloading Rust source.
 
 Consumers with their own packaging workflow can reuse the standalone
-`sdk_tooling/runtime_notices.py` module at a pinned revision. Its retained-only
-check preserves the original provenance bytes and needs no compiler.
+`sdk_tooling/runtime_notices.py` module at a pinned revision. Use
+`source_manifest` to validate an explicit source and prepare its retention
+manifest. The consumer owns publication and can check the returned revision
+against its selected compiler before installing it. `notice_files` reads
+the retained originals and exact compiler HTML. `read_retained` verifies the
+retained files without a compiler and preserves the original provenance bytes.
 
 ### Windows builds and inspection
 
