@@ -72,8 +72,16 @@ def abi_probe_architecture():
     return architecture
 
 
-def _framework_modes(bundle):
-    return {name: mode for _, name, mode, _ in macos_framework.framework_members(bundle)}
+def _framework_placement(bundle):
+    bundle = Path(bundle).absolute()
+    placement = {}
+    for path, name, _, _ in macos_framework.framework_members(bundle):
+        info = path.lstat()
+        # Renaming the bundle can change its own ctime. Descendant ctime also
+        # catches extended-attribute changes that byte digests cannot see.
+        change_time = None if path == bundle else info.st_ctime_ns
+        placement[name] = (info.st_dev, info.st_ino, info.st_mode, change_time)
+    return placement
 
 
 class XcframeworkBuilder(FfiProduct):
@@ -324,7 +332,7 @@ class XcframeworkBuilder(FfiProduct):
         receipt = json.loads(self.receipt.read_text())
         self._verify_receipt(receipt, env=env, inspect_native=inspect_native)
 
-    def _verify_receipt(self, receipt, *, env=None, inspect_native):
+    def _verify_receipt(self, receipt, *, env=None, inspect_native, placement=None):
         env = env or os.environ.copy()
         if macos_framework.framework_receipt_configuration(receipt) != self.configuration:
             raise ValueError("Native build contract changed; rebuild with the pinned tooling")
@@ -357,6 +365,8 @@ class XcframeworkBuilder(FfiProduct):
         self._verify_framework(
             self.artifact, receipt, relative_to=self.root, env=env, inspect_native=inspect_native
         )
+        if placement is not None and _framework_placement(self.artifact) != placement:
+            raise ValueError("Installed framework file identity changed")
         print(
             "Native artifact matches production sources, toolchain, ABI and retained notices: "
             + self.module
@@ -509,7 +519,7 @@ class XcframeworkBuilder(FfiProduct):
                 raise ValueError(
                     "Third-party notices changed during build; staged output was not installed"
                 )
-            modes = _framework_modes(output)
+            placement = _framework_placement(output)
             self._verify_framework(output, record, relative_to=work, env=env, inspect_native=True)
             if (
                 self.dependency_provenance(env, targets=self.targets) != dependencies
@@ -524,13 +534,9 @@ class XcframeworkBuilder(FfiProduct):
                 )
 
             def verify_installation():
-                if (
-                    self.receipt.is_symlink()
-                    or json.loads(self.receipt.read_bytes()) != record
-                    or _framework_modes(self.artifact) != modes
-                ):
-                    raise ValueError("Installed framework receipt or permissions changed")
-                self._verify_receipt(record, env=env, inspect_native=False)
+                if self.receipt.is_symlink() or json.loads(self.receipt.read_bytes()) != record:
+                    raise ValueError("Installed framework receipt changed")
+                self._verify_receipt(record, env=env, inspect_native=False, placement=placement)
 
             if destination.exists():
                 publish_framework(output, receipt, destination, verify_installation)

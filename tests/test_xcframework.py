@@ -845,7 +845,9 @@ class NativeInputsTests(unittest.TestCase):
         notices = Mock(registry_notices=lambda **_: {})
         stages = [("symbols", "Native exports differ")]
         if os.name != "nt":
-            stages.append(("permissions", "Installed framework receipt or permissions changed"))
+            stages.append(("permissions", "Installed framework file identity changed"))
+        if sys.platform == "darwin":
+            stages.append(("FinderInfo", "Installed framework file identity changed"))
 
         def assemble(output, *args, **kwargs):
             framework = output / framework_path
@@ -857,13 +859,6 @@ class NativeInputsTests(unittest.TestCase):
             library.write_bytes(b"packaged binary")
             library.chmod(0o755)
 
-        def change_permissions(bundle, receipt, destination, verify):
-            def verify_changed_mode():
-                (destination / bundle.name / framework_path / "CFixture").chmod(0o644)
-                verify()
-
-            publish_framework(bundle, receipt, destination, verify_changed_mode)
-
         publish_framework = xcframework.publish_framework
         for failure, message in stages:
 
@@ -872,6 +867,21 @@ class NativeInputsTests(unittest.TestCase):
                 self.assertEqual(library.read_bytes(), b"packaged binary")
                 if failure == "symbols":
                     raise ValueError("Native exports differ")
+
+            def change_placed_library(bundle, receipt, destination, verify):
+                def verify_changed_library():
+                    library = destination / bundle.name / framework_path / "CFixture"
+                    if failure == "permissions":
+                        library.chmod(0o644)
+                    else:
+                        finder_info = (b"TEXTttxt" + bytes(24)).hex()
+                        subprocess.run(
+                            ["xattr", "-wx", "com.apple.FinderInfo", finder_info, library],
+                            check=True,
+                        )
+                    verify()
+
+                publish_framework(bundle, receipt, destination, verify_changed_library)
 
             with (
                 self.subTest(failure=failure),
@@ -892,7 +902,7 @@ class NativeInputsTests(unittest.TestCase):
                 ) as symbols,
                 patch.object(self.builder, "probe_abi") as probe,
                 patch.object(
-                    xcframework, "publish_framework", side_effect=change_permissions
+                    xcframework, "publish_framework", side_effect=change_placed_library
                 ) as publish,
                 self.assertRaisesRegex(ValueError, message),
             ):
