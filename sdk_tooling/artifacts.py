@@ -159,7 +159,7 @@ def publish(stage, destination, verify):
     rejected = stage.parent / "rejected-artifacts"
     if rejected.exists() or rejected.is_symlink():
         raise FileExistsError("Artifact publication staging is already occupied")
-    _publish(((stage, destination),), verify, rejected={destination: rejected})
+    _publish(((stage, destination),), verify, rejected_directory=rejected)
 
 
 def publish_framework(framework, receipt, destination, verify):
@@ -187,26 +187,13 @@ def publish_framework(framework, receipt, destination, verify):
     _publish(
         ((framework, bundle_target), (receipt, receipt_target)),
         verify,
-        rejected={bundle_target: framework},
+        rejected_directory=framework,
     )
 
 
-def publish_files(staged, verify):
-    """Replace owned artifact files under the caller's publisher lock."""
-    for source, target in staged:
-        if (
-            source.is_symlink()
-            or not source.is_file()
-            or target.is_symlink()
-            or (target.exists() and not target.is_file())
-        ):
-            raise ValueError("Package publication requires ordinary package/receipt files")
-    _publish(staged, verify)
-
-
-def _publish(staged, verify, *, rejected=None):
-    rejected = rejected or {}
-    replacing_tree = bool(rejected) and len(staged) == 1
+def _publish(staged, verify, *, rejected_directory):
+    # The first member is the directory, followed by the receipt when installing a product.
+    replacing_tree = len(staged) == 1
     destination = staged[0][1]
     previous = [target for _, target in staged if target.exists()]
     # The caller disposes of its staging directory even when rollback raises.
@@ -229,19 +216,18 @@ def _publish(staged, verify, *, rejected=None):
         try:
             for source, target in staged:
                 # A directory rename cannot overwrite a populated candidate.
-                if target in rejected and not source.exists() and target.exists():
-                    os.replace(target, rejected[target])
+                if target == destination and not source.exists() and target.exists():
+                    os.replace(target, rejected_directory)
                 if (backup := backups.get(target)) is not None:
                     if backup.exists():
                         os.replace(backup, target)
-                elif target not in rejected and not source.exists():
+                elif target != destination and not source.exists():
                     target.unlink(missing_ok=True)
         except BaseException as rollback_error:
             retained = next((backup for backup in backups.values() if backup.exists()), None)
             if retained is not None:
-                kind = "artifacts" if rejected else "package files"
                 location = retained if replacing_tree else recovery
-                rollback_error.add_note(f"Previous {kind} retained at {location}")
+                rollback_error.add_note(f"Previous artifacts retained at {location}")
             raise
         if recovery is not None:
             recovery.rmdir()
