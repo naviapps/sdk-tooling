@@ -15,6 +15,7 @@ from .ffi import NOTICE_TARGETS
 from .git_context import checkout_status
 from .manifest import read_section
 from .native_plan import ffi_product, sdk_relative_path
+from .registry_sources import RegistryArchiveIndex
 from .workspaces import temporary_workspace
 
 TARGET = windows.MSVC_TARGETS["x64"]
@@ -280,6 +281,7 @@ def accept_x64(
         "output_root": root / ".native-build/windows" / product if product is not None else None,
         "source_inputs": source_inputs,
         "inspect": inspect,
+        "archive_index": RegistryArchiveIndex(),
     }
     built = windows.build_library(
         native, env, tools, "x64", native_host=host, stage_extra=stage_extra, **artifact_options

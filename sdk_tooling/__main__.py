@@ -8,11 +8,13 @@ from pathlib import Path
 
 def _xcframework(args, *, root):
     from .c_headers import prepare_generated
+    from .registry_sources import RegistryArchiveIndex
     from .xcframework import framework_inspector, xcframework, xcframeworks
 
     root = args.root or root
     prepare_generated(root, product=args.product, verify=args.verify)
     products = [xcframework(root, args.product)] if args.product else xcframeworks(root).values()
+    archive_index = RegistryArchiveIndex()
     with framework_inspector(cwd=root) as inspector:
         for product in products:
             if args.verify:
@@ -37,7 +39,7 @@ def _xcframework(args, *, root):
                     print(f"Rebuilding {product.module}: {error}", file=sys.stderr)
                 else:
                     continue
-            product.build(inspector=inspector)
+            product.build(inspector=inspector, archive_index=archive_index)
     return 0
 
 

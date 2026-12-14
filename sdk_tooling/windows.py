@@ -190,10 +190,12 @@ def verify_artifact(
     source_inputs=None,
     inspect=None,
     environment=None,
+    archive_index=None,
 ):
     """Verify retained bytes, source/tool policy and optional PE/dependency contracts.
 
     SDKs may select one output root per library and provide stricter inspection.
+    Reusing an archive index still verifies the current registry and source bytes.
     This never executes a DLL or claims runtime acceptance.
     """
     destination, _ = _output(builder, architecture, output_root)
@@ -206,6 +208,7 @@ def verify_artifact(
         source_inputs=source_inputs,
         inspect=inspect,
         environment=environment,
+        archive_index=archive_index,
     )
     return destination, receipt
 
@@ -309,6 +312,7 @@ def build_library(
     source_inputs=None,
     inspect=None,
     stage_extra=None,
+    archive_index=None,
 ):
     """Build/stage/publish one library under a checkout-wide lock.
 
@@ -370,7 +374,8 @@ def build_library(
         if native_host is not None:
             toolchain.update(host=compiler_host, target=target)
         inputs = inputs_for()
-        archive_index = RegistryArchiveIndex()
+        if archive_index is None:
+            archive_index = RegistryArchiveIndex()
         graph, notice_graph = builder.prepare_dependencies(
             env, targets=[target], windows_target=target, archive_index=archive_index
         )

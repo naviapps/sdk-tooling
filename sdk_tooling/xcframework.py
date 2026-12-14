@@ -412,15 +412,17 @@ class XcframeworkBuilder(FfiProduct):
         if file_sha256(library) != expected_sha256:
             raise ValueError("Native framework changed during the ABI probe")
 
-    def build(self, env=None, *, inspector=None):
+    def build(self, env=None, *, inspector=None, archive_index=None):
         if sys.platform != "darwin":
             raise ValueError("XCFramework generation requires native macOS tools")
         environment = dict(env or os.environ, MACOSX_DEPLOYMENT_TARGET=self.minimum_macos)
+        if archive_index is None:
+            archive_index = RegistryArchiveIndex()
         with (
             build_lock(self.root / ".native-build"),
             self._inspection_session(inspector, environment) as session,
         ):
-            self._build(environment, inspector=session)
+            self._build(environment, inspector=session, archive_index=archive_index)
 
     def _inspection_session(self, inspector, env):
         if inspector is None:
@@ -440,13 +442,12 @@ class XcframeworkBuilder(FfiProduct):
             paths.append(self.receipt)
         return self.artifact.is_dir(), hashes(paths, self.root)
 
-    def _build(self, env, *, inspector):
+    def _build(self, env, *, inspector, archive_index):
         compiler = run("rustc", "--version", "--verbose", env=env)
         if not compiler.startswith("rustc " + self.compiler + " "):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
         tool_inputs = self.tool_inputs()
         before = self.build_sources()
-        archive_index = RegistryArchiveIndex()
         graph, notice_graph = self.prepare_dependencies(
             env, targets=self.targets, archive_index=archive_index
         )

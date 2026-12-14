@@ -692,6 +692,10 @@ class WindowsPublicationTests(unittest.TestCase):
                 _, receipt = verify_artifact(builder, output_root=parent, environment={})
                 self.assertFalse(receipt["windowsRuntimeTested"])
                 self.assertNotIn("archive_index", builder.dependency_provenance.call_args.kwargs)
+                verify_artifact(builder, output_root=parent, environment={}, archive_index=index)
+                self.assertIs(
+                    builder.dependency_provenance.call_args.kwargs["archive_index"], index
+                )
             self.assertIsNot(*indices)
             builder.dependency_provenance = lambda env, targets: {"source": "changed"}
             with self.assertRaisesRegex(ValueError, "dependency source"):

@@ -6,9 +6,10 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import DEFAULT, call, patch
+from unittest.mock import ANY, DEFAULT, call, patch
 
 from sdk_tooling import artifacts, windows_delivery
+from sdk_tooling.registry_sources import RegistryArchiveIndex
 
 
 class WindowsDeliveryTests(unittest.TestCase):
@@ -340,6 +341,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             source_inputs=None,
             inspect=None,
             stage_extra=None,
+            archive_index=ANY,
         )
         self.assertEqual(self.command.call_args_list[2].kwargs["env"], self.env)
         candidate = self.compile_c.call_args.kwargs["cwd"]
@@ -409,6 +411,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         def stage_extra(stage, _notices):
             (stage / "include").mkdir()
 
+        indices = []
         for product in ("recognition", "rendering"):
             with self.subTest(product=product):
                 self.windows["verify_artifact"].reset_mock()
@@ -423,10 +426,14 @@ class WindowsAcceptanceTests(unittest.TestCase):
 
                 self.assertEqual(self.product.call_args, call(self.root, product))
                 self.assertEqual(self.headers.call_args, call(self.root, env=self.env))
+                index = self.windows["build_library"].call_args.kwargs["archive_index"]
+                self.assertIsInstance(index, RegistryArchiveIndex)
+                indices.append(index)
                 options = {
                     "output_root": self.root / ".native-build/windows" / product,
                     "source_inputs": source_inputs,
                     "inspect": inspect,
+                    "archive_index": index,
                 }
                 self.assertEqual(
                     self.windows["build_library"].call_args,
@@ -447,6 +454,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 exported = self.evidence / "sdk-windows" / product / windows_delivery.RID
                 self.assertEqual((exported / self.dll.name).read_bytes(), self.dll.read_bytes())
                 self.assertTrue((self.evidence / receipt_name).is_file())
+        self.assertIsNot(*indices)
 
     def test_build_only_skips_the_runtime_gate_and_evidence(self):
         del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]

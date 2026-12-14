@@ -5,10 +5,11 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sdk_tooling import c_abi, c_headers
 from sdk_tooling.__main__ import main
+from sdk_tooling.registry_sources import RegistryArchiveIndex
 from sdk_tooling.xcframework import xcframework
 
 
@@ -240,6 +241,15 @@ class CHeaderTests(unittest.TestCase):
             product.receipt.symlink_to(self.root / "outside.json")
             with self.assertRaisesRegex(ValueError, "ordinary local paths"):
                 main(command)
+
+    def test_xcframework_builds_share_one_archive_index(self):
+        products = {"alpha": Mock(), "beta": Mock()}
+        with patch("sdk_tooling.xcframework.xcframeworks", return_value=products):
+            self.assertEqual(main(["xcframework"]), 0)
+
+        options = products["alpha"].build.call_args.kwargs
+        self.assertIsInstance(options["archive_index"], RegistryArchiveIndex)
+        products["beta"].build.assert_called_once_with(**options)
 
     def test_late_generator_failure_preserves_all_existing_outputs(self):
         self.write("crates/ffi/cbindgen.toml", b'language = "C"\n[parse]\nparse_deps = true\n')
