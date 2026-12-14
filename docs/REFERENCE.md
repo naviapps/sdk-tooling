@@ -650,11 +650,8 @@ Custom x64 drivers can use `windows_delivery.locked_fetch_args` to select locked
 dependencies, `stage_verified_library` to stage the DLL and MSVC import library,
 and `export_native` to copy the verified inventory to an evidence directory.
 
-When an SDK builds a native package for a pinned dependency, pass the trusted
-HTTPS repository URL and full lowercase Git commit SHA from the dependency's
-build configuration to `adapters.pinned_tooling(checkout, repository_url=url, revision=sha)`.
-The helper creates a new checkout and loads its modules in a separate Python
-package. Use the same revision to verify the receipt on each build host.
+Run the [isolated CLI at the producer revision](../README.md#use-a-pinned-revision)
+declared in the SDK's `sdk-tooling.toml` on each build host.
 
 Windows receipts use schema 2; macOS framework receipts use schema 3.
 

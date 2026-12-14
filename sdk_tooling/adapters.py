@@ -5,14 +5,11 @@ import re
 import subprocess
 import sys
 import tomllib
-from functools import partial
 from importlib import import_module
-from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from uuid import uuid4
 
 from .artifacts import hashes
-from .git_context import repository_environment, source_url
+from .git_context import repository_environment
 from .manifest import MANIFEST
 from .quality_core import EXCLUDED
 
@@ -73,13 +70,9 @@ def tooling_command(*arguments, root=None):
 
 
 def load(name):
-    return _load("sdk_tooling", name)
-
-
-def _load(package, name):
     if not re.fullmatch(r"[a-z_]+(?:\.[a-z_]+)*", name):
         raise ValueError("Invalid SDK Tooling module")
-    return import_module(f"{package}.{name}")
+    return import_module(f"sdk_tooling.{name}")
 
 
 def mise_configuration(root):
@@ -89,34 +82,6 @@ def mise_configuration(root):
     if path.resolve() != path or not path.is_file():
         raise ValueError("Expected an ordinary mise.toml at the SDK root")
     return tomllib.loads(path.read_text(encoding="utf-8"))
-
-
-def pinned_tooling(checkout, *, repository_url, revision):
-    """Load build modules from a trusted repository at an exact Git commit."""
-    source_url(repository_url)
-    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
-        raise ValueError("Select the full lowercase Git commit SHA for SDK Tooling")
-
-    checkout = Path(checkout)
-    checkout.mkdir()
-    git(None, "init", "--quiet", checkout)
-    git(checkout, "config", "core.autocrlf", "false")
-    git(checkout, "config", "core.longpaths", "true")
-    git(checkout, "fetch", "--quiet", "--depth=1", "--no-tags", repository_url, revision)
-    git(checkout, "checkout", "--quiet", "--detach", revision)
-    if git(checkout, "rev-parse", "HEAD^{commit}").decode().strip() != revision:
-        raise ValueError("SDK Tooling checkout differs from the dependency pin")
-
-    package = checkout.resolve() / "sdk_tooling"
-    entry = package / "__init__.py"
-    if entry.resolve() != entry or not entry.is_file():
-        raise ValueError("Expected an ordinary sdk_tooling package in the pinned checkout")
-    namespace = "_sdk_tooling_" + uuid4().hex
-    spec = spec_from_file_location(namespace, entry, submodule_search_locations=[str(package)])
-    module = module_from_spec(spec)
-    sys.modules[namespace] = module
-    spec.loader.exec_module(module)
-    return partial(_load, namespace)
 
 
 def git(root, *arguments):

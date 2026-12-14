@@ -4,7 +4,6 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from sdk_tooling import adapters
 from sdk_tooling.consumers import swiftpm
@@ -19,94 +18,6 @@ class AdapterTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "Invalid SDK Tooling module"),
             ):
                 adapters.load(name)
-
-    def test_dependency_tooling_loads_the_exact_pin_in_a_separate_package(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            upstream = root / "upstream"
-            adapters.git(None, "init", "--quiet", upstream)
-            package = upstream / "sdk_tooling"
-            package.mkdir()
-            (package / "__init__.py").write_text("", encoding="utf-8")
-            (package / "ffi.py").write_text("identity = 'pinned'\n", encoding="utf-8")
-            (package / "windows.py").write_text("from . import ffi\n", encoding="utf-8")
-            self._commit(upstream)
-            revision = adapters.git(upstream, "rev-parse", "HEAD").decode().strip()
-            (package / "ffi.py").write_text("identity = 'latest'\n", encoding="utf-8")
-            self._commit(upstream)
-            latest = adapters.git(upstream, "rev-parse", "HEAD").decode().strip()
-            caller = root / "caller"
-            adapters.git(None, "init", "--quiet", caller)
-            caller_head = (caller / ".git/HEAD").read_bytes()
-            caller_config = (caller / ".git/config").read_bytes()
-            hook_environment = {
-                "GIT_DIR": str(caller / ".git"),
-                "GIT_COMMON_DIR": str(caller / ".git"),
-                "GIT_WORK_TREE": str(caller),
-                "GIT_INDEX_FILE": str(caller / ".git/index"),
-            }
-
-            url = "https://git.example.invalid:8443/teams/native/sdk-tooling"
-            checkout = root / "dependency-tooling"
-            with patch.dict(
-                os.environ,
-                GIT_CONFIG_GLOBAL=os.devnull,
-                GIT_CONFIG_NOSYSTEM="1",
-                GIT_CONFIG_COUNT="1",
-                GIT_CONFIG_KEY_0=f"url.{upstream.resolve().as_uri()}.insteadOf",
-                GIT_CONFIG_VALUE_0=url,
-                GIT_ALLOW_PROTOCOL="file",
-                **hook_environment,
-            ):
-                selected = adapters.pinned_tooling(checkout, repository_url=url, revision=revision)
-                updated = adapters.pinned_tooling(
-                    root / "updated", repository_url=url, revision=latest
-                )
-
-            self.assertEqual(selected("windows").ffi.identity, "pinned")
-            self.assertEqual(updated("windows").ffi.identity, "latest")
-            self.assertIs(selected("ffi"), selected("windows").ffi)
-            self.assertIsNot(selected("ffi"), adapters.load("ffi"))
-            self.assertEqual(
-                Path(selected("ffi").__file__).resolve().parents[1], checkout.resolve()
-            )
-            self.assertEqual((caller / ".git/HEAD").read_bytes(), caller_head)
-            self.assertEqual((caller / ".git/config").read_bytes(), caller_config)
-            self.assertFalse((caller / ".git/index").exists())
-
-    def test_dependency_tooling_rejects_invalid_pins_before_checkout(self):
-        url = "https://git.example.invalid/tooling"
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory) / "checkout"
-            for source, revision, reason in (
-                ("file:///tmp/tools", "a" * 40, "HTTPS Git URL"),
-                ("https://user@git.example.invalid/tools", "a" * 40, "HTTPS Git URL"),
-                (url, "main", "lowercase Git commit SHA"),
-                (url, "a" * 39, "lowercase Git commit SHA"),
-                (url, "A" * 40, "lowercase Git commit SHA"),
-                (url, None, "lowercase Git commit SHA"),
-            ):
-                with self.subTest(source=source, revision=revision):
-                    with self.assertRaisesRegex(ValueError, reason):
-                        adapters.pinned_tooling(checkout, repository_url=source, revision=revision)
-                    self.assertFalse(checkout.exists())
-
-    @staticmethod
-    def _commit(root):
-        adapters.git(root, "add", "--all")
-        adapters.git(
-            root,
-            "-c",
-            "user.name=SDK Test",
-            "-c",
-            "user.email=sdk@example.invalid",
-            "-c",
-            "commit.gpgSign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "Fixture",
-        )
 
     def test_script_and_module_use_the_selected_tooling_with_isolated_python(self):
         with tempfile.TemporaryDirectory(prefix="SDK fixture ") as directory:
