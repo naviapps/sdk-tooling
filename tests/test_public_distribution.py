@@ -112,11 +112,11 @@ class PublicDistributionTests(unittest.TestCase):
                     "Declare distribution commands under macos or windows or linux", plan.stderr
                 )
 
-    def test_retired_package_plan_fails_before_running_commands(self):
+    def test_unknown_platform_in_mixed_plan_fails_before_running_commands(self):
         (self.root / "verify.py").write_text("raise AssertionError('must not run')\n")
         self.manifest.write_text(
             f'[distribution.{self.host}]\ncommands = [["python", "verify.py"]]\n'
-            '[distribution.nuget]\npack = "../pack.py"\n'
+            '[distribution.unknown]\ncommands = [["python", "verify.py"]]\n'
         )
         checked = self.invoke("check")
         self.assertNotEqual(checked.returncode, 0)
