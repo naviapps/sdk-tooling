@@ -39,17 +39,27 @@ def _read_vector(fields):
 class CargoBuildReceipt:
     """Project Cargo JSON into the pinned Rust compiler-evidence protocol."""
 
-    def __init__(self, run):
+    def __init__(self, run, *, verify_tool=None):
         self._run = run
+        self._verify_tool = verify_tool
+        self._verified_request = None
 
     def _request(self, operation, fields):
         if any(not isinstance(field, str) or "\0" in field for field in fields):
             raise ValueError("Invalid Cargo build evidence field")
-        result = self._run(operation, input_bytes="\0".join(fields).encode("utf-8"))
+        request = "\0".join(fields).encode("utf-8")
+        # Rust verification depends only on the complete request and helper bytes.
+        can_reuse = operation == "verify" and self._verify_tool is not None
+        if can_reuse and request == self._verified_request:
+            self._verify_tool()
+            return b""
+        result = self._run(operation, input_bytes=request)
         if result.returncode == 2 and result.stderr and not result.stdout:
             raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
         if result.returncode or result.stderr or bool(result.stdout) != (operation == "record"):
             raise ValueError("Unexpected response from the Cargo build receipt verifier")
+        if can_reuse:
+            self._verified_request = request
         return result.stdout
 
     def record(self, package, target, target_directory, library, packages, artifacts):

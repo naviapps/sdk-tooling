@@ -760,7 +760,7 @@ class WindowsPublicationTests(unittest.TestCase):
             self.assertEqual(accept(), "arm64")
             executable = events[0][0]
             self.assertEqual(
-                events, [(executable, step) for step in ("compile", "record", *("verify",) * 3)]
+                events, [(executable, step) for step in ("compile", "record", "verify")]
             )
             self.assertEqual(inspect.call_count, 2)
             staged, installed = [call.args[0] for call in inspect.call_args_list]
@@ -778,7 +778,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 accept(sdk_fixture=tamper)
             executable = events[0][0]
             self.assertEqual(
-                events, [(executable, step) for step in ("compile", "record", "verify", "verify")]
+                events, [(executable, step) for step in ("compile", "record", "verify")]
             )
             self.assertFalse(executable.parent.exists())
             self.assertEqual(select_msvc.call_count, 2)

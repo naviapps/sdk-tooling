@@ -45,7 +45,7 @@ def cargo_build_receipt(*, cwd, env=None, target=None, expected_sha256=None):
             target=target,
             digest=expected_sha256,
         )
-        yield CargoBuildReceipt(tool.run)
+        yield CargoBuildReceipt(tool.run, verify_tool=tool.verify_unchanged)
 
 
 def tool_input_hashes(*platform_sources):

@@ -106,9 +106,10 @@ class StandaloneTool:
             self._validate_executable(self._executable)
         self._source_sha256 = digest
         self._executable_sha256 = executable_digest
-        self._verify()
+        self.verify_unchanged()
 
-    def _verify(self):
+    def verify_unchanged(self):
+        """Recheck the checked source and executable after compilation."""
         if isinstance(self._source, Path) and (
             self._digest(self._source, f"{self._label} source") != self._source_sha256
         ):
@@ -120,7 +121,7 @@ class StandaloneTool:
         if self._executable_sha256 is None:
             self.prepare()
         else:
-            self._verify()
+            self.verify_unchanged()
         result = subprocess.run(
             [self._executable, *arguments],
             input=input_bytes,
@@ -130,7 +131,7 @@ class StandaloneTool:
             check=False,
             timeout=120,
         )
-        self._verify()
+        self.verify_unchanged()
         return result
 
 

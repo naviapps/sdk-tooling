@@ -108,6 +108,29 @@ class CargoBuildTests(unittest.TestCase):
         )
         return units
 
+    def test_reuses_only_the_identical_request_with_the_verified_helper(self):
+        evidence = {TARGET: [FIXTURE_UNIT]}
+        dependencies = fixture_dependencies(TARGET)
+        with (
+            cargo_build_receipt(cwd=self.root) as verifier,
+            patch("sdk_tooling.rust_tools.subprocess.run", wraps=subprocess.run) as run,
+        ):
+            for _ in range(2):
+                verifier.verify(evidence, dependencies, [TARGET], "fixture-ffi", "fixture")
+            requests = [call for call in run.call_args_list if call.args[0][1:] == ["verify"]]
+            self.assertEqual(len(requests), 1)
+
+            with self.assertRaisesRegex(ValueError, "outside its dependency graph"):
+                changed = {TARGET: [FIXTURE_UNIT | {"features": ["unlocked"]}]}
+                verifier.verify(changed, dependencies, [TARGET], "fixture-ffi", "fixture")
+            self.assertNotEqual(run.call_args.kwargs["input"], requests[0].kwargs["input"])
+
+            executable = requests[0].args[0][0]
+            executable.write_bytes(b"changed verifier")
+            with self.assertRaisesRegex(ValueError, "compiled .* changed during inspection"):
+                verifier.verify(evidence, dependencies, [TARGET], "fixture-ffi", "fixture")
+            self.assertEqual(run.call_count, 3)
+
     def test_records_same_package_feature_sets_on_host_and_target(self):
         host = self.target_dir / "release/deps/fixture.rlib"
         target = self.target_dir / TARGET / "release/deps/fixture.rlib"
