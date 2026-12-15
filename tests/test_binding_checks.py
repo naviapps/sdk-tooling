@@ -1,11 +1,24 @@
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sdk_tooling import binding_checks
+
+
+def _products(root):
+    return {
+        name: SimpleNamespace(
+            ffi=root / "crates" / (name + "-ffi"),
+            artifact=root / "Artifacts" / (module + ".xcframework"),
+            module=module,
+        )
+        for name, module in (("reader", "CReader"), ("writer", "CWriter"))
+    }
 
 
 class BindingChecksTests(unittest.TestCase):
@@ -22,7 +35,8 @@ class BindingChecksTests(unittest.TestCase):
                     )
                     self.assertEqual(help_text.returncode, 0, help_text.stderr)
                     self.assertIn("--library", help_text.stdout)
-                    self.assertNotIn("--windows-architecture", help_text.stdout)
+                    self.assertIn("--xcframework", help_text.stdout)
+                    self.assertIn("--windows-layout", help_text.stdout)
 
     def test_windows_uses_the_sdk_acceptance_command_before_preparation(self):
         with (
@@ -88,6 +102,116 @@ framework = "Artifacts/CExample.framework"
             self.assertEqual(
                 [call[0] for call in actions.mock_calls], ["prepare", "compile", "launch"]
             )
+
+    def test_xcframework_checks_each_product_using_the_selected_artifacts_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            products = _products(root)
+            for override in (None, root / "alternate, artifacts"):
+                with (
+                    self.subTest(override=override),
+                    patch.dict(os.environ),
+                    patch.object(binding_checks.sys, "platform", "darwin"),
+                    patch.object(binding_checks, "xcframeworks", return_value=products),
+                    patch.object(binding_checks.subprocess, "run") as run,
+                ):
+                    if override is None:
+                        os.environ.pop("ARTIFACTS", None)
+                    else:
+                        os.environ["ARTIFACTS"] = str(override)
+                    binding_checks.run_check(root=root, argv=["--xcframework"])
+                self.assertEqual(run.call_count, 3 * len(products))
+                for index, (name, product) in enumerate(products.items()):
+                    layout, link, launch = run.call_args_list[index * 3 : index * 3 + 3]
+                    self.assertEqual(
+                        layout.args[0],
+                        [
+                            "xcrun",
+                            "clang",
+                            "-std=c11",
+                            "-Wall",
+                            "-Wextra",
+                            "-Werror",
+                            "-I",
+                            product.ffi / "include",
+                            "-fsyntax-only",
+                            product.ffi / "tests/c/layout.c",
+                        ],
+                    )
+                    command = link.args[0]
+                    search_path = str(
+                        (override or root / "Artifacts")
+                        / product.artifact.name
+                        / "macos-arm64_x86_64"
+                    )
+                    self.assertEqual(command[command.index("-F") + 1], search_path)
+                    self.assertEqual(command[command.index("-rpath") + 2], search_path)
+                    self.assertIn("-fsanitize=address", command)
+                    self.assertIn("-std=c11", command)
+                    self.assertIn(str(product.ffi / "include"), command)
+                    self.assertIn(str(product.ffi / "tests/c/ownership.c"), command)
+                    self.assertEqual(command[command.index("-framework") + 1], product.module)
+                    executable = Path(command[-1])
+                    self.assertEqual(executable.name, name)
+                    self.assertEqual(executable.parent.parent, root / ".native-build")
+                    self.assertEqual(launch.args[0], [str(executable)])
+                    self.assertTrue(all(call.kwargs["check"] for call in (layout, link, launch)))
+                    self.assertFalse(executable.parent.exists())
+
+    def test_windows_layout_checks_each_product_with_host_clang(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(binding_checks.sys, "platform", "linux"),
+            patch.object(binding_checks.shutil, "which", return_value="/bin/clang"),
+            patch.object(binding_checks.subprocess, "run") as run,
+        ):
+            root = Path(directory).resolve()
+            (root / "sdk-tooling.toml").write_text(
+                """[[native.artifacts]]
+id = "reader"
+ffi = "crates/reader-ffi"
+symbol_prefix = "reader_"
+
+[[native.artifacts]]
+id = "writer"
+symbol_prefix = "writer_"
+""",
+                encoding="utf-8",
+            )
+            binding_checks.run_check(root=root, argv=["--windows-layout"])
+        ffi_paths = (root / "crates/reader-ffi", root / "crates/ffi")
+        self.assertEqual(run.call_count, len(ffi_paths))
+        for call, ffi in zip(run.call_args_list, ffi_paths, strict=True):
+            self.assertEqual(
+                call.args[0],
+                [
+                    "/bin/clang",
+                    "--target=x86_64-pc-windows-msvc",
+                    "-std=c11",
+                    "-ffreestanding",
+                    "-I",
+                    ffi / "include",
+                    "-fsyntax-only",
+                    ffi / "tests/c/layout.c",
+                ],
+            )
+            self.assertTrue(call.kwargs["check"])
+
+    def test_windows_layout_skips_only_when_clang_is_absent(self):
+        root = Path("unused")
+        with (
+            patch.object(binding_checks, "product_options", return_value=(root, {"reader": {}})),
+            patch.object(binding_checks.shutil, "which", return_value=None) as which,
+            patch.object(binding_checks.subprocess, "run") as run,
+            patch("builtins.print") as print_message,
+        ):
+            binding_checks.run_check(root=root, argv=["--windows-layout"])
+            run.assert_not_called()
+            self.assertIn("Clang unavailable", print_message.call_args.args[0])
+            which.return_value = "/bin/clang"
+            run.side_effect = subprocess.CalledProcessError(1, ["/bin/clang"])
+            with self.assertRaises(subprocess.CalledProcessError):
+                binding_checks.run_check(root=root, argv=["--windows-layout"])
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires the macOS linker")
     def test_c_binding_links_a_library_in_a_comma_separated_path(self):

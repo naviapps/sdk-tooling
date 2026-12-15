@@ -772,6 +772,19 @@ Clang defaults to C11. Set `[checks.bindings].macos_c_standard = "c17"` for a
 fixture that requires C17. Set `macos_address_sanitizer = true` in the same table
 to compile and run the fixture with AddressSanitizer.
 
+SDKs with fixtures for each native product can run `sdk-tooling check-binding c --xcframework`
+after `sdk-tooling xcframework --ensure`. For each `[[native.artifacts]]` entry,
+Clang syntax-checks `tests/c/layout.c` with C11 and warnings as errors. It then
+compiles and runs `tests/c/ownership.c` with AddressSanitizer against that
+product's universal macOS framework. Both fixture paths are relative to the
+product's `ffi` directory. The command uses `Artifacts` in the SDK checkout by
+default. Set `ARTIFACTS` to use a different artifact directory.
+
+After `sdk-tooling c-headers generate`, run `sdk-tooling check-binding c --windows-layout`
+to syntax-check each product's `tests/c/layout.c` with host Clang for the
+freestanding `x86_64-pc-windows-msvc` target. The command skips the checks when
+Clang is unavailable.
+
 On Windows, run `sdk-tooling windows accept` or the SDK's declared Windows
 fixture. The x64 acceptance gate uses verified MSVC tools and runs C fixtures
 with the receipt-verified DLL, import library and headers. ARM64 hosts execute
