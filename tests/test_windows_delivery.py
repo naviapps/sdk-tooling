@@ -3,10 +3,10 @@ import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, DEFAULT, call, patch
+from unittest.mock import ANY, DEFAULT, call, patch, sentinel
 
 from sdk_tooling import artifacts, windows_delivery
 from sdk_tooling.registry_sources import RegistryArchiveIndex
@@ -268,14 +268,16 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 verify_artifact=DEFAULT,
                 native_msvc_environment=DEFAULT,
                 host_architecture=DEFAULT,
-                build_library=DEFAULT,
+                _built_artifact=DEFAULT,
                 require_pe_machine=DEFAULT,
             )
         )
         self.windows["verify_artifact"].return_value = self.built, self.native_receipt
         self.windows["native_msvc_environment"].return_value = self.env, self.tools
         self.windows["host_architecture"].return_value = "arm64"
-        self.windows["build_library"].return_value = self.built
+        self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: nullcontext(
+            (self.built, sentinel.receipt_tool)
+        )
         self.native = SimpleNamespace(
             library="fixture",
             ffi=ffi,
@@ -331,7 +333,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
         self.env["RUSTUP_AUTO_INSTALL"] = "0"
         self.headers.assert_called_once_with(self.root, env=self.env)
-        self.windows["build_library"].assert_called_once_with(
+        self.windows["_built_artifact"].assert_called_once_with(
             self.native,
             self.env,
             self.tools,
@@ -426,7 +428,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
 
                 self.assertEqual(self.product.call_args, call(self.root, product))
                 self.assertEqual(self.headers.call_args, call(self.root, env=self.env))
-                index = self.windows["build_library"].call_args.kwargs["archive_index"]
+                index = self.windows["_built_artifact"].call_args.kwargs["archive_index"]
                 self.assertIsInstance(index, RegistryArchiveIndex)
                 indices.append(index)
                 options = {
@@ -436,7 +438,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                     "archive_index": index,
                 }
                 self.assertEqual(
-                    self.windows["build_library"].call_args,
+                    self.windows["_built_artifact"].call_args,
                     call(
                         self.native,
                         self.env,
@@ -449,7 +451,16 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     self.windows["verify_artifact"].call_args_list,
-                    [call(self.native, "x64", environment=self.env, **options)] * 2,
+                    [
+                        call(
+                            self.native,
+                            "x64",
+                            environment=self.env,
+                            receipt_tool=sentinel.receipt_tool,
+                            **options,
+                        )
+                    ]
+                    * 2,
                 )
                 exported = self.evidence / "sdk-windows" / product / windows_delivery.RID
                 self.assertEqual((exported / self.dll.name).read_bytes(), self.dll.read_bytes())
@@ -459,7 +470,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
     def test_build_only_skips_the_runtime_gate_and_evidence(self):
         del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]
         self.assertEqual(self.accept(c_fixture=None, build_only=True), "arm64")
-        self.windows["build_library"].assert_called_once()
+        self.windows["_built_artifact"].assert_called_once()
         self.windows["verify_artifact"].assert_not_called()
         self.compile_c.assert_not_called()
         self.command.assert_called_once()
@@ -492,7 +503,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 validate_dependencies=verify,
             )
         self.headers.assert_not_called()
-        self.windows["build_library"].assert_not_called()
+        self.windows["_built_artifact"].assert_not_called()
 
     def test_multiple_fixtures_share_verified_headers_and_run_in_separate_directories(self):
         consumer = self.root / "independent.c"
@@ -537,7 +548,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
     def test_rejects_fixture_duplicates(self):
         with self.assertRaisesRegex(ValueError, "distinct C fixtures"):
             self.accept(additional_c_fixtures=(self.c_fixture.name,))
-        self.windows["build_library"].assert_not_called()
+        self.windows["_built_artifact"].assert_not_called()
 
     def test_does_not_compile_against_wrong_receipt_header(self):
         self.public_header.write_bytes(b"different header")
@@ -578,11 +589,11 @@ class WindowsAcceptanceTests(unittest.TestCase):
         del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]
         with self.assertRaisesRegex(ValueError, "workspace SHA-256"):
             self.accept()
-        self.windows["build_library"].assert_not_called()
+        self.windows["_built_artifact"].assert_not_called()
         with patch.dict(self.env, GITHUB_SHA="c" * 40):
             with self.assertRaisesRegex(ValueError, "differs from the Actions revision"):
                 self.accept(require_fingerprint=False)
-        self.windows["build_library"].assert_not_called()
+        self.windows["_built_artifact"].assert_not_called()
         self.accept(require_fingerprint=False, receipt_name="fixture-windows.json")
         record = json.loads((self.evidence / "fixture-windows.json").read_text())
         self.assertIsNone(record["workspaceFingerprint"])

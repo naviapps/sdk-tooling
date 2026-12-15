@@ -207,6 +207,7 @@ def verify_artifact(
     inspect=None,
     environment=None,
     archive_index=None,
+    receipt_tool=None,
 ):
     """Verify retained bytes, source/tool policy and optional PE/dependency contracts.
 
@@ -221,6 +222,7 @@ def verify_artifact(
         destination,
         architecture,
         receipt,
+        receipt_tool=receipt_tool,
         source_inputs=source_inputs,
         inspect=inspect,
         environment=environment,
@@ -346,6 +348,36 @@ def build_library(
     source and dependency drift checks, receipts and rollback.
     Compilation produces a candidate for the separate Windows acceptance checks.
     """
+    with _built_artifact(
+        builder,
+        env,
+        tools,
+        architecture,
+        output_root=output_root,
+        native_host=native_host,
+        source_inputs=source_inputs,
+        inspect=inspect,
+        stage_extra=stage_extra,
+        archive_index=archive_index,
+    ) as (destination, _):
+        return destination
+
+
+@contextmanager
+def _built_artifact(
+    builder,
+    env,
+    tools,
+    architecture,
+    *,
+    output_root,
+    native_host,
+    source_inputs,
+    inspect,
+    stage_extra,
+    archive_index,
+):
+    """Retain the receipt verifier after releasing the build lock."""
     if sys.platform != "win32":
         raise ValueError("A native Windows worker is required to build a Windows DLL")
     destination, target = _output(builder, architecture, output_root)
@@ -375,199 +407,205 @@ def build_library(
         env["RUSTC"] = rustc
     _use_static_crt(env)
     inputs_for = source_inputs or (lambda: builder.build_sources())
-    with build_lock(builder.root / ".native-build"), ExitStack() as resources:
-        tools_before = tool_inputs()
-        toolchain = {"backend": "msvc"}
-        compiler = subprocess.check_output(
-            [rustc, "--version", "--verbose"], cwd=builder.root, env=env, text=True
-        )
-        if not compiler.startswith("rustc " + builder.compiler + " ") or (
-            f"host: {compiler_host}" not in compiler.splitlines()
-        ):
-            raise ValueError("Use the pinned native Rust compiler")
-        if compiler_host != target:
-            require_rust_target_stdlib(
-                subprocess.check_output(
-                    [rustc, "--print", "target-libdir", "--target", target],
-                    cwd=builder.root,
-                    env=env,
-                    text=True,
-                ).strip(),
-                target,
+    with ExitStack() as resources:
+        with build_lock(builder.root / ".native-build"):
+            tools_before = tool_inputs()
+            toolchain = {"backend": "msvc"}
+            compiler = subprocess.check_output(
+                [rustc, "--version", "--verbose"], cwd=builder.root, env=env, text=True
             )
-        if native_host is not None:
-            toolchain.update(host=compiler_host, target=target)
-        inputs = inputs_for()
-        if archive_index is None:
-            archive_index = RegistryArchiveIndex()
-        graph, notice_graph = builder.prepare_dependencies(
-            env, targets=[target], windows_target=target, archive_index=archive_index
-        )
-        registry_inputs = RegistryInputs(archive_index)
-        dependencies = graph.configure_remaps(env, registry_inputs=registry_inputs)
-        notices = builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
-        library = Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
-        receipt_tool = resources.enter_context(
-            _cargo_receipt(
-                builder.root,
-                dict(env, RUSTC=rustc),
-                tools_before[CARGO_BUILD_RECEIPT.as_posix()],
-                target=compiler_host,
-            )
-        )
-        units = compile_units(
-            graph=graph,
-            target=target,
-            library=library,
-            env=env,
-            rustc_args=("-Clink-arg=/Brepro",),
-            receipt_tool=receipt_tool,
-        )
-        if (
-            inputs_for() != inputs
-            or builder.dependency_provenance(env, targets=[target], archive_index=archive_index)
-            != dependencies
-        ):
-            raise ValueError("Native sources or dependencies changed during the Windows build")
-        parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            previous = json.loads((destination / "native-build.json").read_text())
-            owned = set(previous["outputs"]) | {"native-build.json"}
-            resolved = destination.resolve()
-            if (
-                previous.get("target") != target
-                or {
-                    (path.parent.resolve() / path.name).relative_to(resolved).as_posix()
-                    for path in files(destination)
-                }
-                != owned
+            if not compiler.startswith("rustc " + builder.compiler + " ") or (
+                f"host: {compiler_host}" not in compiler.splitlines()
             ):
-                raise ValueError("Windows output contains files outside its previous receipt")
-        with workspaces.temporary_workspace(parent, prefix="stage-") as temporary:
-            stage = temporary / destination.name
-            stage.mkdir()
-            staged_dll = stage / library.name
-            staged_lib = staged_dll.with_suffix(".dll.lib")
-            images = (staged_dll, staged_lib)
-            digests = []
-            for source, image in zip(
-                (library, library.with_suffix(".dll.lib")), images, strict=True
-            ):
-                with source.open("rb") as original, image.open("xb") as copy:
-                    digests.append(copy_sha256(original, copy))
-            expected = tuple(digests)
-            identities = tuple(_native_file_identity(path) for path in images)
-
-            def verify_staged_images():
-                if (
-                    tuple(_native_file_identity(path) for path in images) != identities
-                    or tuple(file_sha256(path) for path in images) != expected
-                ):
-                    raise ValueError("Staged Windows DLL or import library changed")
-
-            pdb = library.with_suffix(".pdb")
-            if pdb.exists():
-                shutil.copyfile(pdb, stage / pdb.name)
-            if stage_extra:
-                stage_extra(stage, MappingProxyType(notices))
-                verify_staged_images()
-            else:
-                for name, content in notices.items():
-                    path = stage / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    with path.open("xb") as output:
-                        output.write(content)
-
-            inspection = (
-                inspect(staged_dll)
-                if inspect
-                else {
-                    "exports": sorted(
-                        verify_library(
-                            staged_dll,
-                            (builder.ffi / "include").rglob("*.h"),
-                            builder.symbol_prefix,
-                            architecture,
-                            inspector=partial(
-                                inspect_pe,
-                                cwd=builder.root,
-                                env=env,
-                                target=target,
-                                digest=tools_before[PE_INSPECTOR.as_posix()],
-                            ),
-                        )
-                    )
-                }
+                raise ValueError("Use the pinned native Rust compiler")
+            if compiler_host != target:
+                require_rust_target_stdlib(
+                    subprocess.check_output(
+                        [rustc, "--print", "target-libdir", "--target", target],
+                        cwd=builder.root,
+                        env=env,
+                        text=True,
+                    ).strip(),
+                    target,
+                )
+            if native_host is not None:
+                toolchain.update(host=compiler_host, target=target)
+            inputs = inputs_for()
+            if archive_index is None:
+                archive_index = RegistryArchiveIndex()
+            graph, notice_graph = builder.prepare_dependencies(
+                env, targets=[target], windows_target=target, archive_index=archive_index
             )
-            verify_staged_images()
-            probe_abi(
-                builder,
-                staged_dll,
-                staged_lib,
-                tools,
-                env,
-                architecture,
-                expected_sha256=expected,
+            registry_inputs = RegistryInputs(archive_index)
+            dependencies = graph.configure_remaps(env, registry_inputs=registry_inputs)
+            notices = builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
+            library = (
+                Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
+            )
+            receipt_tool = resources.enter_context(
+                _cargo_receipt(
+                    builder.root,
+                    dict(env, RUSTC=rustc),
+                    tools_before[CARGO_BUILD_RECEIPT.as_posix()],
+                    target=compiler_host,
+                )
+            )
+            units = compile_units(
+                graph=graph,
+                target=target,
+                library=library,
+                env=env,
+                rustc_args=("-Clink-arg=/Brepro",),
+                receipt_tool=receipt_tool,
             )
             if (
                 inputs_for() != inputs
-                or builder.dependency_provenance(
-                    env, targets=[target], registry_inputs=registry_inputs
-                )
+                or builder.dependency_provenance(env, targets=[target], archive_index=archive_index)
                 != dependencies
-                or builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
-                != notices
             ):
-                raise ValueError(
-                    "Native sources, dependencies or notices changed during Windows staging"
-                )
-            if tool_inputs() != tools_before:
-                raise ValueError("Native build tooling changed during Windows staging")
-            outputs = hashes(files(stage), stage)
-            if tuple(outputs.get(path.name) for path in images) != expected:
-                raise ValueError("Staged Windows DLL or import library changed")
-            receipt = dict(
-                schema=2,
-                target=target,
-                architecture=architecture,
-                compiler=compiler,
-                inputs=inputs,
-                dependencies=dependencies,
-                cargoBuild={target: units},
-                toolInputs=tools_before,
-                outputs=outputs,
-                inspection=inspection,
-                exports=inspection["exports"],
-                abiVersions=builder.abi_versions(windows=True),
-                abiProbeArchitecture=architecture,
-                toolchain=toolchain,
-                crt="static",
-                windowsRuntimeTested=False,
-            )
-            receipt_path = stage / "native-build.json"
-            write_json(receipt_path, receipt)
-            receipt_bytes = receipt_path.read_bytes()
-            if json.loads(receipt_bytes) != receipt:
-                raise ValueError("Staged Windows native receipt changed")
-            registry_inputs.reverify()
+                raise ValueError("Native sources or dependencies changed during the Windows build")
+            parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                previous = json.loads((destination / "native-build.json").read_text())
+                owned = set(previous["outputs"]) | {"native-build.json"}
+                resolved = destination.resolve()
+                if (
+                    previous.get("target") != target
+                    or {
+                        (path.parent.resolve() / path.name).relative_to(resolved).as_posix()
+                        for path in files(destination)
+                    }
+                    != owned
+                ):
+                    raise ValueError("Windows output contains files outside its previous receipt")
+            with workspaces.temporary_workspace(parent, prefix="stage-") as temporary:
+                stage = temporary / destination.name
+                stage.mkdir()
+                staged_dll = stage / library.name
+                staged_lib = staged_dll.with_suffix(".dll.lib")
+                images = (staged_dll, staged_lib)
+                digests = []
+                for source, image in zip(
+                    (library, library.with_suffix(".dll.lib")), images, strict=True
+                ):
+                    with source.open("rb") as original, image.open("xb") as copy:
+                        digests.append(copy_sha256(original, copy))
+                expected = tuple(digests)
+                identities = tuple(_native_file_identity(path) for path in images)
 
-            def verify_publication():
-                installed_receipt = destination / receipt_path.name
-                _native_file_identity(installed_receipt)
-                if installed_receipt.read_bytes() != receipt_bytes:
-                    raise ValueError("Installed Windows native receipt changed")
-                _verify_receipt(
+                def verify_staged_images():
+                    if (
+                        tuple(_native_file_identity(path) for path in images) != identities
+                        or tuple(file_sha256(path) for path in images) != expected
+                    ):
+                        raise ValueError("Staged Windows DLL or import library changed")
+
+                pdb = library.with_suffix(".pdb")
+                if pdb.exists():
+                    shutil.copyfile(pdb, stage / pdb.name)
+                if stage_extra:
+                    stage_extra(stage, MappingProxyType(notices))
+                    verify_staged_images()
+                else:
+                    for name, content in notices.items():
+                        path = stage / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        with path.open("xb") as output:
+                            output.write(content)
+
+                inspection = (
+                    inspect(staged_dll)
+                    if inspect
+                    else {
+                        "exports": sorted(
+                            verify_library(
+                                staged_dll,
+                                (builder.ffi / "include").rglob("*.h"),
+                                builder.symbol_prefix,
+                                architecture,
+                                inspector=partial(
+                                    inspect_pe,
+                                    cwd=builder.root,
+                                    env=env,
+                                    target=target,
+                                    digest=tools_before[PE_INSPECTOR.as_posix()],
+                                ),
+                            )
+                        )
+                    }
+                )
+                verify_staged_images()
+                probe_abi(
                     builder,
-                    destination,
+                    staged_dll,
+                    staged_lib,
+                    tools,
+                    env,
                     architecture,
-                    receipt,
-                    receipt_tool=receipt_tool,
-                    source_inputs=inputs_for,
-                    environment=env,
-                    archive_index=archive_index,
+                    expected_sha256=expected,
                 )
-                if tuple(_native_file_identity(destination / p.name) for p in images) != identities:
-                    raise ValueError("Installed Windows DLL or import library changed identity")
+                if (
+                    inputs_for() != inputs
+                    or builder.dependency_provenance(
+                        env, targets=[target], registry_inputs=registry_inputs
+                    )
+                    != dependencies
+                    or builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
+                    != notices
+                ):
+                    raise ValueError(
+                        "Native sources, dependencies or notices changed during Windows staging"
+                    )
+                if tool_inputs() != tools_before:
+                    raise ValueError("Native build tooling changed during Windows staging")
+                outputs = hashes(files(stage), stage)
+                if tuple(outputs.get(path.name) for path in images) != expected:
+                    raise ValueError("Staged Windows DLL or import library changed")
+                receipt = dict(
+                    schema=2,
+                    target=target,
+                    architecture=architecture,
+                    compiler=compiler,
+                    inputs=inputs,
+                    dependencies=dependencies,
+                    cargoBuild={target: units},
+                    toolInputs=tools_before,
+                    outputs=outputs,
+                    inspection=inspection,
+                    exports=inspection["exports"],
+                    abiVersions=builder.abi_versions(windows=True),
+                    abiProbeArchitecture=architecture,
+                    toolchain=toolchain,
+                    crt="static",
+                    windowsRuntimeTested=False,
+                )
+                receipt_path = stage / "native-build.json"
+                write_json(receipt_path, receipt)
+                receipt_bytes = receipt_path.read_bytes()
+                if json.loads(receipt_bytes) != receipt:
+                    raise ValueError("Staged Windows native receipt changed")
+                registry_inputs.reverify()
 
-            publish(stage, destination, verify_publication)
-        return destination
+                def verify_publication():
+                    installed_receipt = destination / receipt_path.name
+                    _native_file_identity(installed_receipt)
+                    if installed_receipt.read_bytes() != receipt_bytes:
+                        raise ValueError("Installed Windows native receipt changed")
+                    _verify_receipt(
+                        builder,
+                        destination,
+                        architecture,
+                        receipt,
+                        receipt_tool=receipt_tool,
+                        source_inputs=inputs_for,
+                        environment=env,
+                        archive_index=archive_index,
+                    )
+                    if (
+                        tuple(_native_file_identity(destination / p.name) for p in images)
+                        != identities
+                    ):
+                        raise ValueError("Installed Windows DLL or import library changed identity")
+
+                publish(stage, destination, verify_publication)
+        yield destination, receipt_tool

@@ -283,96 +283,100 @@ def accept_x64(
         "inspect": inspect,
         "archive_index": RegistryArchiveIndex(),
     }
-    built = windows.build_library(
+    with windows._built_artifact(
         native, env, tools, "x64", native_host=host, stage_extra=stage_extra, **artifact_options
-    )
-    if build_only:
-        if support_inputs(root) != support:
-            raise ValueError("SDK inputs changed during the Windows build")
-        return host
+    ) as (built, receipt_tool):
+        if build_only:
+            if support_inputs(root) != support:
+                raise ValueError("SDK inputs changed during the Windows build")
+            return host
 
-    if workspace_checks:
-        workspace = ("--workspace", "--target", TARGET, "--locked", "--offline")
-        run("cargo", "clippy", *workspace, "--all-targets", "--", "-D", "warnings")
-        run("cargo", "test", *workspace)
+        if workspace_checks:
+            workspace = ("--workspace", "--target", TARGET, "--locked", "--offline")
+            run("cargo", "clippy", *workspace, "--all-targets", "--", "-D", "warnings")
+            run("cargo", "test", *workspace)
 
-    output_dir = root / ".native-build"
-    with (
-        artifacts.build_lock(output_dir),
-        temporary_workspace(output_dir, prefix="windows-x64-") as candidate,
-    ):
-        verified, native_receipt = windows.verify_artifact(
-            native, "x64", environment=env, **artifact_options
-        )
-        toolchain = {"backend": "msvc", "host": windows.MSVC_TARGETS[host], "target": TARGET}
-        if verified != built or native_receipt.get("toolchain") != toolchain:
-            raise ValueError("Windows x64 library differs from the selected host build")
+        output_dir = root / ".native-build"
+        with (
+            artifacts.build_lock(output_dir),
+            temporary_workspace(output_dir, prefix="windows-x64-") as candidate,
+        ):
+            verified, native_receipt = windows.verify_artifact(
+                native, "x64", environment=env, receipt_tool=receipt_tool, **artifact_options
+            )
+            toolchain = {"backend": "msvc", "host": windows.MSVC_TARGETS[host], "target": TARGET}
+            if verified != built or native_receipt.get("toolchain") != toolchain:
+                raise ValueError("Windows x64 library differs from the selected host build")
 
-        dll, import_library = stage_verified_library(native, built, candidate, native_receipt)
-        include_dir = candidate / "include"
-        outputs = native_receipt["outputs"]
-        staged = {path.name: outputs[path.name] for path in (dll, import_library)}
-        staged.update(_stage_c_headers(native, built, candidate, native_receipt["inputs"]))
-        native_receipt_digest = artifacts.file_sha256(built / "native-build.json")
-        inventory = outputs | {"native-build.json": native_receipt_digest}
+            dll, import_library = stage_verified_library(native, built, candidate, native_receipt)
+            include_dir = candidate / "include"
+            outputs = native_receipt["outputs"]
+            staged = {path.name: outputs[path.name] for path in (dll, import_library)}
+            staged.update(_stage_c_headers(native, built, candidate, native_receipt["inputs"]))
+            native_receipt_digest = artifacts.file_sha256(built / "native-build.json")
+            inventory = outputs | {"native-build.json": native_receipt_digest}
 
-        def verify_inputs():
-            if (
-                source_identity() != (source_commit, fingerprint)
-                or support_inputs(root) != support
-                or c_inputs() != fixture_inputs
+            def verify_inputs():
+                if (
+                    source_identity() != (source_commit, fingerprint)
+                    or support_inputs(root) != support
+                    or c_inputs() != fixture_inputs
+                ):
+                    raise ValueError("SDK inputs changed during Windows acceptance")
+                if (
+                    not _ordinary_path(include_dir)
+                    or artifacts.hashes(
+                        (dll, import_library, *artifacts.files(include_dir)), candidate
+                    )
+                    != staged
+                ):
+                    raise ValueError("Staged Windows files changed during acceptance")
+                if artifacts.hashes(artifacts.files(built), built) != inventory:
+                    raise ValueError("The Windows native build changed during acceptance")
+
+            run_c_fixtures(
+                dll,
+                fixture_inputs,
+                include_dir=include_dir,
+                tools=tools,
+                env=env,
+                verify_inputs=verify_inputs,
+                standard=c_standard,
+                flags=c_flags,
+                arguments=c_arguments,
+            )
+            extras = {}
+            if sdk_fixture is not None:
+                extras = sdk_fixture(candidate, run)
+                verify_inputs()
+            if windows.verify_artifact(
+                native, "x64", environment=env, receipt_tool=receipt_tool, **artifact_options
+            ) != (
+                built,
+                native_receipt,
             ):
-                raise ValueError("SDK inputs changed during Windows acceptance")
-            if (
-                not _ordinary_path(include_dir)
-                or artifacts.hashes((dll, import_library, *artifacts.files(include_dir)), candidate)
-                != staged
-            ):
-                raise ValueError("Staged Windows files changed during acceptance")
-            if artifacts.hashes(artifacts.files(built), built) != inventory:
                 raise ValueError("The Windows native build changed during acceptance")
 
-        run_c_fixtures(
-            dll,
-            fixture_inputs,
-            include_dir=include_dir,
-            tools=tools,
-            env=env,
-            verify_inputs=verify_inputs,
-            standard=c_standard,
-            flags=c_flags,
-            arguments=c_arguments,
-        )
-        extras = {}
-        if sdk_fixture is not None:
-            extras = sdk_fixture(candidate, run)
-            verify_inputs()
-        if windows.verify_artifact(native, "x64", environment=env, **artifact_options) != (
-            built,
-            native_receipt,
-        ):
-            raise ValueError("The Windows native build changed during acceptance")
-
-        if receipt_name is not None:
-            receipt = {
-                "source": source_commit,
-                "workspaceFingerprint": fingerprint,
-                "target": TARGET,
-                "runtime": RID,
-                "hostArchitecture": host,
-                "supportInputs": support,
-                "os": platform.platform(),
-                "exports": native_receipt["exports"],
-                "run": env.get("GITHUB_RUN_ID"),
-                "attempt": env.get("GITHUB_RUN_ATTEMPT"),
-                "nativeBuildSha256": native_receipt_digest,
-                "dllSha256": staged[dll.name],
-            }
-            if not isinstance(extras, dict) or receipt.keys() & extras.keys():
-                raise ValueError("SDK fixture must supply only distinct extra receipt fields")
-            evidence_dir = vm_environment.artifacts_dir(env) or output_dir
-            evidence_dir.mkdir(parents=True, exist_ok=True)
-            if evidence_dir.resolve() != output_dir.resolve():
-                export_native(built, inventory, evidence_dir, product=product)
-            artifacts.write_json(evidence_dir / receipt_name, receipt | extras)
+            if receipt_name is not None:
+                receipt = {
+                    "source": source_commit,
+                    "workspaceFingerprint": fingerprint,
+                    "target": TARGET,
+                    "runtime": RID,
+                    "hostArchitecture": host,
+                    "supportInputs": support,
+                    "os": platform.platform(),
+                    "exports": native_receipt["exports"],
+                    "run": env.get("GITHUB_RUN_ID"),
+                    "attempt": env.get("GITHUB_RUN_ATTEMPT"),
+                    "nativeBuildSha256": native_receipt_digest,
+                    "dllSha256": staged[dll.name],
+                }
+                if not isinstance(extras, dict) or receipt.keys() & extras.keys():
+                    raise ValueError("SDK fixture must supply only distinct extra receipt fields")
+                evidence_dir = vm_environment.artifacts_dir(env) or output_dir
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                if evidence_dir.resolve() != output_dir.resolve():
+                    export_native(built, inventory, evidence_dir, product=product)
+                artifacts.write_json(evidence_dir / receipt_name, receipt | extras)
     return host

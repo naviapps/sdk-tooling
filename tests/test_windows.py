@@ -1,5 +1,6 @@
 import ctypes
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import contextmanager, nullcontext
@@ -7,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sdk_tooling import windows_msvc, workspaces
+from sdk_tooling import rust_tools, windows, windows_delivery, windows_msvc, workspaces
 from sdk_tooling.artifacts import file_sha256, files, hashes, publish, stage_native
 from sdk_tooling.ffi import CARGO_BUILD_RECEIPT
 from sdk_tooling.registry_sources import RegistryInputs
@@ -20,7 +21,7 @@ from sdk_tooling.windows import (
     tool_inputs,
     verify_artifact,
 )
-from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
+from tests.cargo_build_fixtures import FIXTURE_PACKAGE, FIXTURE_UNIT, fixture_dependencies
 from tests.filesystem_fixtures import write_pe
 
 
@@ -576,6 +577,131 @@ class WindowsPublicationTests(unittest.TestCase):
             graph, _ = builder.prepare_dependencies.return_value
             graph.configure_remaps.return_value = builder.dependency_provenance({}, [target])
             return build_library(builder, environment or {}, **options)
+
+    def test_x64_acceptance_reuses_the_arm64_receipt_helper_and_rejects_tampering(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        builder = self.fixture(root)
+        fixture = root / "abi.c"
+        fixture.touch()
+        header = builder.ffi / "include/fixture.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(b"int fixture_abi_version(void);\n")
+        builder.abi_headers = lambda *, windows: [header]
+        builder.build_sources = lambda: hashes([header], root)
+        env, tools = x64_msvc_fixture(root / "VC")
+        rustc = root / "rustc.exe"
+        std = root / "target-std"
+        std.mkdir()
+        (std / "libstd-fixture.rlib").touch()
+        native = MSVC_TARGETS["arm64"]
+        target = MSVC_TARGETS["x64"]
+        graph, _ = builder.prepare_dependencies.return_value
+        graph.configure_remaps.return_value = fixture_dependencies(target)
+        events = []
+
+        def msvc(host, environment, *, target_architecture="arm64"):
+            self.assertEqual(host, "arm64")
+            if target_architecture == "x64":
+                return env.copy(), tools
+            return environment | {"VSCMD_ARG_TGT_ARCH": "arm64", "LIB": "ARM64 libs"}, tools
+
+        def compile(*, graph, target, library, env, rustc_args, receipt_tool):
+            self.compile(
+                graph=graph,
+                target=target,
+                library=library,
+                env=env,
+                rustc_args=rustc_args,
+                receipt_tool=receipt_tool,
+            )
+            return receipt_tool.record(
+                builder.package, target, env["CARGO_TARGET_DIR"], library, [], []
+            )
+
+        def run_helper(command, *, env, **_):
+            self.assertEqual(env["LIB"], "ARM64 libs")
+            if command[0] == str(rustc):
+                self.assertEqual(command[command.index("--target") + 1], native)
+                executable = command[command.index("-o") + 1]
+                executable.write_bytes(b"checked ARM64 helper")
+                events.append((executable, "compile"))
+                return subprocess.CompletedProcess(command, 0)
+            executable, operation = command
+            events.append((executable, operation))
+            output = (
+                b"\0".join(
+                    value.encode()
+                    for value in [
+                        "1",
+                        *FIXTURE_PACKAGE.values(),
+                        "fixture",
+                        "target",
+                        "1",
+                        "cdylib",
+                        "0",
+                    ]
+                )
+                if operation == "record"
+                else b""
+            )
+            return subprocess.CompletedProcess(command, 0, output, b"")
+
+        def tamper(_candidate, _run):
+            events[0][0].write_bytes(b"replaced helper")
+            return {}
+
+        def accept(**options):
+            return windows_delivery.accept_x64(
+                root,
+                c_fixture=fixture.name,
+                inspect=lambda _: {"exports": ["fixture_abi_version"]},
+                **options,
+            )
+
+        with (
+            patch.object(windows.sys, "platform", "win32"),
+            patch.object(windows, "host_architecture", return_value="arm64"),
+            patch.object(windows, "native_msvc_environment", side_effect=msvc) as select_msvc,
+            patch.object(windows.shutil, "which", return_value=str(rustc)),
+            patch.object(
+                windows.subprocess,
+                "check_output",
+                side_effect=[
+                    f"rustc 1.99.1 fixture\nhost: {native}\n",
+                    str(std),
+                ]
+                * 2,
+            ),
+            patch.object(windows, "compile_units", side_effect=compile),
+            patch.object(windows, "probe_abi"),
+            patch.object(rust_tools, "subprocess", SimpleNamespace(run=run_helper)),
+            patch.object(windows_delivery, "subprocess"),
+            patch.object(windows_delivery, "acceptance_source", return_value=("commit", "hash")),
+            patch.object(windows_delivery, "support_inputs", return_value={}),
+            patch.object(windows_delivery, "ffi_product", return_value=builder),
+            patch.object(windows_delivery.c_headers, "prepare_generated"),
+            patch.object(windows_delivery, "run_c_fixtures"),
+        ):
+            self.assertEqual(accept(), "arm64")
+            executable = events[0][0]
+            self.assertEqual(
+                events, [(executable, step) for step in ("compile", "record", *("verify",) * 3)]
+            )
+            self.assertFalse(executable.parent.exists())
+            self.assertEqual(select_msvc.call_count, 2)
+
+            events.clear()
+            select_msvc.reset_mock()
+            with self.assertRaisesRegex(
+                ValueError, "compiled Cargo build receipt verifier changed"
+            ):
+                accept(sdk_fixture=tamper)
+            executable = events[0][0]
+            self.assertEqual(
+                events, [(executable, step) for step in ("compile", "record", "verify", "verify")]
+            )
+            self.assertFalse(executable.parent.exists())
+            self.assertEqual(select_msvc.call_count, 2)
 
     def test_pe_inspection_and_probe_share_the_staged_package(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
