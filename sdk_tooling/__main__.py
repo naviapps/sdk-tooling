@@ -9,8 +9,8 @@ from pathlib import Path
 
 def _xcframework(args, *, root):
     from .c_headers import prepare_generated
-    from .ffi import select_build_rustc
     from .registry_sources import RegistryArchiveIndex
+    from .rust_tools import select_build_rustc
     from .xcframework import (
         framework_inspector,
         framework_receipt_sessions,

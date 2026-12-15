@@ -27,7 +27,6 @@ from .ffi import (
     DARWIN_TARGETS,
     FfiProduct,
     cargo_build_receipt,
-    select_build_rustc,
     tool_input_hashes,
 )
 from .manifest import (
@@ -453,7 +452,7 @@ class XcframeworkBuilder(FfiProduct):
         if sys.platform != "darwin":
             raise ValueError("XCFramework generation requires native macOS tools")
         environment = dict(env or os.environ, MACOSX_DEPLOYMENT_TARGET=self.minimum_macos)
-        select_build_rustc(self.root, environment)
+        rust_tools.select_build_rustc(self.root, environment)
         if archive_index is None:
             archive_index = RegistryArchiveIndex()
         with (

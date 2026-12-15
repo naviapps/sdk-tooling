@@ -224,7 +224,7 @@ class CHeaderTests(unittest.TestCase):
         with (
             patch("sdk_tooling.xcframework.xcframeworks", return_value=products),
             patch("sdk_tooling.__main__.os", Mock(environ={"CARGO_BUILD_RUSTC": compiler})),
-            patch("sdk_tooling.ffi.shutil.which", return_value=compiler),
+            patch("sdk_tooling.rust_tools.shutil.which", return_value=compiler),
         ):
             self.assertEqual(main(["xcframework"]), 0)
 

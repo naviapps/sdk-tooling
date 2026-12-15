@@ -335,6 +335,11 @@ source archive and verify a SHA-256 over the selected contents before use.
 File moves update the catalog while the role names and their callable interfaces
 stay stable.
 
+Use `select_build_rustc(root, env)` from the `rust-tools` role before compiling.
+It returns the selected absolute compiler launcher, sets `RUSTC` and removes
+`CARGO_BUILD_RUSTC` in the supplied environment. Paths relative to the checkout
+are resolved against `root`. An explicit `compiler` overrides the environment.
+
 `compile_darwin_slices` from the `cargo-build` role takes the selected Cargo package descriptors per
 target, library stem, install name, deployment version and build environment.
 It builds offline, admits the expected dylibs from Cargo's compiler-artifact

@@ -1,11 +1,32 @@
-"""Invoke standalone Rust tools used to check native build evidence."""
+"""Select the Rust compiler and invoke standalone native build tools."""
 
 import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+
+
+def select_build_rustc(root, env, *, compiler=None):
+    """Pin build subprocesses to one absolute compiler launcher for this SDK."""
+    root = Path(root).absolute()
+    command = os.fspath(compiler or env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC") or "rustc")
+    path = Path(command)
+    if command == path.name:
+        candidates = (
+            root / directory / path for directory in env.get("PATH", os.defpath).split(os.pathsep)
+        )
+    else:
+        candidates = (root / path,)
+    for candidate in candidates:
+        if selected := shutil.which(str(candidate)):
+            # Keep the launcher name; a rustup proxy may be a symlink to rustup.
+            env["RUSTC"] = selected
+            env.pop("CARGO_BUILD_RUSTC", None)
+            return selected
+    raise ValueError("Select the pinned native Rust compiler before building")
 
 
 def compile_arguments(executable, *, rustc="rustc", target=None, linker=None):

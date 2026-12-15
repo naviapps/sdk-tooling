@@ -23,7 +23,7 @@ from .artifacts import (
     write_json,
 )
 from .cargo_build import compile_units, rustflags, verify_units
-from .ffi import CARGO_BUILD_RECEIPT, cargo_build_receipt, select_build_rustc, tool_input_hashes
+from .ffi import CARGO_BUILD_RECEIPT, cargo_build_receipt, tool_input_hashes
 from .registry_sources import RegistryArchiveIndex, RegistryInputs
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
@@ -399,7 +399,9 @@ def _built_artifact(
         tools = selected
         compiler_host = MSVC_TARGETS[native_host]
         env["RUSTUP_AUTO_INSTALL"] = "0"
-    rustc = select_build_rustc(builder.root, env, compiler="rustc" if native_host else None)
+    rustc = rust_tools.select_build_rustc(
+        builder.root, env, compiler="rustc" if native_host else None
+    )
     _use_static_crt(env)
     inputs_for = source_inputs or (lambda: builder.build_sources())
     with ExitStack() as resources:

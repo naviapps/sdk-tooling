@@ -27,7 +27,8 @@ from sdk_tooling.cargo import (
     runtime_notice_files_with_compiler,
     runtime_notice_inputs,
 )
-from sdk_tooling.ffi import FfiProduct, select_build_rustc
+from sdk_tooling.ffi import FfiProduct
+from sdk_tooling.rust_tools import select_build_rustc
 from tests.filesystem_fixtures import symlink_or_skip
 
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
@@ -43,7 +44,9 @@ class BuildCompilerTests(unittest.TestCase):
         root = Path.cwd() / "sdk fixture"
         env = {"RUSTC": "bin/rustc", "CARGO_BUILD_RUSTC": "other", "PATH": "toolchain/bin"}
 
-        with patch("sdk_tooling.ffi.shutil.which", side_effect=lambda command: command) as which:
+        with patch(
+            "sdk_tooling.rust_tools.shutil.which", side_effect=lambda command: command
+        ) as which:
             self.assertEqual(select_build_rustc(root, env), str(root / "bin" / "rustc"))
             which.assert_called_once_with(env["RUSTC"])
             self.assertNotIn("CARGO_BUILD_RUSTC", env)

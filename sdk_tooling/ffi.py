@@ -2,7 +2,6 @@
 
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -28,26 +27,6 @@ DARWIN_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc"
 NOTICE_TARGETS = (*DARWIN_TARGETS, WINDOWS_X64_TARGET)
 CARGO_BUILD_RECEIPT = Path("crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs")
-
-
-def select_build_rustc(root, env, *, compiler=None):
-    """Pin build subprocesses to one absolute compiler launcher for this SDK."""
-    root = Path(root).absolute()
-    command = os.fspath(compiler or env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC") or "rustc")
-    path = Path(command)
-    if command == path.name:
-        candidates = (
-            root / directory / path for directory in env.get("PATH", os.defpath).split(os.pathsep)
-        )
-    else:
-        candidates = (root / path,)
-    for candidate in candidates:
-        if selected := shutil.which(str(candidate)):
-            # Keep the launcher name; a rustup proxy may be a symlink to rustup.
-            env["RUSTC"] = selected
-            env.pop("CARGO_BUILD_RUSTC", None)
-            return selected
-    raise ValueError("Select the pinned native Rust compiler before building")
 
 
 @contextmanager
