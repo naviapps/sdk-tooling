@@ -13,6 +13,7 @@ from sdk_tooling import ffi, macos_framework, rust_tools, windows, xcframework
 from sdk_tooling.__main__ import main
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
+from sdk_tooling.runtime_notices import RustCompiler
 from sdk_tooling.xcframework import MACHO_INSPECTOR, XcframeworkBuilder
 from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
 from tests.filesystem_fixtures import symlink_or_skip
@@ -30,19 +31,27 @@ class NativeInputsTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
         self.receipt_tool = Mock()
         self.open_receipt_tool = self.enterContext(
             patch.object(
                 xcframework, "cargo_build_receipt", return_value=nullcontext(self.receipt_tool)
             )
         )
+        self.runtime_files = {"COPYRIGHT-library.html": b"Original compiler notice\r\n"}
+        self.compiler = RustCompiler(
+            "rustc 1.99.1 fixture",
+            "1.99.1",
+            "1" * 40,
+            self.root / "sysroot",
+            "rustc 1.99.1 fixture\nrelease: 1.99.1\nLLVM version: 21.0.1",
+        )
         self.runtime_notices = self.enterContext(
             patch(
-                "sdk_tooling.ffi.runtime_notice_files",
-                return_value={"COPYRIGHT-library.html": b"Original compiler notice\r\n"},
+                "sdk_tooling.ffi.runtime_notice_files_with_compiler",
+                return_value=(self.runtime_files, self.compiler),
             )
         )
-        self.root = Path(self.temporary.name).resolve()
         sources = {
             "Cargo.toml": '[workspace]\nmembers=["crates/core","crates/ffi"]\n',
             "Cargo.lock": "version = 4\n",
@@ -94,7 +103,7 @@ class NativeInputsTests(unittest.TestCase):
         }
 
     @staticmethod
-    def fixture_remaps(env, *, registry_inputs):
+    def fixture_remaps(env, *, sysroot, registry_inputs):
         env["CARGO_ENCODED_RUSTFLAGS"] = ""
         return {}
 
@@ -245,13 +254,12 @@ class NativeInputsTests(unittest.TestCase):
     def verify_without_tools(self, builder=None):
         with (
             patch("sdk_tooling.ffi.CargoDependencies") as cargo,
-            patch("sdk_tooling.xcframework.run") as run,
-            patch("sdk_tooling.xcframework.subprocess.run") as subprocess_run,
+            patch.object(subprocess, "run") as subprocess_run,
             patch.object(xcframework, "framework_inspector") as inspector,
         ):
             (builder or self.builder).verify(inspect_native=False)
         cargo.assert_not_called()
-        run.assert_not_called()
+        self.runtime_notices.assert_not_called()
         subprocess_run.assert_not_called()
         inspector.assert_not_called()
 
@@ -499,7 +507,8 @@ class NativeInputsTests(unittest.TestCase):
         self.assertNotIn("ThirdParty/Product/LICENSE", before)
         graph = Mock(registry_notices=lambda **_: {})
         self.assertNotIn(
-            b"product-only notice", builder.notices(builder.capture_notices(graph, {}))
+            b"product-only notice",
+            builder.notices(builder.capture_notices(graph, self.runtime_files)),
         )
         self.write("ThirdParty/Product/LICENSE", "changed product notice")
         self.assertEqual(builder.inputs(self.production, build_script_roots=[]), before)
@@ -532,10 +541,10 @@ class NativeInputsTests(unittest.TestCase):
         )
 
         graph = Mock(registry_notices=lambda **_: {})
-        self.runtime_notices.return_value.update(
+        self.runtime_files.update(
             {"provenance.json": b'{"version": "1.99.1"}\n', "LICENSE-MIT": license_bytes}
         )
-        notices = product.notices(product.capture_notices(graph, {}))
+        notices = product.notices(product.capture_notices(graph, self.runtime_files))
         self.assertNotIn(provenance.encode(), notices)
         self.assertIn(license_bytes, notices)
         self.assertIn(
@@ -855,7 +864,6 @@ class NativeInputsTests(unittest.TestCase):
 
         with (
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
-            patch("sdk_tooling.xcframework.run", return_value="rustc 1.99.1 fixture"),
             patch.object(self.builder, "prepare_dependencies") as dependencies,
             patch(
                 "sdk_tooling.xcframework.compile_darwin_slices", side_effect=cached_build
@@ -886,7 +894,6 @@ class NativeInputsTests(unittest.TestCase):
         after = before | {inspector: "replacement"}
         with (
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
-            patch("sdk_tooling.xcframework.run", return_value="rustc 1.99.1 fixture"),
             patch.object(self.builder, "tool_inputs", side_effect=[before, after]),
             patch.object(self.builder, "prepare_dependencies") as dependencies,
             patch.object(self.builder, "_production_sources", return_value=self.production),
@@ -927,9 +934,10 @@ class NativeInputsTests(unittest.TestCase):
         units = dict.fromkeys(self.builder.targets, [FIXTURE_UNIT])
         with (
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
-            patch("sdk_tooling.xcframework.run", return_value="rustc 1.99.1 fixture"),
             patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
+            patch.object(self.builder, "dependency_provenance", return_value={}),
             patch.object(self.builder, "_production_sources", return_value=self.production),
+            patch.object(self.builder, "_verify_framework"),
             patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=(libraries, units)),
             patch("sdk_tooling.xcframework.abi_probe_architecture", return_value="arm64"),
             patch("sdk_tooling.macos_framework.create_xcframework") as assemble,
@@ -944,6 +952,57 @@ class NativeInputsTests(unittest.TestCase):
         )
         self.assertEqual(assemble.call_args.kwargs["libraries"], libraries)
         self.assertFalse((self.root / "ThirdParty/fixture-registry-1.0.0").exists())
+        publish.assert_not_called()
+        self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
+
+    def test_build_rechecks_the_selected_compiler_before_publication(self):
+        launcher = self.write("compiler/rustc.exe" if os.name == "nt" else "compiler/rustc", "")
+        launcher.chmod(0o755)
+        selection = str(launcher.relative_to(self.root))
+        environment = {"CARGO_BUILD_RUSTC": selection}
+        accepted = hashes(files(self.root / "Artifacts"), self.root)
+        graph = Mock(workspace_packages=[])
+        graph.configure_remaps.side_effect = self.fixture_remaps
+        notices = Mock(registry_notices=lambda **_: {})
+
+        def verify_staged_framework(output, record, **_):
+            self.assertEqual(record["compiler"], self.compiler.report)
+            self.runtime_notices.return_value = (
+                self.runtime_files,
+                self.compiler._replace(report=self.compiler.report.replace("21.0.1", "21.0.2")),
+            )
+
+        with (
+            patch.object(xcframework.sys, "platform", "darwin"),
+            patch.object(
+                xcframework, "framework_inspector", return_value=nullcontext(Mock())
+            ) as inspector,
+            patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
+            patch.object(self.builder, "dependency_provenance", return_value={}),
+            patch.object(self.builder, "_production_sources", return_value=self.production),
+            patch.object(self.builder, "_verify_framework", side_effect=verify_staged_framework),
+            patch.object(xcframework, "compile_darwin_slices", return_value=([], {})) as cargo,
+            patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
+            patch.object(
+                macos_framework,
+                "create_xcframework",
+                side_effect=lambda output, *a, **kw: output.mkdir(),
+            ),
+            patch.object(xcframework, "publish_framework") as publish,
+            self.assertRaisesRegex(ValueError, "Rust compiler changed during build"),
+        ):
+            self.builder.build(environment)
+
+        build_env = cargo.call_args.kwargs["env"]
+        self.assertEqual(build_env["RUSTC"], str(launcher))
+        self.assertNotIn("CARGO_BUILD_RUSTC", build_env)
+        self.assertEqual(environment, {"CARGO_BUILD_RUSTC": selection})
+        self.assertIs(inspector.call_args.kwargs["env"], build_env)
+        self.assertIs(self.open_receipt_tool.call_args.kwargs["env"], build_env)
+        self.assertEqual(graph.configure_remaps.call_args.kwargs["sysroot"], self.compiler.sysroot)
+        self.assertEqual(self.runtime_notices.call_count, 2)
+        for capture in self.runtime_notices.call_args_list:
+            self.assertIs(capture.args[1], build_env)
         publish.assert_not_called()
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
 
@@ -1000,7 +1059,6 @@ class NativeInputsTests(unittest.TestCase):
             with (
                 self.subTest(failure=failure),
                 patch("sdk_tooling.xcframework.sys.platform", "darwin"),
-                patch.object(xcframework, "run", return_value="rustc 1.99.1 fixture"),
                 patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
                 patch.object(self.builder, "dependency_provenance", return_value=provenance),
                 patch.object(self.builder, "_production_sources", return_value=self.production),
@@ -1228,7 +1286,7 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(self.builder, "compile_abi_probe"),
             patch.object(self.builder, "run_abi_probe"),
             patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
-            patch.object(xcframework.subprocess, "run"),
+            patch.object(subprocess, "run"),
             patch.object(xcframework, "file_sha256", wraps=xcframework.file_sha256) as digest,
         ):
             self.builder.verify()
@@ -1287,7 +1345,7 @@ class NativeInputsTests(unittest.TestCase):
         self.accept([])
         self.write("crates/core/src/lib.rs", "pub fn changed_runtime() {}")
         with (
-            patch("sdk_tooling.xcframework.subprocess.run") as run,
+            patch.object(subprocess, "run") as run,
             self.assertRaisesRegex(ValueError, "Production source"),
         ):
             self.builder.verify()

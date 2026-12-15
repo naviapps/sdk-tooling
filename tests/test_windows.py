@@ -1,5 +1,7 @@
 import ctypes
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -8,9 +10,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sdk_tooling import rust_tools, windows, windows_delivery, windows_msvc, workspaces
+from sdk_tooling import (
+    runtime_notices,
+    rust_tools,
+    windows,
+    windows_delivery,
+    windows_msvc,
+    workspaces,
+)
 from sdk_tooling.artifacts import file_sha256, files, hashes, publish, stage_native
-from sdk_tooling.ffi import CARGO_BUILD_RECEIPT
+from sdk_tooling.ffi import CARGO_BUILD_RECEIPT, FfiProduct
 from sdk_tooling.registry_sources import RegistryInputs
 from sdk_tooling.windows import (
     MSVC_TARGETS,
@@ -23,6 +32,18 @@ from sdk_tooling.windows import (
 )
 from tests.cargo_build_fixtures import FIXTURE_PACKAGE, FIXTURE_UNIT, fixture_dependencies
 from tests.filesystem_fixtures import write_pe
+
+FIXTURE_COMPILER_REVISION = "a" * 40
+
+
+def compiler_report(host, revision=FIXTURE_COMPILER_REVISION):
+    return (
+        "rustc 1.99.1 fixture\n"
+        f"commit-hash: {revision}\n"
+        f"host: {host}\n"
+        "release: 1.99.1\n"
+        "LLVM version: 22.1.0\n"
+    )
 
 
 def x64_msvc_fixture(root):
@@ -406,26 +427,52 @@ class WindowsToolsTests(unittest.TestCase):
 
 class WindowsPublicationTests(unittest.TestCase):
     def fixture(self, root):
+        rustc = root / ("rustc.exe" if os.name == "nt" else "rustc")
+        rustc.touch(mode=0o755)
+        sysroot = root / "sysroot"
+        (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n')
+        runtime = {name: f"Rust {name}\r\n".encode() for name in runtime_notices.RUNTIME_NOTICES}
+        manifest = {
+            "version": "1.99.1",
+            "provenance": {
+                "repository": runtime_notices.RUST_REPOSITORY,
+                "revision": FIXTURE_COMPILER_REVISION,
+            },
+            "files": {name: runtime_notices.notice_record(data) for name, data in runtime.items()},
+        }
+        runtime["provenance.json"] = json.dumps(manifest).encode()
+        library_notice = runtime_notices.LIBRARY_NOTICE
+        installed_notice = sysroot / "share/doc/rust" / library_notice
+        installed_notice.parent.mkdir(parents=True)
+        installed_notice.write_bytes(runtime[library_notice])
         original = {
             "LICENSE": b"retained\n",
             "ThirdParty/notice.txt": b"original\r\nnotice",
-            "ThirdParty/Rust/provenance.json": b'{"version": "1.99.1"}\n',
+            **{
+                f"ThirdParty/Rust/{name}": data
+                for name, data in runtime.items()
+                if name != library_notice
+            },
         }
         for name, content in original.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
-        return SimpleNamespace(
+        builder = SimpleNamespace(
             root=root,
+            rustc=rustc,
+            sysroot=sysroot,
             compiler="1.99.1",
             package="fixture-ffi",
             library="fixture",
             ffi=root / "crates/ffi",
+            notice_root=root / "ThirdParty",
             symbol_prefix="fixture_",
             prepare_dependencies=Mock(return_value=(Mock(), object())),
             capture_notices=Mock(
                 return_value=original
                 | {
+                    f"ThirdParty/Rust/{library_notice}": runtime[library_notice],
                     "ThirdParty/fixture-1.0.0/original/LICENSE": b"upstream\r\nlicense\r\n",
                     "ThirdParty/registry-notices.json": b'[{"directory": "fixture-1.0.0"}]\n',
                 }
@@ -436,6 +483,26 @@ class WindowsPublicationTests(unittest.TestCase):
                 side_effect=lambda env, targets, **_: fixture_dependencies(*targets)
             ),
         )
+        builder.capture_runtime_notices = Mock(
+            side_effect=lambda env: FfiProduct.capture_runtime_notices(builder, env)
+        )
+        return builder
+
+    def rustc_output(self, command, *, cwd, env, sysroot, report, target_libdir=None, **options):
+        self.assertEqual(command[0], env["RUSTC"])
+        self.assertEqual(cwd, sysroot.parent)
+        self.assertNotIn("CARGO_BUILD_RUSTC", env)
+        match command[1:]:
+            case ["--version", "--verbose"]:
+                return report.replace("\n", "\r\n").encode()
+            case ["--print", "sysroot"]:
+                return str(sysroot).encode()
+            case ["--print", "target-libdir", "--target", target]:
+                self.assertIsNotNone(target_libdir)
+                self.assertEqual(target, MSVC_TARGETS["x64"])
+                self.assertTrue(options["text"])
+                return str(target_libdir)
+        self.fail(f"Unexpected Rust compiler query: {command}")
 
     def test_abi_probe_rejects_replaced_inputs_before_compiling(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -563,20 +630,24 @@ class WindowsPublicationTests(unittest.TestCase):
 
     def build(self, builder, *, environment=None, probe=None, **options):
         options.setdefault("inspect", lambda path: {"exports": ["fixture_run"]})
+        target = MSVC_TARGETS[options.get("architecture", "arm64")]
         with (
-            patch("sdk_tooling.windows.sys.platform", "win32"),
+            patch.object(windows, "sys", SimpleNamespace(platform="win32")),
             patch(
                 "sdk_tooling.windows.subprocess.check_output",
-                return_value="rustc 1.99.1 fixture\nhost: aarch64-pc-windows-msvc\n",
+                side_effect=lambda command, **kwargs: self.rustc_output(
+                    command, sysroot=builder.sysroot, report=compiler_report(target), **kwargs
+                ),
             ),
             patch("sdk_tooling.windows.compile_units", side_effect=self.compile),
             patch("sdk_tooling.windows.cargo_build_receipt", return_value=nullcontext(Mock())),
             patch("sdk_tooling.windows.probe_abi", side_effect=probe),
         ):
-            target = MSVC_TARGETS[options.get("architecture", "arm64")]
             graph, _ = builder.prepare_dependencies.return_value
             graph.configure_remaps.return_value = builder.dependency_provenance({}, [target])
-            return build_library(builder, environment or {}, **options)
+            return build_library(
+                builder, {"PATH": str(builder.root)} | (environment or {}), **options
+            )
 
     def test_x64_acceptance_reuses_the_arm64_receipt_helper_and_rejects_tampering(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -589,7 +660,8 @@ class WindowsPublicationTests(unittest.TestCase):
         builder.abi_headers = lambda *, windows: [header]
         builder.build_sources = lambda: hashes([header], root)
         env, tools = x64_msvc_fixture(root / "VC")
-        rustc = root / "rustc.exe"
+        rustc = tools / builder.rustc.name
+        rustc.touch(mode=0o755)
         std = root / "target-std"
         std.mkdir()
         (std / "libstd-fixture.rlib").touch()
@@ -659,18 +731,19 @@ class WindowsPublicationTests(unittest.TestCase):
             )
 
         with (
-            patch.object(windows.sys, "platform", "win32"),
+            patch.object(windows, "sys", SimpleNamespace(platform="win32")),
             patch.object(windows, "host_architecture", return_value="arm64"),
             patch.object(windows, "native_msvc_environment", side_effect=msvc) as select_msvc,
-            patch.object(windows.shutil, "which", return_value=str(rustc)),
             patch.object(
                 windows.subprocess,
                 "check_output",
-                side_effect=[
-                    f"rustc 1.99.1 fixture\nhost: {native}\n",
-                    str(std),
-                ]
-                * 2,
+                side_effect=lambda command, **options: self.rustc_output(
+                    command,
+                    sysroot=builder.sysroot,
+                    report=compiler_report(native),
+                    target_libdir=std,
+                    **options,
+                ),
             ),
             patch.object(windows, "compile_units", side_effect=compile),
             patch.object(windows, "probe_abi"),
@@ -736,15 +809,27 @@ class WindowsPublicationTests(unittest.TestCase):
         include = builder.ffi / "include"
         include.mkdir(parents=True)
         (include / "fixture.h").write_text("int fixture_run(void);\n")
+        selected = root / "selected" / builder.rustc.name
+        selected.parent.mkdir()
+        selected.touch(mode=0o755)
+        environment = {"CARGO_BUILD_RUSTC": str(selected)}
 
         with patch("sdk_tooling.windows.inspect_pe", return_value={"imports": []}) as inspect:
-            built = self.build(builder, inspect=None)
+            built = self.build(builder, inspect=None, environment=environment)
         inspect.assert_called_once()
         library, machine, symbols = inspect.call_args.args
         self.assertTrue(library.parent.parent.name.startswith("stage-"))
         self.assertEqual(library.name, "fixture.dll")
         self.assertEqual((machine, symbols), (0xAA64, {"fixture_run"}))
         self.assertTrue(inspect.call_args.kwargs["require_static_crt"])
+        for env in [
+            inspect.call_args.kwargs["env"],
+            builder.prepare_dependencies.call_args.args[0],
+            *(call.args[0] for call in builder.capture_runtime_notices.call_args_list),
+        ]:
+            self.assertEqual(env["RUSTC"], str(selected))
+            self.assertNotIn("CARGO_BUILD_RUSTC", env)
+        self.assertEqual(environment, {"CARGO_BUILD_RUSTC": str(selected)})
         _, receipt = verify_artifact(builder)
         self.assertEqual(built.name, "win-arm64")
         self.assertEqual(receipt["inspection"], {"exports": ["fixture_run"]})
@@ -848,17 +933,29 @@ class WindowsPublicationTests(unittest.TestCase):
         initial, recheck = builder.capture_notices.call_args_list
         registry_inputs = initial.kwargs["registry_inputs"]
         self.assertIs(registry_inputs, graph.configure_remaps.call_args.kwargs["registry_inputs"])
+        self.assertEqual(builder.sysroot, graph.configure_remaps.call_args.kwargs["sysroot"])
         self.assertIs(registry_inputs, recheck.kwargs["registry_inputs"])
         self.assertIs(
             registry_inputs,
             builder.dependency_provenance.call_args_list[-2].kwargs["registry_inputs"],
         )
         reverify.assert_called_once_with(registry_inputs)
+        self.assertEqual(builder.capture_runtime_notices.call_count, 2)
+        for call in builder.capture_runtime_notices.call_args_list:
+            self.assertEqual(call.args[0]["CARGO_TARGET_DIR"], str(result.parent / "target"))
+        notices = builder.capture_notices.return_value
         for call in (initial, recheck):
             self.assertIs(call.args[0], notice_graph)
-            self.assertEqual(call.args[1]["CARGO_TARGET_DIR"], str(result.parent / "target"))
+            self.assertEqual(
+                {f"ThirdParty/Rust/{name}": data for name, data in call.args[1].items()},
+                {
+                    name: data
+                    for name, data in notices.items()
+                    if name.startswith("ThirdParty/Rust/")
+                },
+            )
+        self.assertIsNot(initial.args[1], recheck.args[1])
         self.assertEqual(hashes([root / "LICENSE", *files(root / "ThirdParty")], root), sources)
-        notices = builder.capture_notices.return_value
         installed = {
             path.relative_to(result).as_posix(): path.read_bytes()
             for path in [result / "LICENSE", *files(result / "ThirdParty")]
@@ -906,7 +1003,7 @@ class WindowsPublicationTests(unittest.TestCase):
             self.assertTrue((result / "not-owned.txt").exists())
 
     def test_staging_input_change_cannot_replace_candidate(self):
-        for what in ("source", "dependency", "notice"):
+        for what in ("source", "dependency", "compiler", "notice"):
             with self.subTest(what=what), tempfile.TemporaryDirectory() as temporary:
                 builder = self.fixture(Path(temporary).resolve())
                 result = self.build(builder)
@@ -921,6 +1018,10 @@ class WindowsPublicationTests(unittest.TestCase):
                         builder.dependency_provenance = lambda env, targets, **_: {
                             "source": "changed"
                         }
+                    elif what == "compiler":
+                        replacement = builder.sysroot.with_name("replacement-sysroot")
+                        shutil.copytree(builder.sysroot, replacement)
+                        builder.sysroot = replacement
                     else:
                         builder.capture_notices.return_value = notices | {
                             "ThirdParty/fixture-1.0.0/original/LICENSE": b"changed notice"
@@ -934,7 +1035,7 @@ class WindowsPublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             builder = self.fixture(Path(temporary).resolve())
             with (
-                patch("sdk_tooling.windows.sys.platform", "darwin"),
+                patch.object(windows, "sys", SimpleNamespace(platform="darwin")),
                 self.assertRaisesRegex(ValueError, "native Windows worker"),
             ):
                 build_library(builder, {})
@@ -946,8 +1047,9 @@ class WindowsPublicationTests(unittest.TestCase):
         builder = self.fixture(root)
         env, tools = x64_msvc_fixture(root / "VC")
         env["RUSTC"] = "inherited-rustc"
-        rustc = root / "rustc.exe"
-        rustc.touch()
+        env["CARGO_BUILD_RUSTC"] = "inherited-cargo-rustc"
+        rustc = tools / builder.rustc.name
+        rustc.touch(mode=0o755)
         std = root / "target-std"
         std.mkdir()
         arm64 = "aarch64-pc-windows-msvc"
@@ -963,6 +1065,7 @@ class WindowsPublicationTests(unittest.TestCase):
         def compile(*, graph, target, library, env, rustc_args, receipt_tool):
             self.assertEqual(target, x64)
             self.assertEqual(env["RUSTC"], str(rustc))
+            self.assertNotIn("CARGO_BUILD_RUSTC", env)
             self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
             self.assertEqual(
                 env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"], str(tools / "link.exe")
@@ -977,28 +1080,31 @@ class WindowsPublicationTests(unittest.TestCase):
                 receipt_tool=receipt_tool,
             )
 
-        for host, compiler_host, target_installed, selected_tools, failure in (
-            ("x64", arm64, False, tools, "ARM64"),
-            ("arm64", arm64, False, root, "MSVC tools differ"),
-            ("arm64", x64, False, tools, "pinned native Rust compiler"),
-            ("arm64", arm64, False, tools, "Rust standard library"),
-            ("arm64", arm64, True, tools, None),
+        pinned = compiler_report(arm64)
+        for host, report, target_installed, selected_tools, failure in (
+            ("x64", pinned, False, tools, "ARM64"),
+            ("arm64", pinned, False, root, "MSVC tools differ"),
+            ("arm64", compiler_report(x64), False, tools, "pinned native Rust compiler"),
+            ("arm64", pinned + f"host: {x64}\n", False, tools, "pinned native Rust compiler"),
+            ("arm64", compiler_report(arm64, "b" * 40), False, tools, "retained notice release"),
+            ("arm64", pinned, False, tools, "Rust standard library"),
+            ("arm64", pinned, True, tools, None),
         ):
             if target_installed:
                 (std / "libstd-fixture.rlib").touch()
             with (
                 self.subTest(failure=failure),
-                patch("sdk_tooling.windows.sys.platform", "win32"),
+                patch.object(windows, "sys", SimpleNamespace(platform="win32")),
                 patch("sdk_tooling.windows.host_architecture", return_value=host),
                 patch(
-                    "sdk_tooling.windows.shutil.which",
-                    side_effect=lambda name, *, path: str(
-                        rustc if name == "rustc" else tools / name
-                    ),
-                ),
-                patch(
                     "sdk_tooling.windows.subprocess.check_output",
-                    side_effect=[f"rustc 1.99.1 fixture\nhost: {compiler_host}\n", str(std)],
+                    side_effect=lambda command, **options: self.rustc_output(
+                        command,
+                        sysroot=builder.sysroot,
+                        report=report,
+                        target_libdir=std,
+                        **options,
+                    ),
                 ) as probe,
                 patch("sdk_tooling.windows.compile_units", side_effect=compile) as run,
                 patch("sdk_tooling.windows.probe_abi") as abi_probe,
@@ -1011,6 +1117,7 @@ class WindowsPublicationTests(unittest.TestCase):
                     side_effect=[nullcontext(produced), nullcontext(reopened)],
                 ) as evidence,
             ):
+                builder.prepare_dependencies.reset_mock()
                 graph, _ = builder.prepare_dependencies.return_value
                 graph.configure_remaps.return_value = fixture_dependencies(x64)
 
@@ -1025,8 +1132,10 @@ class WindowsPublicationTests(unittest.TestCase):
                     )
 
                 if failure:
-                    with self.assertRaisesRegex(ValueError, failure):
+                    error = RuntimeError if failure == "retained notice release" else ValueError
+                    with self.assertRaisesRegex(error, failure):
                         build()
+                    builder.prepare_dependencies.assert_not_called()
                     run.assert_not_called()
                     native_msvc.assert_not_called()
                     evidence.assert_not_called()
@@ -1039,7 +1148,10 @@ class WindowsPublicationTests(unittest.TestCase):
                         [call.args[0] for call in probe.call_args_list],
                         [
                             [str(rustc), "--version", "--verbose"],
+                            [str(rustc), "--print", "sysroot"],
                             [str(rustc), "--print", "target-libdir", "--target", x64],
+                            [str(rustc), "--version", "--verbose"],
+                            [str(rustc), "--print", "sysroot"],
                         ],
                     )
                     produced.verify.assert_called_once_with(
@@ -1050,6 +1162,7 @@ class WindowsPublicationTests(unittest.TestCase):
                         "fixture",
                     )
                     _, receipt = verify_artifact(builder, "x64", environment=env)
+                    self.assertEqual(receipt["compiler"], pinned)
                     reopened.verify.assert_called_once_with(
                         {x64: [FIXTURE_UNIT]},
                         fixture_dependencies(x64),

@@ -28,7 +28,6 @@ from .registry_sources import (
     lock_index,
     locked_metadata,
     locked_package,
-    offline_command,
     select_notices,
     select_targets,
 )
@@ -517,21 +516,12 @@ class CargoDependencies:
             remaps,
         )
 
-    def configure_remaps(self, env, *, registry_inputs=None):
+    def configure_remaps(self, env, *, sysroot, registry_inputs=None):
         """Set stable remaps from the same verified inputs returned as provenance."""
         if registry_inputs is None:
             registry_inputs = RegistryInputs(self._archive_index)
         flags = rustflags(env)
-        sysroot = Path(
-            offline_command(
-                ["rustc", "--print", "sysroot"],
-                self.root,
-                self.env,
-                operation="Rust compiler sysroot",
-            )
-            .decode()
-            .strip()
-        )
+        sysroot = Path(sysroot)
         if not sysroot.is_absolute() or not sysroot.is_dir():
             raise RuntimeError("Compiler did not report an installed absolute sysroot")
         provenance, remaps = self._dependency_inputs(registry_inputs)

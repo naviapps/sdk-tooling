@@ -173,5 +173,8 @@ def macho_inspector(source, *, cwd=None, env=None):
     with tempfile.TemporaryDirectory(prefix="sdk-macos-inspector-") as temporary:
         directory = Path(temporary).resolve()
         name = "sdk-macos-inspector.exe" if os.name == "nt" else "sdk-macos-inspector"
-        tool = StandaloneTool(source, directory / name, label="Mach-O inspector", cwd=cwd, env=env)
+        rustc = env.get("RUSTC", "rustc") if env is not None else "rustc"
+        tool = StandaloneTool(
+            source, directory / name, label="Mach-O inspector", cwd=cwd, env=env, rustc=rustc
+        )
         yield _MacOSInspector(tool.run, hashlib.sha256(source).hexdigest())

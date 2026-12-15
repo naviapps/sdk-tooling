@@ -220,12 +220,18 @@ class CHeaderTests(unittest.TestCase):
 
     def test_xcframework_builds_share_one_archive_index(self):
         products = {"alpha": Mock(), "beta": Mock()}
-        with patch("sdk_tooling.xcframework.xcframeworks", return_value=products):
+        compiler = str(self.root / "toolchain" / "rustc")
+        with (
+            patch("sdk_tooling.xcframework.xcframeworks", return_value=products),
+            patch("sdk_tooling.__main__.os", Mock(environ={"CARGO_BUILD_RUSTC": compiler})),
+            patch("sdk_tooling.ffi.shutil.which", return_value=compiler),
+        ):
             self.assertEqual(main(["xcframework"]), 0)
 
         options = products["alpha"].build.call_args.kwargs
         self.assertIsInstance(options["archive_index"], RegistryArchiveIndex)
-        products["beta"].build.assert_called_once_with(**options)
+        self.assertEqual(products["alpha"].build.call_args.args, ({"RUSTC": compiler},))
+        products["beta"].build.assert_called_once_with({"RUSTC": compiler}, **options)
 
     def test_late_generator_failure_preserves_all_existing_outputs(self):
         self.write("crates/ffi/cbindgen.toml", b'language = "C"\n[parse]\nparse_deps = true\n')

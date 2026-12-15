@@ -26,6 +26,7 @@ class RustCompiler(NamedTuple):
     version: str
     revision: str
     sysroot: Path
+    report: str = ""
 
 
 def _read_file(path, limit):
@@ -331,6 +332,7 @@ def library_notice_with_compiler(root, manifest, version, *, env=None, compiler=
     expected = _retained_revision(manifest, version)
     recorded = _file_records(manifest)[LIBRARY_NOTICE]
     report = _rustc(root, "--version", "--verbose", env=env, compiler=compiler)
+    report = report.replace("\r\n", "\n").replace("\r", "\n")
     revision = _compiler_report_revision(report, version)
     if revision != expected:
         raise ValueError("Rust compiler differs from the retained notice release and commit")
@@ -345,7 +347,7 @@ def library_notice_with_compiler(root, manifest, version, *, env=None, compiler=
     if resolved != notice:
         raise ValueError("Rust compiler library notice contains a symlink")
     data = verified_notice(_read_file(notice, recorded["bytes"]), manifest, LIBRARY_NOTICE)
-    return data, RustCompiler(report.strip().splitlines()[0], version, revision, sysroot)
+    return data, RustCompiler(report.strip().splitlines()[0], version, revision, sysroot, report)
 
 
 def notice_files(root, directory, *, env=None, compiler=None, exact=False):

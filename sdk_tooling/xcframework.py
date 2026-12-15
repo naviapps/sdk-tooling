@@ -4,7 +4,6 @@ import json
 import os
 import plistlib
 import re
-import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -28,6 +27,7 @@ from .ffi import (
     DARWIN_TARGETS,
     FfiProduct,
     cargo_build_receipt,
+    select_build_rustc,
     tool_input_hashes,
 )
 from .manifest import (
@@ -71,10 +71,6 @@ def framework_receipt_sessions():
             return nullcontext(tools[key])
 
         yield open_receipt
-
-
-def run(*arguments, env=None, cwd=None):
-    return subprocess.check_output(list(map(str, arguments)), env=env, cwd=cwd, text=True).strip()
 
 
 def abi_probe_architecture():
@@ -457,6 +453,7 @@ class XcframeworkBuilder(FfiProduct):
         if sys.platform != "darwin":
             raise ValueError("XCFramework generation requires native macOS tools")
         environment = dict(env or os.environ, MACOSX_DEPLOYMENT_TARGET=self.minimum_macos)
+        select_build_rustc(self.root, environment)
         if archive_index is None:
             archive_index = RegistryArchiveIndex()
         with (
@@ -502,16 +499,21 @@ class XcframeworkBuilder(FfiProduct):
         return self.artifact.is_dir(), hashes(paths, self.root)
 
     def _build(self, env, *, inspector, archive_index, receipt_tool, tool_inputs):
-        compiler = run("rustc", "--version", "--verbose", env=env)
-        if not compiler.startswith("rustc " + self.compiler + " "):
+        runtime_files, compiler = self.capture_runtime_notices(env)
+        compiler_report = compiler.report.strip()
+        if not compiler_report.startswith("rustc " + self.compiler + " "):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
         before = self.build_sources()
         graph, notice_graph = self.prepare_dependencies(
             env, targets=self.targets, archive_index=archive_index
         )
         registry_inputs = RegistryInputs(archive_index)
-        notice_files = self.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
-        dependencies = graph.configure_remaps(env, registry_inputs=registry_inputs)
+        notice_files = self.capture_notices(
+            notice_graph, runtime_files, registry_inputs=registry_inputs
+        )
+        dependencies = graph.configure_remaps(
+            env, sysroot=compiler.sysroot, registry_inputs=registry_inputs
+        )
         script_roots = self._build_script_roots(graph.workspace_packages)
         before_directories = self._build_script_inventory(script_roots)[1]
         previous_outputs = self._installed_product()
@@ -565,7 +567,7 @@ class XcframeworkBuilder(FfiProduct):
             record = dict(
                 schema=macos_framework.FRAMEWORK_RECEIPT_SCHEMA,
                 configuration=self.configuration,
-                compiler=compiler,
+                compiler=compiler_report,
                 deploymentTarget=self.minimum_macos,
                 linkage="dynamic-framework",
                 architectures=["arm64", "x86_64"],
@@ -583,13 +585,6 @@ class XcframeworkBuilder(FfiProduct):
             )
             receipt = stage / self.receipt.name
             write_json(receipt, record)
-            if (
-                self.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
-                != notice_files
-            ):
-                raise ValueError(
-                    "Third-party notices changed during build; staged output was not installed"
-                )
             placement = _framework_placement(output)
             self._verify_framework(
                 output, record, relative_to=work, env=env, inspect_native=True, inspector=inspector
@@ -607,6 +602,20 @@ class XcframeworkBuilder(FfiProduct):
             ):
                 raise ValueError(
                     "SDK source or artifact changed during build; staged output was not installed"
+                )
+            final_runtime_files, final_compiler = self.capture_runtime_notices(env)
+            if final_compiler != compiler:
+                raise ValueError(
+                    "Rust compiler changed during build; staged output was not installed"
+                )
+            if (
+                self.capture_notices(
+                    notice_graph, final_runtime_files, registry_inputs=registry_inputs
+                )
+                != notice_files
+            ):
+                raise ValueError(
+                    "Third-party notices changed during build; staged output was not installed"
                 )
             registry_inputs.reverify()
 

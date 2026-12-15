@@ -27,7 +27,7 @@ from sdk_tooling.cargo import (
     runtime_notice_files_with_compiler,
     runtime_notice_inputs,
 )
-from sdk_tooling.ffi import FfiProduct
+from sdk_tooling.ffi import FfiProduct, select_build_rustc
 from tests.filesystem_fixtures import symlink_or_skip
 
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
@@ -36,6 +36,21 @@ TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-pc-windows-ms
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class BuildCompilerTests(unittest.TestCase):
+    def test_explicit_and_environment_compilers_use_sdk_relative_paths(self):
+        root = Path.cwd() / "sdk fixture"
+        env = {"RUSTC": "bin/rustc", "CARGO_BUILD_RUSTC": "other", "PATH": "toolchain/bin"}
+
+        with patch("sdk_tooling.ffi.shutil.which", side_effect=lambda command: command) as which:
+            self.assertEqual(select_build_rustc(root, env), str(root / "bin" / "rustc"))
+            which.assert_called_once_with(env["RUSTC"])
+            self.assertNotIn("CARGO_BUILD_RUSTC", env)
+            self.assertEqual(
+                select_build_rustc(root, env, compiler="rustc"),
+                str(root / "toolchain" / "bin" / "rustc"),
+            )
 
 
 class SymlinkFixtureTests(unittest.TestCase):
@@ -260,8 +275,6 @@ class CargoTests(unittest.TestCase):
                     "resolve": {"nodes": nodes},
                 }
             ).encode()
-        if arguments == ["rustc", "--print", "sysroot"]:
-            return str(self.sysroot).encode()
         if arguments[0] == "git":
             inspection = list(registry_sources._GIT_INSPECTION_OPTIONS)
             if arguments[1 : 1 + len(inspection)] == inspection:
@@ -367,7 +380,9 @@ class CargoTests(unittest.TestCase):
         snapshot = notices.registry_notices(registry_inputs=registry_inputs)
         self.assertIn("other-only-1.2.3", snapshot)
         self.assertFalse((self.root / "ThirdParty").exists())
-        receipt = dependencies.configure_remaps(self.env.copy(), registry_inputs=registry_inputs)
+        receipt = dependencies.configure_remaps(
+            self.env.copy(), sysroot=self.sysroot, registry_inputs=registry_inputs
+        )
         self.assertCountEqual(
             [call.args[0].name for call in tree_reads.call_args_list],
             ["public-dep-1.2.3", "other-only-1.2.3"],
@@ -906,7 +921,7 @@ class CargoTests(unittest.TestCase):
     def test_postbuild_provenance_rechecks_the_same_git_dependency_instance(self):
         self.add_git()
         dependencies = self.dependencies()
-        dependencies.configure_remaps({})
+        dependencies.configure_remaps({}, sysroot=self.sysroot)
         (self.git_root / "crates/private/build.rs").write_text("changed after validation")
         with self.assertRaisesRegex(RuntimeError, "bytes differ"):
             dependencies.provenance()
@@ -926,7 +941,7 @@ class CargoTests(unittest.TestCase):
             self.dependencies().provenance()
         self.locked.extend((selected, selected))
         with self.assertRaisesRegex(RuntimeError, "exact Cargo.lock"):
-            self.dependencies().configure_remaps({})
+            self.dependencies().configure_remaps({}, sysroot=self.sysroot)
 
     def test_external_path_patch_is_not_treated_as_a_workspace_dependency(self):
         package = copy.deepcopy(self.core)
@@ -948,11 +963,12 @@ class CargoTests(unittest.TestCase):
         original = env["RUSTFLAGS"]
         self.calls.clear()
         with patch.object(cargo_module, "_read", wraps=cargo_module._read) as read:
-            self.assertEqual(dependencies.configure_remaps(env), published)
+            self.assertEqual(dependencies.configure_remaps(env, sysroot=self.sysroot), published)
         self.assertEqual(
             sum(call.args[0] == self.root / "Cargo.lock" for call in read.call_args_list), 1
         )
         git_commands = [args for args, _ in self.calls if args[0] == "git"]
+        self.assertEqual(len(git_commands), len(self.calls))
         self.assertEqual(len(git_commands), 3)
         prefix = ["git", *registry_sources._GIT_INSPECTION_OPTIONS]
         self.assertTrue(all(args[: len(prefix)] == prefix for args in git_commands))
@@ -974,17 +990,17 @@ class CargoTests(unittest.TestCase):
             self.assertTrue(
                 any(flag.startswith("--remap-path-prefix=" + str(path) + "=") for flag in flags)
             )
-        dependencies.configure_remaps(env)
+        dependencies.configure_remaps(env, sysroot=self.sysroot)
         self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), flags)
 
     def test_encoded_flags_keep_precedence_over_plain_flags(self):
         dependencies = self.dependencies()
         env = {"CARGO_ENCODED_RUSTFLAGS": "-C\x1flto=thin", "RUSTFLAGS": "--unused-original"}
-        dependencies.configure_remaps(env)
+        dependencies.configure_remaps(env, sysroot=self.sysroot)
         self.assertTrue(env["CARGO_ENCODED_RUSTFLAGS"].startswith("-C\x1flto=thin\x1f"))
         self.assertEqual(env["RUSTFLAGS"], "--unused-original")
         env = {"CARGO_ENCODED_RUSTFLAGS": "", "RUSTFLAGS": "--unused-original"}
-        dependencies.configure_remaps(env)
+        dependencies.configure_remaps(env, sysroot=self.sysroot)
         self.assertNotIn("--unused-original", env["CARGO_ENCODED_RUSTFLAGS"])
 
     def test_scoped_notice_root_rejects_parent_paths_and_symlinked_ancestors(self):
@@ -1461,6 +1477,10 @@ class RuntimeRetentionTests(unittest.TestCase):
         self.assertEqual(compiler.version, "1.99.1")
         self.assertEqual(compiler.revision, self.revision)
         self.assertEqual(compiler.sysroot, alias)
+        self.assertEqual(
+            compiler.report,
+            f"rustc 1.99.1 fixture\nrelease: 1.99.1\ncommit-hash: {self.revision}\n",
+        )
         self.assertEqual(self.command.call_count, 2)
 
     def test_bundled_notices_preserve_bytes_and_do_not_mask_a_partial_local_snapshot(self):

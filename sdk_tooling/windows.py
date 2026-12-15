@@ -23,7 +23,7 @@ from .artifacts import (
     write_json,
 )
 from .cargo_build import compile_units, rustflags, verify_units
-from .ffi import CARGO_BUILD_RECEIPT, cargo_build_receipt, tool_input_hashes
+from .ffi import CARGO_BUILD_RECEIPT, cargo_build_receipt, select_build_rustc, tool_input_hashes
 from .registry_sources import RegistryArchiveIndex, RegistryInputs
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
@@ -384,7 +384,6 @@ def _built_artifact(
     parent = destination.parent
     env = dict(env, CARGO_TARGET_DIR=str(parent / "target"), CARGO_PROFILE_RELEASE_STRIP="none")
     compiler_host = target
-    rustc = "rustc"
     if native_host is not None:
         if not supports_target(native_host, architecture):
             raise ValueError("Select native MSVC for the native Windows target or x64 on ARM64")
@@ -400,22 +399,17 @@ def _built_artifact(
         tools = selected
         compiler_host = MSVC_TARGETS[native_host]
         env["RUSTUP_AUTO_INSTALL"] = "0"
-        selected_rustc = shutil.which(rustc, path=env.get("PATH", ""))
-        if not selected_rustc:
-            raise ValueError("Select the pinned native Rust compiler before building")
-        rustc = str(Path(selected_rustc).absolute())
-        env["RUSTC"] = rustc
+    rustc = select_build_rustc(builder.root, env, compiler="rustc" if native_host else None)
     _use_static_crt(env)
     inputs_for = source_inputs or (lambda: builder.build_sources())
     with ExitStack() as resources:
         with build_lock(builder.root / ".native-build"):
             tools_before = tool_inputs()
             toolchain = {"backend": "msvc"}
-            compiler = subprocess.check_output(
-                [rustc, "--version", "--verbose"], cwd=builder.root, env=env, text=True
-            )
-            if not compiler.startswith("rustc " + builder.compiler + " ") or (
-                f"host: {compiler_host}" not in compiler.splitlines()
+            runtime_files, compiler = builder.capture_runtime_notices(env)
+            if not compiler.report.startswith("rustc " + builder.compiler + " ") or (
+                [line for line in compiler.report.splitlines() if line.startswith("host:")]
+                != [f"host: {compiler_host}"]
             ):
                 raise ValueError("Use the pinned native Rust compiler")
             if compiler_host != target:
@@ -437,15 +431,19 @@ def _built_artifact(
                 env, targets=[target], windows_target=target, archive_index=archive_index
             )
             registry_inputs = RegistryInputs(archive_index)
-            dependencies = graph.configure_remaps(env, registry_inputs=registry_inputs)
-            notices = builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
+            dependencies = graph.configure_remaps(
+                env, sysroot=compiler.sysroot, registry_inputs=registry_inputs
+            )
+            notices = builder.capture_notices(
+                notice_graph, runtime_files, registry_inputs=registry_inputs
+            )
             library = (
                 Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
             )
             receipt_tool = resources.enter_context(
                 _cargo_receipt(
                     builder.root,
-                    dict(env, RUSTC=rustc),
+                    env,
                     tools_before[CARGO_BUILD_RECEIPT.as_posix()],
                     target=compiler_host,
                 )
@@ -544,17 +542,21 @@ def _built_artifact(
                     architecture,
                     expected_sha256=expected,
                 )
+                runtime_after, compiler_after = builder.capture_runtime_notices(env)
                 if (
                     inputs_for() != inputs
                     or builder.dependency_provenance(
                         env, targets=[target], registry_inputs=registry_inputs
                     )
                     != dependencies
-                    or builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
+                    or compiler_after != compiler
+                    or builder.capture_notices(
+                        notice_graph, runtime_after, registry_inputs=registry_inputs
+                    )
                     != notices
                 ):
                     raise ValueError(
-                        "Native sources, dependencies or notices changed during Windows staging"
+                        "Native sources, dependencies, compiler or notices changed during Windows staging"
                     )
                 if tool_inputs() != tools_before:
                     raise ValueError("Native build tooling changed during Windows staging")
@@ -565,7 +567,7 @@ def _built_artifact(
                     schema=2,
                     target=target,
                     architecture=architecture,
-                    compiler=compiler,
+                    compiler=compiler.report,
                     inputs=inputs,
                     dependencies=dependencies,
                     cargoBuild={target: units},

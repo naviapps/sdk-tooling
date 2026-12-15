@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -18,7 +19,7 @@ from .cargo import (
     CargoDependencies,
     notice_root,
     registry_notice_files,
-    runtime_notice_files,
+    runtime_notice_files_with_compiler,
 )
 from .cargo_build import CargoBuildReceipt
 from .manifest import MANIFEST, NATIVE_SECTION_INPUT, native_section_sha256
@@ -27,6 +28,26 @@ DARWIN_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc"
 NOTICE_TARGETS = (*DARWIN_TARGETS, WINDOWS_X64_TARGET)
 CARGO_BUILD_RECEIPT = Path("crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs")
+
+
+def select_build_rustc(root, env, *, compiler=None):
+    """Pin build subprocesses to one absolute compiler launcher for this SDK."""
+    root = Path(root).absolute()
+    command = os.fspath(compiler or env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC") or "rustc")
+    path = Path(command)
+    if command == path.name:
+        candidates = (
+            root / directory / path for directory in env.get("PATH", os.defpath).split(os.pathsep)
+        )
+    else:
+        candidates = (root / path,)
+    for candidate in candidates:
+        if selected := shutil.which(str(candidate)):
+            # Keep the launcher name; a rustup proxy may be a symlink to rustup.
+            env["RUSTC"] = selected
+            env.pop("CARGO_BUILD_RUSTC", None)
+            return selected
+    raise ValueError("Select the pinned native Rust compiler before building")
 
 
 @contextmanager
@@ -214,19 +235,19 @@ class FfiProduct:
             inputs[NATIVE_SECTION_INPUT] = native_section_sha256(self.root)
         return inputs
 
-    def capture_notices(self, graph, env, *, registry_inputs=None):
+    def capture_runtime_notices(self, env):
+        """Verify the selected compiler and freeze its original runtime notices."""
+        relative = self.notice_root.relative_to(self.root).as_posix()
+        return runtime_notice_files_with_compiler(self.root, env, notice_directory=relative)
+
+    def capture_notices(self, graph, runtime_files, *, registry_inputs=None):
         """Freeze source originals and the selected registry notices for distribution."""
         relative = self.notice_root.relative_to(self.root).as_posix()
         generated = registry_notice_files(
             graph.registry_notices(notice_directory=relative, registry_inputs=registry_inputs)
         )
         reserved = {PurePosixPath(name).parts[0].casefold() for name in generated}
-        originals = {
-            f"{relative}/Rust/{name}": data
-            for name, data in runtime_notice_files(
-                self.root, env, notice_directory=relative
-            ).items()
-        }
+        originals = {f"{relative}/Rust/{name}": data for name, data in runtime_files.items()}
         for path in files(self.notice_root):
             if path.name == ".DS_Store":
                 continue

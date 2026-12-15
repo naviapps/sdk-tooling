@@ -1,6 +1,7 @@
 """Build, check and package native SDKs."""
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 
 def _xcframework(args, *, root):
     from .c_headers import prepare_generated
+    from .ffi import select_build_rustc
     from .registry_sources import RegistryArchiveIndex
     from .xcframework import (
         framework_inspector,
@@ -20,8 +22,12 @@ def _xcframework(args, *, root):
     prepare_generated(root, product=args.product, verify=args.verify)
     products = [xcframework(root, args.product)] if args.product else xcframeworks(root).values()
     archive_index = RegistryArchiveIndex()
+    env = None
+    if not args.verify:
+        env = os.environ.copy()
+        select_build_rustc(root, env)
     with (
-        framework_inspector(cwd=root) as inspector,
+        framework_inspector(cwd=root, env=env) as inspector,
         framework_receipt_sessions() as receipt_session,
     ):
         for product in products:
@@ -35,7 +41,7 @@ def _xcframework(args, *, root):
                 ):
                     raise ValueError("XCFramework and receipt must use ordinary local paths")
                 try:
-                    product.verify(inspector=inspector, receipt_session=receipt_session)
+                    product.verify(env, inspector=inspector, receipt_session=receipt_session)
                 except (
                     AttributeError,
                     FileNotFoundError,
@@ -48,7 +54,10 @@ def _xcframework(args, *, root):
                 else:
                     continue
             product.build(
-                inspector=inspector, archive_index=archive_index, receipt_session=receipt_session
+                env,
+                inspector=inspector,
+                archive_index=archive_index,
+                receipt_session=receipt_session,
             )
     return 0
 
