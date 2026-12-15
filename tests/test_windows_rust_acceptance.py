@@ -61,6 +61,8 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
     def test_detached_cargo_commands_and_windows_x64_receipt(self):
         self.environment["RUNNER_TEMP"] = str(self.root)
         staged = self.root / "staged"
+        manifest = staged / "fixture/Cargo.toml"
+        build = self.root / "build"
         acceptance = driver.RustAcceptance(self.root, self.environment, disable_incremental=True)
         self.select_environment.assert_called_once_with(
             "arm64", self.environment, target_architecture="x64"
@@ -74,6 +76,8 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         with patch.object(driver.subprocess, "run") as run:
             acceptance.fetch(cwd=staged)
             acceptance.check("--workspace", cwd=staged)
+            acceptance.fetch("--manifest-path", manifest, cwd=staged)
+            acceptance.build("--manifest-path", manifest, "--release", target_dir=build, cwd=staged)
             acceptance.run("fixture.exe", "target.exe")
         options = ("--workspace", "--target", TARGET, "--locked", "--offline")
         self.assertEqual(
@@ -92,6 +96,30 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                     check=True,
                 ),
                 call(("cargo", "test", *options), cwd=staged, env=expected_env, check=True),
+                call(
+                    ("cargo", "fetch", "--locked", "--target", TARGET, "--manifest-path", manifest),
+                    cwd=staged,
+                    env=expected_env,
+                    check=True,
+                ),
+                call(
+                    (
+                        "cargo",
+                        "build",
+                        "--manifest-path",
+                        manifest,
+                        "--release",
+                        "--target",
+                        TARGET,
+                        "--target-dir",
+                        build,
+                        "--locked",
+                        "--offline",
+                    ),
+                    cwd=staged,
+                    env=expected_env,
+                    check=True,
+                ),
                 call(("fixture.exe", "target.exe"), cwd=self.root, env=expected_env, check=True),
             ],
         )

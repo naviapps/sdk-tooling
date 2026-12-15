@@ -667,9 +667,11 @@ and `export_native` to copy the verified inventory to an evidence directory.
 Rust-only Windows drivers can use `windows_rust_acceptance.RustAcceptance` for
 the native x64 environment, locked Cargo checks, source verification and receipt
 provenance. The driver selects its Cargo packages and owns the fixture commands,
-desktop restrictions and fixture evidence. `fetch`, `check` and `run` accept an
-explicit `cwd` for staged source checkouts. `verify_source` rechecks the original
-checkout or captured source and support inputs before publishing a receipt.
+desktop restrictions and fixture evidence. `fetch`, `check`, `build` and `run`
+accept an explicit `cwd` for staged source checkouts. `build` accepts the
+driver's Cargo selection and profile and requires an explicit target directory.
+`verify_source` rechecks the original checkout or captured source and support
+inputs before publishing a receipt.
 Use `fixture_executable` to select an ordinary x64 PE executable from the build
 output and `FixtureInventory` to capture the executable hashes for the receipt.
 Call `verify_unchanged` on the inventory after fixture execution and before

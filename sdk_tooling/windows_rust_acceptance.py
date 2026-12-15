@@ -64,15 +64,20 @@ class RustAcceptance:
     def run(self, *command, cwd=None):
         subprocess.run(command, cwd=self.root if cwd is None else cwd, env=self.env, check=True)
 
-    def fetch(self, *, cwd=None):
+    def fetch(self, *cargo_selection, cwd=None):
         """Fetch the locked x64 graph before offline checks."""
-        self.run(*locked_fetch_args(notice_targets=()), cwd=cwd)
+        self.run(*locked_fetch_args(notice_targets=()), *cargo_selection, cwd=cwd)
 
     def check(self, *cargo_selection, cwd=None):
         """Lint and test the SDK's selected Rust packages on Windows x64."""
         arguments = (*cargo_selection, "--target", TARGET, "--locked", "--offline")
         self.run("cargo", "clippy", *arguments, "--all-targets", "--", "-D", "warnings", cwd=cwd)
         self.run("cargo", "test", *arguments, cwd=cwd)
+
+    def build(self, *cargo_selection, target_dir, cwd=None):
+        """Build the SDK-selected fixtures offline into the supplied target directory."""
+        arguments = ("--target", TARGET, "--target-dir", target_dir, "--locked", "--offline")
+        self.run("cargo", "build", *cargo_selection, *arguments, cwd=cwd)
 
     def output(self, prefix):
         """Create a private evidence directory under the selected output parent."""
