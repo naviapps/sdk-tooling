@@ -131,7 +131,8 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.assertEqual(self.product._verify_receipt.call_count, 2)
         for call in self.product._verify_receipt.call_args_list:
             self.assertEqual(call.args, (json.loads(self.receipt.read_bytes()),))
-            self.assertEqual(call.kwargs, {"inspect_native": True, "inspector": self.inspect})
+            self.assertTrue(call.kwargs["inspect_native"])
+            self.assertIs(call.kwargs["inspector"], self.inspect)
 
     def test_validates_all_archived_products_with_one_inspector_session(self):
         artifact = self.artifact.with_name("CSecond.xcframework")
@@ -157,10 +158,10 @@ class XcframeworkArchiveTests(unittest.TestCase):
 
         self.assertEqual(set(json.loads(index.read_bytes())["artifacts"]), {"CFixture", "CSecond"})
         self.open_inspector.assert_called_once()
-        second._verify_receipt.assert_called_once_with(
-            record, inspect_native=True, inspector=self.inspect
-        )
-        self.assertIs(self.product._verify_receipt.call_args.kwargs["inspector"], self.inspect)
+        first_call = self.product._verify_receipt.call_args
+        second._verify_receipt.assert_called_once_with(record, **first_call.kwargs)
+        self.assertIs(first_call.kwargs["inspector"], self.inspect)
+        self.assertTrue(callable(first_call.kwargs["receipt_session"]))
 
     def test_rejects_source_edits_and_unowned_artifacts(self):
         destination = self.workspace / "archive"

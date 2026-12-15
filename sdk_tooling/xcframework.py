@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from . import c_abi, macos_framework, rust_tools
@@ -54,6 +54,23 @@ def framework_inspector(*, cwd=None, env=None):
         raise ValueError("Expected ordinary Mach-O inspector source")
     with rust_tools.macho_inspector(source.read_bytes(), cwd=cwd, env=env) as inspector:
         yield inspector
+
+
+@contextmanager
+def framework_receipt_sessions():
+    """Share receipt helpers with identical compiler inputs for one operation."""
+    with ExitStack() as stack:
+        tools = {}
+
+        def open_receipt(*, cwd, env, expected_sha256):
+            key = (cwd, frozenset(env.items()), expected_sha256)
+            if key not in tools:
+                tools[key] = stack.enter_context(
+                    cargo_build_receipt(cwd=cwd, env=env, expected_sha256=expected_sha256)
+                )
+            return nullcontext(tools[key])
+
+        yield open_receipt
 
 
 def run(*arguments, env=None, cwd=None):
@@ -312,9 +329,15 @@ class XcframeworkBuilder(FfiProduct):
     def _install_name(self):
         return macos_framework.framework_install_name(self.module)
 
-    def verify(self, env=None, *, inspect_native=True, inspector=None):
+    def verify(self, env=None, *, inspect_native=True, inspector=None, receipt_session=None):
         receipt = json.loads(self.receipt.read_text())
-        self._verify_receipt(receipt, env=env, inspect_native=inspect_native, inspector=inspector)
+        self._verify_receipt(
+            receipt,
+            env=env,
+            inspect_native=inspect_native,
+            inspector=inspector,
+            receipt_session=receipt_session,
+        )
 
     def _verify_receipt(
         self,
@@ -325,6 +348,7 @@ class XcframeworkBuilder(FfiProduct):
         placement=None,
         inspector=None,
         receipt_tool=None,
+        receipt_session=None,
     ):
         env = env or os.environ.copy()
         if macos_framework.framework_receipt_configuration(receipt) != self.configuration:
@@ -339,7 +363,9 @@ class XcframeworkBuilder(FfiProduct):
             )
         if not receipt["compiler"].startswith("rustc " + self.compiler + " "):
             raise ValueError("Native compiler differs from rust-toolchain.toml")
-        with self._cargo_receipt_session(receipt_tool, env, tool_inputs) as verifier:
+        with self._cargo_receipt_session(
+            receipt_tool, env, tool_inputs, receipt_session
+        ) as verifier:
             verify_units(
                 receipt.get("cargoBuild"),
                 receipt.get("dependencies"),
@@ -427,7 +453,7 @@ class XcframeworkBuilder(FfiProduct):
         if file_sha256(library) != expected_sha256:
             raise ValueError("Native framework changed during the ABI probe")
 
-    def build(self, env=None, *, inspector=None, archive_index=None):
+    def build(self, env=None, *, inspector=None, archive_index=None, receipt_session=None):
         if sys.platform != "darwin":
             raise ValueError("XCFramework generation requires native macOS tools")
         environment = dict(env or os.environ, MACOSX_DEPLOYMENT_TARGET=self.minimum_macos)
@@ -438,7 +464,9 @@ class XcframeworkBuilder(FfiProduct):
             self._inspection_session(inspector, environment) as session,
         ):
             tool_inputs = self.tool_inputs()
-            with self._cargo_receipt_session(None, environment, tool_inputs) as receipt_tool:
+            with self._cargo_receipt_session(
+                None, environment, tool_inputs, receipt_session
+            ) as receipt_tool:
                 self._build(
                     environment,
                     inspector=session,
@@ -447,10 +475,11 @@ class XcframeworkBuilder(FfiProduct):
                     tool_inputs=tool_inputs,
                 )
 
-    def _cargo_receipt_session(self, receipt_tool, env, tool_inputs):
+    def _cargo_receipt_session(self, receipt_tool, env, tool_inputs, receipt_session):
         if receipt_tool is not None:
             return nullcontext(receipt_tool)
-        return cargo_build_receipt(
+        open_receipt = cargo_build_receipt if receipt_session is None else receipt_session
+        return open_receipt(
             cwd=self.root, env=env, expected_sha256=tool_inputs[CARGO_BUILD_RECEIPT.as_posix()]
         )
 

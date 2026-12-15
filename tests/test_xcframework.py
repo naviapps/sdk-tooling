@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from sdk_tooling import ffi, macos_framework, rust_tools, windows, xcframework
+from sdk_tooling.__main__ import main
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
 from sdk_tooling.xcframework import MACHO_INSPECTOR, XcframeworkBuilder
@@ -97,35 +98,87 @@ class NativeInputsTests(unittest.TestCase):
         env["CARGO_ENCODED_RUSTFLAGS"] = ""
         return {}
 
-    def accept(self, roots):
-        inputs, directories = self.builder._input_snapshot(
-            self.production, build_script_roots=roots
-        )
-        framework = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework"
+    def accept(self, roots, *, builder=None, production=None):
+        builder = self.builder if builder is None else builder
+        production = self.production if production is None else production
+        inputs, directories = builder._input_snapshot(production, build_script_roots=roots)
+        framework = builder.artifact / "macos-arm64_x86_64" / (builder.module + ".framework")
         (framework / "Resources").mkdir(parents=True, exist_ok=True)
         (framework / "Resources/Info.plist").write_bytes(
             plistlib.dumps(
-                {"MinimumOSVersion": "26.0", "CFBundleIdentifier": self.builder.bundle_identifier}
+                {
+                    "MinimumOSVersion": builder.minimum_macos,
+                    "CFBundleIdentifier": builder.bundle_identifier,
+                }
             )
         )
-        (framework / "CFixture").write_bytes(b"unexecuted fixture")
+        (framework / builder.module).write_bytes(b"unexecuted fixture")
+        dependencies = fixture_dependencies(*builder.targets)
+        dependencies["roots"] = [builder.package]
+        dependencies["packages"][0]["name"] = builder.package
+        unit = FIXTURE_UNIT | {"name": builder.package, "targetName": builder.library}
         receipt = dict(
             schema=3,
-            configuration=self.builder.configuration,
-            productionSources=[p.relative_to(self.root).as_posix() for p in self.production],
+            configuration=builder.configuration,
+            productionSources=[p.relative_to(self.root).as_posix() for p in production],
             buildScriptInputRoots=roots,
             buildScriptInputDirectories=directories,
-            toolInputs=self.builder.tool_inputs(),
+            toolInputs=builder.tool_inputs(),
             inputs=inputs,
-            outputs=hashes(files(self.builder.artifact), self.root),
+            outputs=hashes(files(builder.artifact), self.root),
             compiler="rustc 1.99.1 fixture",
             abiVersion=1,
             abiProbeArchitecture="arm64",
-            dependencies=fixture_dependencies(*self.builder.targets),
-            cargoBuild={target: [FIXTURE_UNIT] for target in self.builder.targets},
+            dependencies=dependencies,
+            cargoBuild={target: [unit] for target in builder.targets},
         )
-        self.builder.receipt.write_text(json.dumps(receipt))
+        builder.receipt.write_text(json.dumps(receipt))
         return receipt
+
+    def test_ensure_reuses_one_compiled_helper_and_rebuilds_only_the_rejected_product(self):
+        for name in ("Cargo.toml", "module.modulemap", "include/fixture.h", "src/lib.rs"):
+            source = (self.root / "crates/ffi" / name).read_text()
+            self.write(
+                "crates/second/" + name.replace("fixture", "second"),
+                source.replace("Fixture", "Second")
+                .replace("FIXTURE", "SECOND")
+                .replace("fixture", "second"),
+            )
+        self.write(
+            "sdk-tooling.toml",
+            NATIVE_SPECIFICATION
+            + NATIVE_SPECIFICATION.replace("fixture", "second")
+            + 'ffi = "crates/second"\nreceipt = "second-build.json"\n',
+        )
+        products = xcframework.xcframeworks(self.root)
+        second = products["second"]
+        self.accept([])
+        record = self.accept([], builder=second, production=[second.ffi / "src/lib.rs"])
+        record["cargoBuild"][second.targets[0]] = [FIXTURE_UNIT]
+        second.receipt.write_text(json.dumps(record))
+
+        inspect = Mock()
+        with (
+            patch("sdk_tooling.c_headers.prepare_generated"),
+            patch.object(xcframework, "cargo_build_receipt", wraps=ffi.cargo_build_receipt),
+            patch.object(xcframework, "framework_inspector", return_value=nullcontext(inspect)),
+            patch.object(macos_framework, "verify_signature"),
+            patch.object(XcframeworkBuilder, "probe_abi"),
+            patch.object(XcframeworkBuilder, "build", autospec=True) as build,
+            patch.object(subprocess, "run", wraps=subprocess.run) as run,
+        ):
+            self.assertEqual(main(["xcframework", str(self.root), "--ensure"]), 0)
+
+        commands = [call.args[0] for call in run.call_args_list]
+        compiles = [command for command in commands if "sdk_cargo_build_receipt" in command]
+        requests = [command[0] for command in commands if command[1:] == ["verify"]]
+        self.assertEqual(len(compiles), 1)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], requests[1])
+        self.assertFalse(requests[0].parent.exists())
+        inspect.assert_called_once()
+        build.assert_called_once()
+        self.assertEqual(build.call_args.args[0].module, second.module)
 
     def test_verifier_uses_the_production_sources_from_the_same_receipt(self):
         accepted = self.accept([])

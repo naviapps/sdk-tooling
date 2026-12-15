@@ -9,16 +9,24 @@ from pathlib import Path
 def _xcframework(args, *, root):
     from .c_headers import prepare_generated
     from .registry_sources import RegistryArchiveIndex
-    from .xcframework import framework_inspector, xcframework, xcframeworks
+    from .xcframework import (
+        framework_inspector,
+        framework_receipt_sessions,
+        xcframework,
+        xcframeworks,
+    )
 
     root = args.root or root
     prepare_generated(root, product=args.product, verify=args.verify)
     products = [xcframework(root, args.product)] if args.product else xcframeworks(root).values()
     archive_index = RegistryArchiveIndex()
-    with framework_inspector(cwd=root) as inspector:
+    with (
+        framework_inspector(cwd=root) as inspector,
+        framework_receipt_sessions() as receipt_session,
+    ):
         for product in products:
             if args.verify:
-                product.verify(inspector=inspector)
+                product.verify(inspector=inspector, receipt_session=receipt_session)
                 continue
             if args.ensure:
                 if any(
@@ -27,7 +35,7 @@ def _xcframework(args, *, root):
                 ):
                     raise ValueError("XCFramework and receipt must use ordinary local paths")
                 try:
-                    product.verify(inspector=inspector)
+                    product.verify(inspector=inspector, receipt_session=receipt_session)
                 except (
                     AttributeError,
                     FileNotFoundError,
@@ -39,7 +47,9 @@ def _xcframework(args, *, root):
                     print(f"Rebuilding {product.module}: {error}", file=sys.stderr)
                 else:
                     continue
-            product.build(inspector=inspector, archive_index=archive_index)
+            product.build(
+                inspector=inspector, archive_index=archive_index, receipt_session=receipt_session
+            )
     return 0
 
 
