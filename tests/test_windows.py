@@ -722,11 +722,13 @@ class WindowsPublicationTests(unittest.TestCase):
             events[0][0].write_bytes(b"replaced helper")
             return {}
 
+        inspect = Mock(return_value={"exports": ["fixture_abi_version"]})
+
         def accept(**options):
             return windows_delivery.accept_x64(
                 root,
                 c_fixture=fixture.name,
-                inspect=lambda _: {"exports": ["fixture_abi_version"]},
+                inspect=inspect,
                 **options,
             )
 
@@ -760,6 +762,11 @@ class WindowsPublicationTests(unittest.TestCase):
             self.assertEqual(
                 events, [(executable, step) for step in ("compile", "record", *("verify",) * 3)]
             )
+            self.assertEqual(inspect.call_count, 2)
+            staged, installed = [call.args[0] for call in inspect.call_args_list]
+            self.assertEqual(staged.name, "fixture.dll")
+            self.assertEqual(installed, root / ".native-build/windows/win-x64/fixture.dll")
+            self.assertNotEqual(staged, installed)
             self.assertFalse(executable.parent.exists())
             self.assertEqual(select_msvc.call_count, 2)
 

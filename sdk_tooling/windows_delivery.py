@@ -279,11 +279,17 @@ def accept_x64(
     artifact_options = {
         "output_root": root / ".native-build/windows" / product if product is not None else None,
         "source_inputs": source_inputs,
-        "inspect": inspect,
         "archive_index": RegistryArchiveIndex(),
     }
     with windows._built_artifact(
-        native, env, tools, "x64", native_host=host, stage_extra=stage_extra, **artifact_options
+        native,
+        env,
+        tools,
+        "x64",
+        native_host=host,
+        inspect=inspect,
+        stage_extra=stage_extra,
+        **artifact_options,
     ) as (built, receipt_tool):
         if build_only:
             if support_inputs(root) != support:
@@ -301,7 +307,12 @@ def accept_x64(
             temporary_workspace(output_dir, prefix="windows-x64-") as candidate,
         ):
             verified, native_receipt = windows.verify_artifact(
-                native, "x64", environment=env, receipt_tool=receipt_tool, **artifact_options
+                native,
+                "x64",
+                environment=env,
+                receipt_tool=receipt_tool,
+                inspect=inspect,
+                **artifact_options,
             )
             toolchain = {"backend": "msvc", "host": windows.MSVC_TARGETS[host], "target": TARGET}
             if verified != built or native_receipt.get("toolchain") != toolchain:
@@ -348,6 +359,8 @@ def accept_x64(
             if sdk_fixture is not None:
                 extras = sdk_fixture(candidate, run)
                 verify_inputs()
+            # Comparing the verified receipt and its output hashes binds the result
+            # to the installed DLL inspected before the fixtures.
             if windows.verify_artifact(
                 native, "x64", environment=env, receipt_tool=receipt_tool, **artifact_options
             ) != (

@@ -431,7 +431,6 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 options = {
                     "output_root": self.root / ".native-build/windows" / product,
                     "source_inputs": source_inputs,
-                    "inspect": inspect,
                     "archive_index": index,
                 }
                 self.assertEqual(
@@ -442,6 +441,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                         self.tools,
                         "x64",
                         native_host="arm64",
+                        inspect=inspect,
                         stage_extra=stage_extra,
                         **options,
                     ),
@@ -454,10 +454,17 @@ class WindowsAcceptanceTests(unittest.TestCase):
                             "x64",
                             environment=self.env,
                             receipt_tool=sentinel.receipt_tool,
+                            inspect=inspect,
                             **options,
-                        )
-                    ]
-                    * 2,
+                        ),
+                        call(
+                            self.native,
+                            "x64",
+                            environment=self.env,
+                            receipt_tool=sentinel.receipt_tool,
+                            **options,
+                        ),
+                    ],
                 )
                 exported = self.evidence / "sdk-windows" / product / windows_delivery.RID
                 self.assertEqual((exported / self.dll.name).read_bytes(), self.dll.read_bytes())
@@ -612,6 +619,15 @@ class WindowsAcceptanceTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Staged Windows files changed"):
             self.accept(receipt_name="fixture-windows.json", sdk_fixture=change_imports)
+        self.assertFalse(self.evidence.exists())
+
+    def test_rejects_installed_dll_mutation_after_sdk_fixture(self):
+        def change_dll(candidate, run):
+            self.dll.write_bytes(b"different installed DLL")
+            return {}
+
+        with self.assertRaisesRegex(ValueError, "Windows native build changed"):
+            self.accept(receipt_name="fixture-windows.json", sdk_fixture=change_dll)
         self.assertFalse(self.evidence.exists())
 
     def test_rejects_raw_native_receipt_mutation_even_without_export(self):
