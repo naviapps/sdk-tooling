@@ -39,10 +39,11 @@ fn verify(label: &str, input: &str) -> Result<(), String> {
             ["git", name, source, optional @ ("" | "optional"), ""] => {
                 git.insert(name, (source, optional == "optional"));
             }
-            ["registry", name, source, version, ""] => registry.push(Package {
+            ["registry", name, PUBLIC_REGISTRY, version, ""] => registry.push(Package {
                 name,
-                source,
-                version,
+                source: PUBLIC_REGISTRY,
+                version: exact_registry_version(version)
+                    .ok_or("Invalid pinned Cargo fixture registry version")?,
                 manifest: "",
             }),
             ["package", name, source, version, manifest]
@@ -114,15 +115,18 @@ fn evidence_root(value: &str) -> Result<PathBuf, String> {
     let root = evidence_path(value)?;
     // Normalize the parent independently so a redirected client or cache
     // cannot establish a new allowed boundary, including on Windows.
-    let ordinary = supplied
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .zip(supplied.file_name())
-        .is_some_and(|(parent, name)| parent.join(name) == root && root.is_dir());
-    if !ordinary {
+    if !is_ordinary_directory(supplied, &root) {
         return Err("Cargo metadata requires ordinary client and cache roots".into());
     }
     Ok(root)
+}
+
+fn is_ordinary_directory(supplied: &Path, canonical: &Path) -> bool {
+    supplied
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(supplied.file_name())
+        .is_some_and(|(parent, name)| parent.join(name) == canonical && canonical.is_dir())
 }
 
 enum FixtureDependency<'a> {
@@ -157,13 +161,15 @@ fn fixture_git(source: &str) -> Option<(&str, &str)> {
     .then_some((url, revision))
 }
 
-fn exact_version(value: &str) -> bool {
+fn exact_registry_version(pin: &str) -> Option<&str> {
+    let value = pin.strip_prefix('=')?;
     let mut parts = value.split('.');
-    (0..3).all(|_| {
+    ((0..3).all(|_| {
         parts.next().is_some_and(|component| {
             !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
         })
-    }) && parts.next().is_none()
+    }) && parts.next().is_none())
+    .then_some(value)
 }
 
 fn fixture_dependencies(input: &str) -> Result<String, String> {
@@ -174,6 +180,7 @@ fn fixture_dependencies(input: &str) -> Result<String, String> {
     }
     let mut dependencies = BTreeMap::new();
     let mut features = BTreeMap::<&str, Vec<&str>>::new();
+    let mut registry_declared = false;
     for &[kind, name, value, option] in records {
         if !ascii_name(name, b"_-") {
             return Err("Invalid Cargo fixture dependency name".into());
@@ -188,7 +195,13 @@ fn fixture_dependencies(input: &str) -> Result<String, String> {
                     optional: option == "optional",
                 }
             }
-            ("registry", version) if value == PUBLIC_REGISTRY && exact_version(version) => {
+            ("registry", version) if value == PUBLIC_REGISTRY => {
+                if registry_declared {
+                    return Err("Specify at most one pinned public registry dependency".into());
+                }
+                registry_declared = true;
+                let version = exact_registry_version(version)
+                    .ok_or("Invalid pinned Cargo fixture registry version")?;
                 FixtureDependency::Registry { version }
             }
             ("registry-feature", "") if ascii_name(value, b"_+.-") => {
@@ -259,7 +272,7 @@ fn select_binary(input: &str) -> Result<&str, String> {
 fn select_executable(input: &str) -> Result<&str, String> {
     let error = "Cargo must report the freshly built Windows Rust fixture executable";
     let fields: Vec<_> = input.split('\0').collect();
-    let [root, binary, rows @ ..] = fields.as_slice() else {
+    let [target_directory, target, root, binary, rows @ ..] = fields.as_slice() else {
         return Err(error.into());
     };
     let (records, remainder) = rows.as_chunks::<4>();
@@ -270,10 +283,41 @@ fn select_executable(input: &str) -> Result<&str, String> {
         (id == root && name == binary && *kind == "bin" && !executable.is_empty())
             .then_some(*executable)
     });
-    match (matches.next(), matches.next()) {
-        (Some(executable), None) => Ok(executable),
-        _ => Err(error.into()),
+    let (Some(executable), None) = (matches.next(), matches.next()) else {
+        return Err(error.into());
+    };
+    let target_directory = Path::new(target_directory);
+    let executable_path = Path::new(executable);
+    let boundary_error = "The Windows Rust fixture must be inside the fresh target directory";
+    if !target_directory.is_absolute()
+        || !matches!(
+            *target,
+            "x86_64-pc-windows-msvc" | "aarch64-pc-windows-msvc"
+        )
+        || !executable_path.is_absolute()
+        || !executable_path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        || !executable_path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+    {
+        return Err(boundary_error.into());
     }
+    let target_root = target_directory.join(target);
+    let canonical_target_directory = target_directory
+        .canonicalize()
+        .map_err(|_| boundary_error)?;
+    let canonical_root = target_root.canonicalize().map_err(|_| boundary_error)?;
+    if !is_ordinary_directory(target_directory, &canonical_target_directory)
+        || canonical_root != canonical_target_directory.join(target)
+        || !executable_path
+            .canonicalize()
+            .is_ok_and(|canonical| canonical.starts_with(&canonical_root))
+    {
+        return Err(boundary_error.into());
+    }
+    Ok(executable)
 }
 
 fn run() -> Result<(), String> {
@@ -350,10 +394,9 @@ mod tests {
         let proof = evidence(&[
             ["registry-feature", "tokio", "rt", ""],
             ["git", "sdk-render", &git, "optional"],
-            ["registry", "tokio", PUBLIC, "1.54.1"],
+            ["registry", "tokio", PUBLIC, "=1.54.1"],
             ["registry-feature", "tokio", "macros", ""],
             ["git", "sdk", &git, ""],
-            ["registry", "versions", PUBLIC, "2.0.0"],
         ]);
         assert_eq!(
             fixture_dependencies(&proof),
@@ -363,7 +406,6 @@ mod tests {
                     "sdk = {{ git = \"{url}\", rev = \"{revision}\" }}\n",
                     "sdk-render = {{ git = \"{url}\", rev = \"{revision}\", optional = true }}\n",
                     "tokio = {{ version = \"=1.54.1\", features = [\"rt\", \"macros\"] }}\n",
-                    "versions = {{ version = \"=2.0.0\", features = [] }}\n",
                 ),
                 url = url,
                 revision = revision,
@@ -381,18 +423,23 @@ mod tests {
             vec![["git", "sdk\nother", &valid, ""]],
             vec![
                 ["git", "sdk", &valid, ""],
-                ["registry", "sdk", PUBLIC, "1.0.0"],
+                ["registry", "sdk", PUBLIC, "=1.0.0"],
             ],
             vec![["registry", "sdk", "registry+https://example.org", "1.0.0"]],
-            vec![["registry", "sdk", PUBLIC, "1.0"]],
-            vec![["registry", "sdk", PUBLIC, "1.0.0-alpha"]],
+            vec![["registry", "sdk", PUBLIC, "=1.0"]],
+            vec![["registry", "sdk", PUBLIC, "1.0.0"]],
+            vec![
+                ["registry", "sdk", PUBLIC, "=1.0.0"],
+                ["registry", "second", PUBLIC, "=2.0.0"],
+            ],
+            vec![["registry", "sdk", PUBLIC, "=1.0.0-alpha"]],
             vec![["registry-feature", "sdk", "rt", ""]],
             vec![
                 ["git", "sdk", &valid, ""],
                 ["registry-feature", "sdk", "rt", ""],
             ],
             vec![
-                ["registry", "sdk", PUBLIC, "1.0.0"],
+                ["registry", "sdk", PUBLIC, "=1.0.0"],
                 ["registry-feature", "sdk", "rt", ""],
                 ["registry-feature", "sdk", "rt", ""],
             ],
@@ -491,7 +538,7 @@ mod tests {
         let base = [
             ["git", "producer", PRIMARY, ""],
             ["package", "producer", PRIMARY, "1.0.0"],
-            ["registry", "tokio", PUBLIC, "1.54.1"],
+            ["registry", "tokio", PUBLIC, "=1.54.1"],
         ];
         let accepted = ["package", "tokio", PUBLIC, "1.54.1"];
         assert_eq!(
@@ -525,7 +572,7 @@ mod tests {
     fn git_failure_precedes_a_registry_failure() {
         let records = [
             ["git", "producer", PRIMARY, ""],
-            ["registry", "tokio", PUBLIC, "1.54.1"],
+            ["registry", "tokio", PUBLIC, "=1.54.1"],
         ];
         assert_eq!(
             verify_evidence("Cargo.lock", &records),

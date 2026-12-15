@@ -87,9 +87,7 @@ def check_installed(
             )
     packages = tuple(rust_packages)
     dependencies = rust_git._extra_dependencies(rust_git_dependencies, git_url, packages)
-    registry_dependencies = rust_git._registry_dependencies(
-        rust_registry_dependencies, set(packages) | set(dependencies)
-    )
+    registry_dependencies = rust_git._registry_dependencies(rust_registry_dependencies)
     rust_options = {"dependencies": dependencies} if dependencies else {}
     if args.windows_architecture:
         if sys.platform != "win32" or "rust" not in selected:

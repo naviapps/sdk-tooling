@@ -877,9 +877,11 @@ including workspace crates from those revisions.
 The Rust consumer compiles the package identity verifier from the selected
 tooling checkout with the pinned Rust compiler before creating the fresh Cargo
 home. The verifier uses the Rust standard library to generate the dependency
-table and check the resolved identities. The launcher retains the
-client's lock and metadata and checks its package manifest paths. The SDK's
-fixture still owns its API and feature assertions.
+table, check resolved identities and confirm package manifests are inside the
+client or its cache. On Windows it selects the executable reported by Cargo and
+checks it against the fresh target directory. The launcher verifies the PE
+machine before running it and retains the client's lock and metadata. The SDK
+fixture owns its API and feature assertions.
 
 For a client that needs one public registry library, declare its exact version
 and explicit features through `rust_registry_dependencies`. Cargo's lock and

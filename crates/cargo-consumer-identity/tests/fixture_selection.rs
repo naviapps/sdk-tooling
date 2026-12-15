@@ -44,7 +44,12 @@ fn cargo_metadata_names_a_default_or_one_binary() {
 #[test]
 fn cargo_build_must_identify_one_executable_for_the_selected_client_binary() {
     let path = "C:\\fixture path\\検証.exe";
-    let mut fields = vec!["client-id", "fixture"];
+    let mut fields = vec![
+        "Cargo target",
+        "x86_64-pc-windows-msvc",
+        "client-id",
+        "fixture",
+    ];
     for record in [
         ["dependency-id", "fixture", "bin", "dep.exe"],
         ["client-id", "other", "bin", "other.exe"],
@@ -56,10 +61,10 @@ fn cargo_build_must_identify_one_executable_for_the_selected_client_binary() {
     let diagnostic = "Cargo must report the freshly built Windows Rust fixture executable";
     rejected(select("select-executable", &fields), diagnostic);
     fields.extend(["client-id", "fixture", "bin", path]);
-    let output = select("select-executable", &fields);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, path.as_bytes());
-    assert!(output.stderr.is_empty());
+    rejected(
+        select("select-executable", &fields),
+        "The Windows Rust fixture must be inside the fresh target directory",
+    );
     fields.extend(["client-id", "fixture", "bin", path]);
     rejected(select("select-executable", &fields), diagnostic);
     fields.push("unpaired");
@@ -71,7 +76,7 @@ fn cargo_build_must_identify_one_executable_for_the_selected_client_binary() {
 
 #[test]
 fn corrupt_utf8_cannot_select_a_different_artifact_path() {
-    let input = b"client-id\0fixture\0client-id\0fixture\0bin\0C:\\fixture-\xff.exe";
+    let input = b"target\0x86_64-pc-windows-msvc\0client-id\0fixture\0client-id\0fixture\0bin\0C:\\fixture-\xff.exe";
     rejected(
         request("select-executable", input),
         "Cannot read Cargo package evidence",

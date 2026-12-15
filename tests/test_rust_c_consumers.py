@@ -19,7 +19,7 @@ from sdk_tooling.artifacts import file_sha256, files, hashes
 from sdk_tooling.cargo import git_package_identity
 from sdk_tooling.consumers import c_framework, rust_c, rust_git, workspace
 from sdk_tooling.xcframework import MACHO_INSPECTOR
-from tests.filesystem_fixtures import write_pe
+from tests.filesystem_fixtures import symlink_or_skip, write_pe
 
 GIT_URL = "https://producer.example.org:8443/team/sdk/fixture.git"
 DEPENDENCY_URL = "https://git.example.net/team/libs/dependency"
@@ -697,6 +697,53 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "Unexpected response"),
             ):
                 type(self).verifier("select-binary", ["", "fixture"], selects=True)
+
+    def test_windows_fixture_executable_stays_inside_its_selected_target(self):
+        target = windows.MSVC_TARGETS["x64"]
+        target_directory = self.directory("fresh files")
+        executable = target_directory / target / "debug" / "検証.EXE"
+        outside = target_directory / windows.MSVC_TARGETS["arm64"] / "debug" / "fixture.exe"
+        wrong_extension = executable.with_suffix(".txt")
+        for path in (executable, outside, wrong_extension):
+            write_pe(path, windows.MSVC_MACHINES["x64"])
+
+        def select(path):
+            return type(self).verifier(
+                "select-executable",
+                [str(target_directory), target, "id", "fixture", "id", "fixture", "bin", str(path)],
+                selects=True,
+            )
+
+        self.assertEqual(select(executable), str(executable))
+        for path in (outside, executable.parent, wrong_extension, "検証.EXE"):
+            with (
+                self.subTest(path=path),
+                self.assertRaisesRegex(ValueError, "inside the fresh target directory"),
+            ):
+                select(path)
+
+    def test_windows_fixture_executable_rejects_a_redirected_target_root(self):
+        target = windows.MSVC_TARGETS["x64"]
+        target_directory = self.directory("target")
+        external = self.directory("other") / target
+        write_pe(external / "fixture.exe", windows.MSVC_MACHINES["x64"])
+        linked = target_directory / target
+        symlink_or_skip(self, linked, external, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "inside the fresh target directory"):
+            type(self).verifier(
+                "select-executable",
+                [
+                    str(target_directory),
+                    target,
+                    "id",
+                    "fixture",
+                    "id",
+                    "fixture",
+                    "bin",
+                    str(linked / "fixture.exe"),
+                ],
+                selects=True,
+            )
 
     def test_rust_modes_reuse_one_git_install_and_keep_selected_metadata(self):
         root = self.repository()

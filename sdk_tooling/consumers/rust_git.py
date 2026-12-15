@@ -100,26 +100,20 @@ def _local_dependency_sources(arguments, repositories):
     return sources
 
 
-def _registry_dependencies(spec, git_packages):
+def _registry_dependencies(spec):
+    """Check the shape needed to send registry declarations to the verifier."""
     if spec is None:
         return {}
-    if not isinstance(spec, dict) or len(spec) > 1:
-        raise ValueError("Specify at most one pinned public registry dependency")
+    if not isinstance(spec, dict):
+        raise ValueError("Specify pinned Cargo registry dependencies by package name")
     for name, pin in spec.items():
         if (
             not isinstance(name, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]+", name)
-            or name in git_packages
             or not isinstance(pin, dict)
             or set(pin) != {"version", "features"}
             or not isinstance(pin["version"], str)
-            or not re.fullmatch(r"=[0-9]+\.[0-9]+\.[0-9]+", pin["version"])
             or not isinstance(pin["features"], list)
-            or any(
-                not isinstance(feature, str) or not re.fullmatch(r"[A-Za-z0-9_+.-]+", feature)
-                for feature in pin["features"]
-            )
-            or len(set(pin["features"])) != len(pin["features"])
+            or not all(isinstance(feature, str) for feature in pin["features"])
         ):
             raise ValueError(
                 "The public registry dependency needs an exact version and explicit features"
@@ -273,7 +267,7 @@ def _dependency_records(packages, expected, *, dependencies=None, optional=(), r
         for name, source in (dict.fromkeys(packages, expected) | (dependencies or {})).items()
     ]
     records.extend(
-        ("registry", name, PUBLIC_REGISTRY, pin["version"][1:])
+        ("registry", name, PUBLIC_REGISTRY, pin["version"])
         for name, pin in (registry or {}).items()
     )
     return records
@@ -323,7 +317,7 @@ def _run_windows_rust_client(
     result = run(
         [*command, "--bin", binary, "--message-format=json-render-diagnostics"], cwd=cwd, env=env
     )
-    fields = [root, binary]
+    fields = [env["CARGO_TARGET_DIR"], windows.MSVC_TARGETS[architecture], root, binary]
     for message in completed_artifacts(result.stdout):
         target = message["target"]
         fields.extend(
@@ -335,15 +329,6 @@ def _run_windows_rust_client(
             )
         )
     executable = Path(verifier("select-executable", fields, selects=True))
-    output = (Path(env["CARGO_TARGET_DIR"]) / windows.MSVC_TARGETS[architecture]).resolve()
-    if (
-        not executable.is_absolute()
-        or executable.suffix.lower() != ".exe"
-        or executable.is_symlink()
-        or not executable.is_file()
-        or not executable.resolve().is_relative_to(output)
-    ):
-        raise ValueError("The Windows Rust fixture must be inside the fresh target directory")
     windows.require_pe_machine(executable, architecture)
     return run([str(executable), str(runtime_dir)], cwd=cwd, env=env).stdout
 
@@ -424,29 +409,6 @@ def _run_rust(
         CARGO_TARGET_DIR=str(work / "target"),
         CARGO_NET_GIT_FETCH_WITH_CLI="true",
     )
-    _prepare_git_delivery(delivery, work, env, git_url, revision, tree)
-    if dependencies:
-        pins = _dependency_pins(dependencies)
-        used = [Path(delivery)]
-        for index, (url, pin) in enumerate(sorted(pins.items())):
-            source = (
-                _host_mirror(url, work, env)
-                if dependency_sources is None
-                else dependency_sources[url]
-            )
-            if any(source.samefile(path) for path in used):
-                raise ValueError("Each SDK Git repository requires a distinct delivery")
-            used.append(source)
-            _prepare_git_delivery(
-                source,
-                work,
-                env,
-                url,
-                pin,
-                None,
-                name=f"dependency-{index}.git",
-                require_head=require_dependency_head,
-            )
     fixture = root / "fixtures/consumers/rust"
     client = work / "client"
     client.mkdir()
@@ -472,6 +434,29 @@ def _run_rust(
         _rust_manifest(fixture, verifier, records, registry=registry_dependencies),
         encoding="utf-8",
     )
+    _prepare_git_delivery(delivery, work, env, git_url, revision, tree)
+    if dependencies:
+        pins = _dependency_pins(dependencies)
+        used = [Path(delivery)]
+        for index, (url, pin) in enumerate(sorted(pins.items())):
+            source = (
+                _host_mirror(url, work, env)
+                if dependency_sources is None
+                else dependency_sources[url]
+            )
+            if any(source.samefile(path) for path in used):
+                raise ValueError("Each SDK Git repository requires a distinct delivery")
+            used.append(source)
+            _prepare_git_delivery(
+                source,
+                work,
+                env,
+                url,
+                pin,
+                None,
+                name=f"dependency-{index}.git",
+                require_head=require_dependency_head,
+            )
     target_flags = ["--target", target] if target else []
     # The fresh consumer has no lockfile. Fetch resolves it before downloading;
     # metadata and execution below use the resulting lockfile offline.
