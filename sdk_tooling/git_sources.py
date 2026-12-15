@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import stat
+import tomllib
 from pathlib import Path, PurePosixPath
 
 _CARGO_MARKER = PurePosixPath(".cargo-ok")
@@ -139,3 +140,76 @@ def verify_checkout(
     ):
         raise ValueError("Git source includes uncommitted build inputs")
     return repository, {path.as_posix(): data for path, data in verified.items()}
+
+
+def git_notice_files(
+    crate: Path, revision: str, license_file: str | None, *, git
+) -> dict[str, bytes]:
+    """Select original crate and workspace notices from a pinned Git checkout.
+
+    Paths in the result are relative to the containing workspace. The caller
+    supplies Cargo's license-file field and decides whether a notice is required.
+    """
+    prefixes = ("license", "copying", "notice", "copyright")
+    workspace = crate
+    workspace_notices = set()
+    observed_manifests = {}
+    explicit_notice = None
+
+    def extra_paths(repository):
+        nonlocal workspace, explicit_notice
+        manifests = [
+            PurePosixPath(parent.relative_to(repository).as_posix()) / "Cargo.toml"
+            for parent in crate.parents
+            if parent.is_relative_to(repository)
+        ]
+        for relative in manifests:
+            path = _ordinary_file(repository, relative, missing_ok=True)
+            data = path.read_bytes() if path is not None else None
+            observed_manifests[relative.as_posix()] = data
+            if data is not None and "workspace" in tomllib.loads(data.decode("utf-8")):
+                workspace = path.parent
+                break
+
+        relative_workspace = workspace.relative_to(repository)
+        tree = (
+            revision if workspace == repository else f"{revision}:{relative_workspace.as_posix()}"
+        )
+        entries = git("Git workspace notices", "ls-tree", "-z", "--full-tree", tree)
+        for entry in filter(None, entries.split(b"\0")):
+            fields, raw_name = entry.split(b"\t", 1)
+            name = raw_name.decode("utf-8")
+            if fields.split()[1] == b"blob" and name.lower().startswith(prefixes):
+                workspace_notices.add((relative_workspace / name).as_posix())
+
+        if license_file:
+            path = crate / license_file
+            normalized = Path(os.path.abspath(path))
+            if not normalized.is_relative_to(workspace) or path.resolve() != normalized:
+                raise ValueError("Unsafe upstream notice")
+            explicit_notice = normalized.relative_to(repository).as_posix()
+
+        return (
+            workspace_notices
+            | {manifest.as_posix() for manifest in manifests}
+            | ({explicit_notice} if explicit_notice is not None else set())
+        )
+
+    repository, verified = verify_checkout(crate, revision, git, extra_paths=extra_paths)
+    if any(verified.get(name) != data for name, data in observed_manifests.items()):
+        raise ValueError("Git source bytes differ from the manifest used to select notices")
+    if explicit_notice is not None and explicit_notice not in verified:
+        raise ValueError("Upstream license-file is missing from its verified Git source")
+
+    crate_prefix = PurePosixPath(crate.relative_to(repository).as_posix())
+    workspace_prefix = PurePosixPath(workspace.relative_to(repository).as_posix())
+    files = {}
+    for name, data in sorted(verified.items()):
+        path = PurePosixPath(name)
+        if (
+            name == explicit_notice
+            or name in workspace_notices
+            or (path.is_relative_to(crate_prefix) and path.name.lower().startswith(prefixes))
+        ):
+            files[path.relative_to(workspace_prefix).as_posix()] = data
+    return files
