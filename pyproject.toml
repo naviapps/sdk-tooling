@@ -35,4 +35,4 @@ include = ["/sdk_tooling", "/crates/*/src/main.rs", "/crates/*/src/lib.rs"]
 [tool.hatch.build.force-include]
 "crates/cargo-consumer-identity/src/main.rs" = "crates/cargo-consumer-identity/src/main.rs"
 "crates/macos-inspector/src/lib.rs" = "crates/macos-inspector/src/lib.rs"
-"crates/windows-pe/src/main.rs" = "crates/windows-pe/src/main.rs"
+"crates/windows-pe/src/lib.rs" = "crates/windows-pe/src/lib.rs"

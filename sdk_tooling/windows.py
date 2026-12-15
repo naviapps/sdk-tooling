@@ -27,7 +27,7 @@ from .ffi import tool_input_hashes
 from .registry_sources import RegistryArchiveIndex
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
-PE_INSPECTOR = Path("crates/windows-pe/src/main.rs")
+PE_INSPECTOR = Path("crates/windows-pe/src/lib.rs")
 
 
 def require_pe_machine(path, architecture):

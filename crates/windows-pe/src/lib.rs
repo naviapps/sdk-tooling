@@ -5,7 +5,7 @@ use std::{
     env,
     error::Error,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     process::ExitCode,
     str,
 };
@@ -29,6 +29,51 @@ fn word(data: &[u8], offset: u64) -> Parsed<u16> {
 fn dword(data: &[u8], offset: u64) -> Parsed<u64> {
     // Widen before adding other fields, offsets or table indices.
     field(data, offset).map(u32::from_le_bytes).map(u64::from)
+}
+
+fn pe_offset(dos: &[u8; 64]) -> Parsed<u64> {
+    if !dos.starts_with(b"MZ") {
+        return Err("Missing DOS signature");
+    }
+    let offset = dword(dos, 0x3c)?;
+    if offset < dos.len() as u64 {
+        return Err("Invalid PE header offset");
+    }
+    Ok(offset)
+}
+
+fn coff_header(pe: u64, header: &[u8; 6]) -> Parsed<ExecutableHeader> {
+    if !header.starts_with(b"PE\0\0") {
+        return Err("Missing PE signature");
+    }
+    Ok(ExecutableHeader {
+        machine: word(header, 4)?,
+        optional_header_offset: pe + 24,
+    })
+}
+
+/// The COFF machine and the location where the optional header would begin.
+pub struct ExecutableHeader {
+    pub machine: u16,
+    pub optional_header_offset: u64,
+}
+
+/// Read the PE signature and machine without reading or requiring the optional header.
+/// The reader must start at the beginning of the image.
+pub fn executable_header(mut reader: impl Read + Seek) -> io::Result<ExecutableHeader> {
+    let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+    let mut dos = [0; 64];
+    reader.read_exact(&mut dos)?;
+    let pe = pe_offset(&dos).map_err(invalid)?;
+    reader.seek(SeekFrom::Start(pe))?;
+    let mut header = [0; 6];
+    reader.read_exact(&mut header)?;
+    coff_header(pe, &header).map_err(invalid)
+}
+
+/// Read the raw COFF machine from the beginning of a PE image.
+pub fn executable_machine(reader: impl Read + Seek) -> io::Result<u16> {
+    executable_header(reader).map(|header| header.machine)
 }
 
 struct Section {
@@ -152,23 +197,17 @@ impl<'a> Image<'a> {
 }
 
 fn inspect(data: &[u8], machine: u16, expected: &[&str]) -> Parsed<BTreeSet<String>> {
-    if !data.starts_with(b"MZ") {
-        return Err("Missing DOS signature");
-    }
-    let pe = dword(data, 0x3c)?;
-    if field::<4>(data, pe) != Ok(*b"PE\0\0") {
-        return Err("Missing PE signature");
-    }
-    let actual = word(data, pe + 4)?;
+    let pe = pe_offset(&field(data, 0)?)?;
+    let header = coff_header(pe, &field(data, pe)?)?;
     let section_count = u64::from(word(data, pe + 6)?);
     let optional_size = u64::from(word(data, pe + 20)?);
     let flags = word(data, pe + 22)?;
-    let optional = pe + 24;
+    let optional = header.optional_header_offset;
     let table = optional + optional_size;
     if optional_size < 128 || table + section_count * 40 > data.len() as u64 {
         return Err("Truncated PE headers");
     }
-    if actual != machine || flags & 0x2000 == 0 || word(data, optional)? != 0x20b {
+    if header.machine != machine || flags & 0x2000 == 0 || word(data, optional)? != 0x20b {
         return Err("Expected a target-native 64-bit DLL");
     }
     let directories = dword(data, optional + 108)?;
@@ -246,7 +285,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn main() -> ExitCode {
+/// Run the DLL inspection CLI from Cargo or from this standalone source.
+pub fn main() -> ExitCode {
     if let Err(error) = run() {
         eprintln!("{error}");
         return if error.is::<io::Error>() {
@@ -261,6 +301,50 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn header_image(machine: u16) -> Vec<u8> {
+        let mut image = vec![0; 256];
+        image[..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&128_u32.to_le_bytes());
+        image[128..132].copy_from_slice(b"PE\0\0");
+        image[132..134].copy_from_slice(&machine.to_le_bytes());
+        image
+    }
+
+    #[test]
+    fn reads_only_the_pe_machine_header() -> io::Result<()> {
+        for machine in [0x8664, 0xaa64] {
+            let mut reader = io::Cursor::new(header_image(machine));
+            let header = executable_header(&mut reader)?;
+            assert_eq!(header.machine, machine);
+            assert_eq!(header.optional_header_offset, 152);
+            assert_eq!(reader.position(), 134);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_truncated_or_unrecognized_pe_headers() {
+        let image = header_image(0x8664);
+        for length in [63, 128, 133] {
+            assert_eq!(
+                executable_machine(io::Cursor::new(&image[..length]))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof,
+            );
+        }
+        for (position, value) in [(0, b'N'), (0x3c, 63), (128, b'N')] {
+            let mut invalid = image.clone();
+            invalid[position] = value;
+            assert_eq!(
+                executable_machine(io::Cursor::new(invalid))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+            );
+        }
+    }
 
     #[test]
     fn names_cannot_read_through_the_end_of_their_section() {
