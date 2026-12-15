@@ -11,6 +11,12 @@ packages = tomllib.loads(text)["package"] if label == "Cargo.lock" else json.loa
 fields = (
     field
     for package in packages
-    for field in ("package", package["name"], package.get("source") or "", package["version"])
+    for field in (
+        "package",
+        package["name"],
+        package.get("source") or "",
+        package["version"],
+        package.get("manifest_path", ""),
+    )
 )
 sys.stdout.buffer.write("\0".join(fields).encode())

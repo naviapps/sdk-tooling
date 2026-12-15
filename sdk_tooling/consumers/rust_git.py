@@ -280,44 +280,36 @@ def _dependency_records(packages, expected, *, dependencies=None, optional=(), r
 
 
 def _verify_packages(
-    verifier, entries, packages, expected, label, *, dependencies=None, optional=(), registry=None
-):
-    records = _dependency_records(
-        packages, expected, dependencies=dependencies, optional=optional, registry=registry
-    )
-    records.extend(
-        ("package", entry["name"], entry.get("source") or "", entry.get("version") or "")
-        for entry in entries
-    )
-    verifier(label, [field for row in records for field in row])
-
-
-def _check_rust_metadata(
-    metadata,
-    client,
-    cargo_home,
     verifier,
+    entries,
     packages,
     expected,
     *,
+    roots=(),
     dependencies=None,
     optional=(),
-    registry_dependencies=None,
+    registry=None,
 ):
-    _verify_packages(
-        verifier,
-        metadata["packages"],
-        packages,
-        expected,
-        "Cargo metadata",
-        dependencies=dependencies,
-        optional=optional,
-        registry=registry_dependencies,
+    records = [
+        (*record, "")
+        for record in _dependency_records(
+            packages, expected, dependencies=dependencies, optional=optional, registry=registry
+        )
+    ]
+    records.extend(
+        (
+            "package",
+            entry["name"],
+            entry.get("source") or "",
+            entry.get("version") or "",
+            entry["manifest_path"] if roots else "",
+        )
+        for entry in entries
     )
-    for package in metadata["packages"]:
-        path = Path(package["manifest_path"]).resolve(strict=True)
-        if not (path.is_relative_to(client) or path.is_relative_to(cargo_home)):
-            raise ValueError("A Rust dependency escaped the fresh client/cache tree")
+    verifier(
+        "Cargo metadata" if roots else "Cargo.lock",
+        [*map(str, roots), *(field for row in records for field in row)],
+    )
 
 
 def _run_windows_rust_client(
@@ -491,7 +483,6 @@ def _run_rust(
         locked_packages,
         packages,
         expected,
-        "Cargo.lock",
         dependencies=extra_identities,
         registry=registry_dependencies,
     )
@@ -520,16 +511,15 @@ def _run_rust(
                 env=env,
             ).stdout
         )
-        _check_rust_metadata(
-            metadata,
-            client,
-            cargo_home,
+        _verify_packages(
             verifier,
+            metadata["packages"],
             packages,
             expected,
+            roots=(client, cargo_home),
             dependencies=extra_identities,
             optional=set(packages) - set(active),
-            registry_dependencies=registry_dependencies,
+            registry=registry_dependencies,
         )
         if mode:
             resolved(tree, expected, lock, metadata, mode=mode, **host_evidence)

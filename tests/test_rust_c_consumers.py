@@ -603,15 +603,54 @@ class InstalledConsumersTests(unittest.TestCase):
         expected = f"git+{GIT_URL}?rev={'a' * 40}#{'a' * 40}"
         manifest = cache / "Cargo.toml"
         manifest.write_text("resolved", encoding="utf-8")
-        entry = {"name": package, "source": expected, "manifest_path": str(manifest)}
-        metadata = {"packages": [entry]}
-        outside = self.work / "developer-Cargo.toml"
-        outside.write_text("developer", encoding="utf-8")
-        entry["manifest_path"] = str(outside)
-        with self.assertRaisesRegex(ValueError, "escaped"):
-            rust_git._check_rust_metadata(
-                metadata, client, cache, type(self).verifier, (package,), expected
+
+        def verify(path):
+            rust_git._verify_packages(
+                type(self).verifier,
+                [{"name": package, "source": expected, "manifest_path": str(path)}],
+                (package,),
+                expected,
+                roots=(client, cache),
             )
+
+        verify(manifest)
+        outside = self.directory("cargo-home-sibling") / "Cargo.toml"
+        outside.write_text("developer", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "escaped"):
+            verify(outside)
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            verify("Cargo.toml")
+
+    @unittest.skipIf(os.name == "nt", "Windows symlink creation requires additional privileges")
+    def test_rust_metadata_resolves_symlinks_before_checking_the_manifest_boundary(self):
+        client, cache = self.directory("client"), self.directory("cargo-home")
+        package = "configuration-storage"
+        expected = f"git+{GIT_URL}?rev={'a' * 40}#{'a' * 40}"
+        alias = cache / "Cargo.toml"
+        inside, outside = client / "Cargo.toml", self.work / "developer-Cargo.toml"
+        inside.touch()
+        outside.touch()
+
+        def verify():
+            rust_git._verify_packages(
+                type(self).verifier,
+                [{"name": package, "source": expected, "manifest_path": str(alias)}],
+                (package,),
+                expected,
+                roots=(client, cache),
+            )
+
+        alias.symlink_to(inside)
+        verify()
+        alias.unlink()
+        alias.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, "escaped"):
+            verify()
+        alias.unlink()
+        cache.rmdir()
+        cache.symlink_to(client, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "ordinary client and cache roots"):
+            verify()
 
     def test_identity_verifier_rejects_ambiguous_framing_before_launching(self):
         with (
@@ -619,7 +658,7 @@ class InstalledConsumersTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "Invalid Cargo package evidence record"),
         ):
             rust_git._verify_packages(
-                type(self).verifier, [{"name": "bad\0record"}], ("producer",), GIT_URL, "Cargo.lock"
+                type(self).verifier, [{"name": "bad\0record"}], ("producer",), GIT_URL
             )
         launch.assert_not_called()
 
@@ -643,9 +682,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 patch.object(subprocess, "run", return_value=result, side_effect=exception),
                 self.assertRaisesRegex(ValueError, message) as failure,
             ):
-                rust_git._verify_packages(
-                    type(self).verifier, [{"name": "producer"}], (), GIT_URL, "Cargo.lock"
-                )
+                rust_git._verify_packages(type(self).verifier, [{"name": "producer"}], (), GIT_URL)
             self.assertNotIn("private", str(failure.exception))
 
     def test_fixture_selection_rejects_empty_or_invalid_transport_output(self):

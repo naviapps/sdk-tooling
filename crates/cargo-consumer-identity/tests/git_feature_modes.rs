@@ -179,33 +179,39 @@ fn preserves_pinned_workspace_packages_across_actual_cargo_feature_modes() {
         ("Cargo metadata", "geometry", metadata("geometry")),
         ("Cargo metadata", "raster", metadata("raster")),
     ];
+    let cargo_home = fixture.0.join("cargo-home");
     for (label, mode, raw) in rendered {
         fs::write(fixture.0.join("evidence"), raw).unwrap();
         let records = run(Command::new(python)
             .args(["-B", "-c", include_str!("read_cargo_records.py"), label])
             .arg(fixture.0.join("evidence")));
-        let pins = [
+        let mut pins = Vec::new();
+        if label == "Cargo metadata" {
+            pins.extend([client.to_str().unwrap(), cargo_home.to_str().unwrap()]);
+        }
+        let first_pin = pins.len();
+        pins.extend([
             "git",
             "recognition",
             &identity,
+            "",
             "",
             "git",
             "rendering",
             &identity,
             "",
-        ];
-        let mut optional = pins;
+            "",
+        ]);
         if mode == "recognition" {
-            optional[7] = "optional";
             assert_rejected(invoke(label, &pins, &records), label);
+            pins[first_pin + 8] = "optional";
             println!("{mode}: a missing required package is rejected");
         }
-        let accepted = invoke(label, &optional, &records);
+        let accepted = invoke(label, &pins, &records);
         assert!(accepted.status.success(), "{accepted:?}");
         assert!(accepted.stdout.is_empty() && accepted.stderr.is_empty());
-        let mut wrong = optional;
-        wrong[2] = "git+https://github.com/naviapps/other.git";
-        assert_rejected(invoke(label, &wrong, &records), label);
+        pins[first_pin + 2] = "git+https://github.com/naviapps/other.git";
+        assert_rejected(invoke(label, &pins, &records), label);
         println!("{mode}: exact workspace identity is accepted; wrong origin is rejected");
     }
 }

@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     io::{self, Read, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -11,16 +12,22 @@ struct Package<'a> {
     name: &'a str,
     source: &'a str,
     version: &'a str,
+    manifest: &'a str,
 }
 
 fn verify(label: &str, input: &str) -> Result<(), String> {
-    if !matches!(label, "Cargo.lock" | "Cargo metadata") {
-        return Err("Invalid Cargo evidence label".into());
-    }
-    // Cargo names and source identifiers can be sent without JSON escapes.
-    // Framing with NUL keeps paths encoded in Git URLs independent of whitespace.
-    let fields: Vec<_> = input.split('\0').collect();
-    let (records, remainder) = fields.as_chunks::<4>();
+    // NUL framing preserves paths and Git identities containing whitespace.
+    let mut fields = input.split('\0');
+    let roots = match label {
+        "Cargo.lock" => None,
+        "Cargo metadata" => Some([
+            evidence_root(fields.next().unwrap_or_default())?,
+            evidence_root(fields.next().unwrap_or_default())?,
+        ]),
+        _ => return Err("Invalid Cargo evidence label".into()),
+    };
+    let fields: Vec<_> = fields.collect();
+    let (records, remainder) = fields.as_chunks::<5>();
     if !remainder.is_empty() {
         return Err("Incomplete Cargo package evidence record".into());
     }
@@ -29,19 +36,25 @@ fn verify(label: &str, input: &str) -> Result<(), String> {
     let mut registry = Vec::new();
     for record in records {
         match *record {
-            ["git", name, source, optional @ ("" | "optional")] => {
+            ["git", name, source, optional @ ("" | "optional"), ""] => {
                 git.insert(name, (source, optional == "optional"));
             }
-            ["registry", name, source, version] => registry.push(Package {
+            ["registry", name, source, version, ""] => registry.push(Package {
                 name,
                 source,
                 version,
+                manifest: "",
             }),
-            ["package", name, source, version] => packages.push(Package {
-                name,
-                source,
-                version,
-            }),
+            ["package", name, source, version, manifest]
+                if roots.is_none() == manifest.is_empty() =>
+            {
+                packages.push(Package {
+                    name,
+                    source,
+                    version,
+                    manifest,
+                });
+            }
             _ => return Err("Invalid Cargo package evidence record".into()),
         }
     }
@@ -76,7 +89,40 @@ fn verify(label: &str, input: &str) -> Result<(), String> {
             ));
         }
     }
+    if let Some(roots) = roots {
+        for package in packages {
+            let path = evidence_path(package.manifest)?;
+            if !roots.iter().any(|root| path.starts_with(root)) {
+                return Err("A Rust dependency escaped the fresh client/cache tree".into());
+            }
+        }
+    }
     Ok(())
+}
+
+fn evidence_path(value: &str) -> Result<PathBuf, String> {
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return Err("Cargo metadata requires absolute paths".into());
+    }
+    path.canonicalize()
+        .map_err(|_| "Cannot resolve a path in Cargo metadata".into())
+}
+
+fn evidence_root(value: &str) -> Result<PathBuf, String> {
+    let supplied = Path::new(value);
+    let root = evidence_path(value)?;
+    // Normalize the parent independently so a redirected client or cache
+    // cannot establish a new allowed boundary, including on Windows.
+    let ordinary = supplied
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(supplied.file_name())
+        .is_some_and(|(parent, name)| parent.join(name) == root && root.is_dir());
+    if !ordinary {
+        return Err("Cargo metadata requires ordinary client and cache roots".into());
+    }
+    Ok(root)
 }
 
 enum FixtureDependency<'a> {
@@ -278,6 +324,24 @@ mod tests {
             .join("\0")
     }
 
+    fn verify_evidence(label: &str, records: &[[&str; 4]]) -> Result<(), String> {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let manifest = std::path::Path::new(root).join("Cargo.toml");
+        let mut fields = Vec::new();
+        if label == "Cargo metadata" {
+            fields.extend([root, root]);
+        }
+        for record in records {
+            fields.extend(record);
+            fields.push(if label == "Cargo metadata" && record[0] == "package" {
+                manifest.to_str().unwrap()
+            } else {
+                ""
+            });
+        }
+        verify(label, &fields.join("\0"))
+    }
+
     #[test]
     fn renders_ordered_fixture_dependencies_from_exact_git_and_registry_claims() {
         let revision = "a".repeat(40);
@@ -363,16 +427,16 @@ mod tests {
 
     #[test]
     fn accepts_exact_gits_and_other_packages_with_the_same_pinned_workspace_identity() {
-        let proof = evidence(&[
+        let records = [
             ["git", "producer", PRIMARY, ""],
             ["git", "dependency", EXTRA, ""],
             ["package", "producer", PRIMARY, "1.0.0"],
             ["package", "dependency", EXTRA, "1.0.0"],
             ["package", "workspace-companion", EXTRA, "1.0.0"],
             ["package", "public-crate", PUBLIC, "1.0.0"],
-        ]);
+        ];
         for label in ["Cargo.lock", "Cargo metadata"] {
-            assert_eq!(verify(label, &proof), Ok(()));
+            assert_eq!(verify_evidence(label, &records), Ok(()));
         }
     }
 
@@ -399,7 +463,7 @@ mod tests {
             records.extend(rows);
             for label in ["Cargo.lock", "Cargo metadata"] {
                 assert_eq!(
-                    verify(label, &evidence(&records)),
+                    verify_evidence(label, &records),
                     Err(format!(
                         "The client {label} must retain the exact public SDK Git identities"
                     ))
@@ -415,11 +479,11 @@ mod tests {
             ["git", "optional", PRIMARY, "optional"],
             ["package", "producer", PRIMARY, "1.0.0"],
         ];
-        assert_eq!(verify("Cargo metadata", &evidence(&records)), Ok(()));
+        assert_eq!(verify_evidence("Cargo metadata", &records), Ok(()));
         records.push(["package", "optional", PRIMARY, "1.0.0"]);
-        assert_eq!(verify("Cargo metadata", &evidence(&records)), Ok(()));
+        assert_eq!(verify_evidence("Cargo metadata", &records), Ok(()));
         records.last_mut().unwrap()[2] = EXTRA;
-        assert!(verify("Cargo metadata", &evidence(&records)).is_err());
+        assert!(verify_evidence("Cargo metadata", &records).is_err());
     }
 
     #[test]
@@ -431,7 +495,7 @@ mod tests {
         ];
         let accepted = ["package", "tokio", PUBLIC, "1.54.1"];
         assert_eq!(
-            verify("Cargo.lock", &evidence(&[&base[..], &[accepted]].concat())),
+            verify_evidence("Cargo.lock", &[&base[..], &[accepted]].concat()),
             Ok(())
         );
         for rows in [
@@ -448,7 +512,7 @@ mod tests {
             let records = [&base[..], &rows].concat();
             for label in ["Cargo.lock", "Cargo metadata"] {
                 assert_eq!(
-                    verify(label, &evidence(&records)),
+                    verify_evidence(label, &records),
                     Err(format!(
                         "The client {label} must retain the pinned crates.io dependency tokio"
                     ))
@@ -459,12 +523,12 @@ mod tests {
 
     #[test]
     fn git_failure_precedes_a_registry_failure() {
-        let proof = evidence(&[
+        let records = [
             ["git", "producer", PRIMARY, ""],
             ["registry", "tokio", PUBLIC, "1.54.1"],
-        ]);
+        ];
         assert_eq!(
-            verify("Cargo.lock", &proof),
+            verify_evidence("Cargo.lock", &records),
             Err("The client Cargo.lock must retain the exact public SDK Git identities".into())
         );
     }
