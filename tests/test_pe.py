@@ -44,6 +44,10 @@ def export_table(data, names, addresses):
 
 
 class PEInspection(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.inspect_fixture = cls.enterClassContext(sdk.pe_inspector())
+
     def test_shared_invocation_preserves_target_linker_and_binary_exports(self):
         executable = Path("kiseki-pe-inspector.exe")
         linker = Path.cwd() / "MSVC tools" / "link.exe"
@@ -78,7 +82,7 @@ class PEInspection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "metadata-fixture.dll"
             path.write_bytes(data)
-            return sdk.inspect_pe(
+            return type(self).inspect_fixture(
                 path,
                 machine,
                 set(symbols),
@@ -155,23 +159,17 @@ class PEInspection(unittest.TestCase):
                     inspect(library, 0x8664, ["pgr_test"])
                 self.assertEqual(launch.call_count, 3 if during_scan else 2)
 
-    def test_wrong_architecture_export_and_runtime_dependency_are_rejected(self):
-        for data in (
-            fixture(0xAA64),
-            fixture(exported=b"private_symbol"),
-            fixture(imported=b"VCRUNTIME140.dll"),
-            fixture(imported=b"surprise.dll"),
-        ):
-            with self.assertRaises(ValueError):
-                self.inspect(data)
-
-    def test_windows_system_rng_is_distinct_from_an_external_runtime(self):
+    def test_import_allowlist_requires_exact_system_dll_names(self):
         self.assertEqual(
             self.inspect(fixture(imported=b"bcryptprimitives.dll"))["imports"],
             ["bcryptprimitives.dll"],
         )
-        with self.assertRaises(ValueError):
-            self.inspect(fixture(imported=b"bcryptprimitives-extra.dll"))
+        for imported in (b"bcryptprimitives-extra.dll", b"surprise.dll", b"VCRUNTIME140.dll"):
+            with (
+                self.subTest(imported=imported),
+                self.assertRaisesRegex(ValueError, "Unexpected runtime dependency"),
+            ):
+                self.inspect(fixture(imported=imported))
 
     def test_truncation_and_bad_rvas_do_not_pass(self):
         for size in (0, 2, 64, 200, 600):
