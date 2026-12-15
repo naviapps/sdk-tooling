@@ -24,7 +24,7 @@ from .artifacts import (
 )
 from .cargo_build import compile_units, rustflags, verify_units
 from .ffi import tool_input_hashes
-from .registry_sources import RegistryArchiveIndex
+from .registry_sources import RegistryArchiveIndex, RegistryInputs
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
 PE_INSPECTOR = Path("crates/windows-pe/src/lib.rs")
@@ -379,8 +379,9 @@ def build_library(
         graph, notice_graph = builder.prepare_dependencies(
             env, targets=[target], windows_target=target, archive_index=archive_index
         )
-        dependencies = graph.configure_remaps(env)
-        notices = builder.capture_notices(notice_graph, env)
+        registry_inputs = RegistryInputs(archive_index)
+        dependencies = graph.configure_remaps(env, registry_inputs=registry_inputs)
+        notices = builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
         library = Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
         units = compile_units(
             graph=graph,

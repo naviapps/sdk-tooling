@@ -188,10 +188,12 @@ class FfiProduct:
             inputs[NATIVE_SECTION_INPUT] = native_section_sha256(self.root)
         return inputs
 
-    def capture_notices(self, graph, env):
+    def capture_notices(self, graph, env, *, registry_inputs=None):
         """Freeze source originals and the selected registry notices for distribution."""
         relative = self.notice_root.relative_to(self.root).as_posix()
-        generated = registry_notice_files(graph.registry_notices(notice_directory=relative))
+        generated = registry_notice_files(
+            graph.registry_notices(notice_directory=relative, registry_inputs=registry_inputs)
+        )
         reserved = {PurePosixPath(name).parts[0].casefold() for name in generated}
         originals = {
             f"{relative}/Rust/{name}": data

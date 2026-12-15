@@ -309,8 +309,8 @@ def inspect_registry_source(
 class RegistryInputs:
     """Hold selected registry sources until the publishing caller reverifies them."""
 
-    def __init__(self):
-        self._archive_index = RegistryArchiveIndex()
+    def __init__(self, archive_index=None):
+        self._archive_index = RegistryArchiveIndex() if archive_index is None else archive_index
         self._entries = {}
 
     def inspect(self, package, record):
@@ -322,12 +322,18 @@ class RegistryInputs:
             self._entries[key] = inspect_registry_source(
                 crate, name, version, checksum, archive_index=self._archive_index
             )
+        else:
+            self._verify_path(crate, self._entries[key][0])
         return self._entries[key]
+
+    @staticmethod
+    def _verify_path(crate, registry):
+        if crate.resolve(strict=True) != registry.crate:
+            raise ValueError("Cargo registry source path changed during the build")
 
     def reverify(self):
         for (crate, *_), (registry, _) in self._entries.items():
-            if crate.resolve(strict=True) != registry.crate:
-                raise ValueError("Cargo registry source path changed during the build")
+            self._verify_path(crate, registry)
             registry.reverify()
 
 

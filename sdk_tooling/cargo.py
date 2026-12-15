@@ -23,7 +23,7 @@ from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .git_sources import pinned_checkout_root, verify_checkout
 from .registry_sources import (
-    inspect_registry_source,
+    RegistryInputs,
     inspection_runner,
     lock_index,
     locked_metadata,
@@ -345,8 +345,8 @@ class CargoDependencies:
     """Resolve the union of explicit targets' selected normal/build closures.
 
     No Cargo build, fetch, Git network command or credential helper is invoked.
-    Resolution is fixed at construction; source validation/hashes are refreshed
-    on every provenance() or registry_notices() call.
+    Resolution is fixed at construction. Reads verify source bytes unless an
+    initial build phase explicitly shares its inspected registry inputs.
     """
 
     @classmethod
@@ -398,16 +398,9 @@ class CargoDependencies:
     def packages_for_target(self, target):
         return (package for package in self.packages if target in self._features[package["id"]])
 
-    def _registry(self, package, record):
-        crate = Path(package["manifest_path"]).parent
+    def _registry(self, inputs, package, record):
         try:
-            return inspect_registry_source(
-                crate,
-                package["name"],
-                package["version"],
-                record.get("checksum", ""),
-                archive_index=self._archive_index,
-            )
+            return inputs.inspect(package, record)
         except ValueError as error:
             raise RuntimeError(str(error)) from error
 
@@ -452,9 +445,9 @@ class CargoDependencies:
 
     def provenance(self):
         """Return {roots, targets, workspaceInputs, packages}; no local absolute paths."""
-        return self._dependency_inputs()[0]
+        return self._dependency_inputs(RegistryInputs(self._archive_index))[0]
 
-    def _dependency_inputs(self):
+    def _dependency_inputs(self, registry_inputs):
         workspace = {
             "Cargo.toml": _read(self.root / "Cargo.toml"),
             "Cargo.lock": _read(self.root / "Cargo.lock"),
@@ -494,8 +487,10 @@ class CargoDependencies:
             elif source and source.startswith(("registry+", "sparse+")):
                 _source(source)
                 locked = locked_package(locked_packages, package)
-                registry, _ = self._registry(package, locked)
-                record.update(source=source, checksum=locked["checksum"], inputs=registry.files)
+                registry, _ = self._registry(registry_inputs, package, locked)
+                record.update(
+                    source=source, checksum=locked["checksum"], inputs=registry.files.copy()
+                )
                 remaps.add(
                     (
                         Path(package["manifest_path"]).parent,
@@ -520,8 +515,10 @@ class CargoDependencies:
             remaps,
         )
 
-    def configure_remaps(self, env):
+    def configure_remaps(self, env, *, registry_inputs=None):
         """Set stable remaps from the same verified inputs returned as provenance."""
+        if registry_inputs is None:
+            registry_inputs = RegistryInputs(self._archive_index)
         flags = rustflags(env)
         sysroot = Path(
             offline_command(
@@ -535,7 +532,7 @@ class CargoDependencies:
         )
         if not sysroot.is_absolute() or not sysroot.is_dir():
             raise RuntimeError("Compiler did not report an installed absolute sysroot")
-        provenance, remaps = self._dependency_inputs()
+        provenance, remaps = self._dependency_inputs(registry_inputs)
         remaps.update(((self.root, "/workspace"), (sysroot, "/rust-toolchain")))
         for path, label in sorted(
             remaps, key=lambda item: (len(str(item[0])), str(item[0]), item[1])
@@ -546,13 +543,15 @@ class CargoDependencies:
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
         return provenance
 
-    def registry_notices(self, *, notice_directory="ThirdParty"):
+    def registry_notices(self, *, notice_directory="ThirdParty", registry_inputs=None):
         """Read verified notices without mutating the SDK or source caches.
 
         Return directory -> {source, checksum, files}, with relative file names
         and original bytes for archive-owned files. Validate manually retained
         upstream notices for selected crates whose archives lack notice bodies.
         """
+        if registry_inputs is None:
+            registry_inputs = RegistryInputs(self._archive_index)
         result = {}
         upstream = _upstream_notices(notice_root(self.root, notice_directory))
         packages = [
@@ -565,7 +564,7 @@ class CargoDependencies:
         for package in packages:
             _source(package["source"])
             locked = locked_package(locked_packages, package)
-            registry, manifest = self._registry(package, locked)
+            registry, manifest = self._registry(registry_inputs, package, locked)
             name = package["name"] + "-" + package["version"]
             if not _GENERATED.fullmatch(name):
                 raise RuntimeError("Invalid generated registry notice directory")

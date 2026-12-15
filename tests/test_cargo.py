@@ -355,13 +355,21 @@ class CargoTests(unittest.TestCase):
                 wraps=registry_sources._index_verified_archive,
             )
         )
+        tree_reads = self.enterContext(
+            patch.object(registry_sources, "_tree_hashes", wraps=registry_sources._tree_hashes)
+        )
         dependencies, notices = product.prepare_dependencies(
             self.env, targets=TARGETS[:2], windows_target=TARGETS[2], archive_index=archive_index
         )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
-        self.assertIn("other-only-1.2.3", notices.registry_notices())
+        registry_inputs = registry_sources.RegistryInputs(archive_index)
+        self.assertIn("other-only-1.2.3", notices.registry_notices(registry_inputs=registry_inputs))
         self.assertFalse((self.root / "ThirdParty").exists())
-        receipt = dependencies.provenance()
+        receipt = dependencies.configure_remaps(self.env.copy(), registry_inputs=registry_inputs)
+        self.assertCountEqual(
+            [call.args[0].name for call in tree_reads.call_args_list],
+            ["public-dep-1.2.3", "other-only-1.2.3"],
+        )
         self.assertEqual(receipt["roots"], ["sample-ffi"])
         self.assertEqual(receipt["targets"], sorted(TARGETS[:2]))
         self.assertEqual(
@@ -370,16 +378,24 @@ class CargoTests(unittest.TestCase):
 
         self.select(other, target=TARGETS[0])
         original_env = self.env.copy()
+        prepublication_calls = len(self.calls)
         current = product.dependency_provenance(
             self.env, targets=TARGETS[:2], archive_index=archive_index
         )
         self.assertIn("other-ffi", {p["name"] for p in current["packages"]})
-        self.assertEqual([args[-1] for args, _ in self.calls[3:]], sorted(TARGETS[:2]))
+        self.assertEqual(
+            [args[-1] for args, _ in self.calls[prepublication_calls:]], sorted(TARGETS[:2])
+        )
         self.assertEqual(self.env, original_env)
         self.assertCountEqual(
             [call.args[1] for call in archive_reads.call_args_list],
             ["public-dep-1.2.3", "other-only-1.2.3"],
         )
+        source = Path(self.registry["manifest_path"]).parent / "src/lib.rs"
+        source.write_bytes(source.read_bytes() + b"changed")
+        for check in (dependencies.provenance, notices.registry_notices):
+            with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
+                check()
 
     def test_provenance_contains_workspace_build_inputs_without_local_absolute_paths(self):
         (self.root / "crates/core/build.rs").write_text("fn main() {}\n")
@@ -535,6 +551,8 @@ class CargoTests(unittest.TestCase):
         alias.unlink()
         symlink_or_skip(self, alias, replacement, target_is_directory=True)
         self.assertEqual((alias / manifest).resolve(strict=True), replacement / manifest)
+        with self.assertRaisesRegex(ValueError, "source path changed"):
+            inputs.inspect(aliased_package, self.locked[-1])
         with self.assertRaisesRegex(ValueError, "source path changed"):
             inputs.reverify()
 

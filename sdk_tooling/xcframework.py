@@ -35,7 +35,7 @@ from .manifest import (
     sdk_relative_path,
 )
 from .native_plan import select_product
-from .registry_sources import RegistryArchiveIndex
+from .registry_sources import RegistryArchiveIndex, RegistryInputs
 
 MACHO_INSPECTOR = Path("crates/macos-inspector/src/lib.rs")
 
@@ -451,8 +451,9 @@ class XcframeworkBuilder(FfiProduct):
         graph, notice_graph = self.prepare_dependencies(
             env, targets=self.targets, archive_index=archive_index
         )
-        notice_files = self.capture_notices(notice_graph, env)
-        dependencies = graph.configure_remaps(env)
+        registry_inputs = RegistryInputs(archive_index)
+        notice_files = self.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
+        dependencies = graph.configure_remaps(env, registry_inputs=registry_inputs)
         script_roots = self._build_script_roots(graph.workspace_packages)
         before_directories = self._build_script_inventory(script_roots)[1]
         previous_outputs = self._installed_product()

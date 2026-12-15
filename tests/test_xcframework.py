@@ -87,7 +87,7 @@ class NativeInputsTests(unittest.TestCase):
         }
 
     @staticmethod
-    def fixture_remaps(env):
+    def fixture_remaps(env, *, registry_inputs):
         env["CARGO_ENCODED_RUSTFLAGS"] = ""
         return {}
 

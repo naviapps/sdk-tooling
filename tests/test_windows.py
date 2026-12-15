@@ -704,13 +704,19 @@ class WindowsPublicationTests(unittest.TestCase):
     def test_windows_artifact_contains_notice_snapshot_without_writing_source(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         builder = self.fixture(root)
-        _, notice_graph = builder.prepare_dependencies.return_value
+        graph, notice_graph = builder.prepare_dependencies.return_value
         sources = hashes([root / "LICENSE", *files(root / "ThirdParty")], root)
 
         result = self.build(builder)
 
         self.assertEqual(builder.capture_notices.call_count, 2)
-        for call in builder.capture_notices.call_args_list:
+        initial, recheck = builder.capture_notices.call_args_list
+        self.assertIs(
+            initial.kwargs["registry_inputs"],
+            graph.configure_remaps.call_args.kwargs["registry_inputs"],
+        )
+        self.assertNotIn("registry_inputs", recheck.kwargs)
+        for call in (initial, recheck):
             self.assertIs(call.args[0], notice_graph)
             self.assertEqual(call.args[1]["CARGO_TARGET_DIR"], str(result.parent / "target"))
         self.assertEqual(hashes([root / "LICENSE", *files(root / "ThirdParty")], root), sources)
