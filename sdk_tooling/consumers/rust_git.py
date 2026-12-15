@@ -283,6 +283,7 @@ def _verify_packages(
     dependencies=None,
     optional=(),
     registry=None,
+    binary_root=None,
 ):
     records = [
         (*record, "")
@@ -290,34 +291,40 @@ def _verify_packages(
             packages, expected, dependencies=dependencies, optional=optional, registry=registry
         )
     ]
-    records.extend(
-        (
-            "package",
-            entry["name"],
-            entry.get("source") or "",
-            entry.get("version") or "",
-            entry["manifest_path"] if roots else "",
+    for entry in entries:
+        records.append(
+            (
+                "package",
+                entry["name"],
+                entry.get("source") or "",
+                entry.get("version") or "",
+                entry["manifest_path"] if roots else "",
+            )
         )
-        for entry in entries
-    )
-    verifier(
-        "Cargo metadata" if roots else "Cargo.lock",
-        [*map(str, roots), *(field for row in records for field in row)],
-    )
+        if binary_root and entry.get("id") == binary_root:
+            records.append(("fixture", entry.get("default_run") or "", "", "", ""))
+            records.extend(
+                ("bin", target["name"], "", "", "")
+                for target in entry.get("targets", ())
+                if "bin" in target["kind"]
+            )
+    evidence = [*map(str, roots), *(field for row in records for field in row)]
+    if binary_root is None:
+        verifier("Cargo metadata" if roots else "Cargo.lock", evidence)
+        return None
+    selection = verifier("Windows Cargo metadata", evidence, selects=True)
+    if not selection.startswith("="):
+        raise ValueError("Unexpected response from the installed-consumer identity verifier")
+    return selection[1:]
 
 
 def _run_windows_rust_client(
-    run, command, *, cwd, env, metadata, architecture, runtime_dir, verifier
+    run, command, *, cwd, env, package_id, binary, architecture, runtime_dir, verifier
 ):
-    root = metadata["resolve"]["root"]
-    package = next(package for package in metadata["packages"] if package.get("id") == root)
-    binaries = [target["name"] for target in package["targets"] if "bin" in target["kind"]]
-    binary = verifier("select-binary", [package.get("default_run") or "", *binaries], selects=True)
-
     result = run(
         [*command, "--bin", binary, "--message-format=json-render-diagnostics"], cwd=cwd, env=env
     )
-    fields = [env["CARGO_TARGET_DIR"], windows.MSVC_TARGETS[architecture], root, binary]
+    fields = [env["CARGO_TARGET_DIR"], windows.MSVC_TARGETS[architecture], package_id, binary]
     for message in completed_artifacts(result.stdout):
         target = message["target"]
         fields.extend(
@@ -496,7 +503,8 @@ def _run_rust(
                 env=env,
             ).stdout
         )
-        _verify_packages(
+        package_id = ((metadata.get("resolve") or {}).get("root") or "") if target else None
+        binary = _verify_packages(
             verifier,
             metadata["packages"],
             packages,
@@ -505,6 +513,7 @@ def _run_rust(
             dependencies=extra_identities,
             optional=set(packages) - set(active),
             registry=registry_dependencies,
+            binary_root=package_id,
         )
         if mode:
             resolved(tree, expected, lock, metadata, mode=mode, **host_evidence)
@@ -515,12 +524,16 @@ def _run_rust(
             files_for_mode = owned
         locked = ["--locked", "--offline", *target_flags, *flags]
         if windows_architecture:
+            # Keep admitted metadata even when no fixture binary can be selected.
+            if not binary:
+                raise ValueError("Select the external Rust fixture binary with default-run")
             output = _run_windows_rust_client(
                 run,
                 [cargo, "build", *locked],
                 cwd=client,
                 env=env,
-                metadata=metadata,
+                package_id=package_id,
+                binary=binary,
                 architecture=windows_architecture,
                 runtime_dir=files_for_mode,
                 verifier=verifier,

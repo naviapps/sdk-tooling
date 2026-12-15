@@ -696,7 +696,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 ),
                 self.assertRaisesRegex(ValueError, "Unexpected response"),
             ):
-                type(self).verifier("select-binary", ["", "fixture"], selects=True)
+                type(self).verifier("select-executable", [], selects=True)
 
     def test_windows_fixture_executable_stays_inside_its_selected_target(self):
         target = windows.MSVC_TARGETS["x64"]
@@ -1407,6 +1407,14 @@ class InstalledConsumersTests(unittest.TestCase):
         revision, _ = workspace._source_revision(root, None)
         identity = git_package_identity(GIT_URL, revision)
         original = rust_git._run_rust
+        ambiguous = "Select the external Rust fixture binary with default-run"
+        wrong_identity = "must retain the exact public SDK Git identities"
+
+        def verify(operation, fields, **options):
+            actions.append(operation)
+            return type(self).verifier(operation, fields, **options)
+
+        self.prepare_verifier.return_value = verify
 
         def msvc(architecture, *, environment, target_architecture):
             self.assertEqual((architecture, target_architecture), (host, target_arch))
@@ -1455,21 +1463,28 @@ class InstalledConsumersTests(unittest.TestCase):
                         stdout=json.dumps(
                             {
                                 "resolve": {"root": "client-package"},
+                                "workspace_root": str(cwd),
                                 "packages": [
+                                    {
+                                        "id": "sdk-dependency",
+                                        "name": packages[0],
+                                        "source": "wrong-source"
+                                        if failure == wrong_identity
+                                        else identity,
+                                        "targets": [{"name": "dependency", "kind": ["bin"]}],
+                                        "manifest_path": str(manifest),
+                                    },
                                     {
                                         "id": "client-package",
                                         "name": "outside-client",
-                                        "default_run": "selected",
+                                        "default_run": None
+                                        if failure in (ambiguous, wrong_identity)
+                                        else "selected",
                                         "targets": [
                                             {"name": "other", "kind": ["bin"]},
                                             {"name": "selected", "kind": ["bin"]},
                                         ],
                                         "manifest_path": str(cwd / "Cargo.toml"),
-                                    },
-                                    {
-                                        "name": packages[0],
-                                        "source": identity,
-                                        "manifest_path": str(manifest),
                                     },
                                 ],
                             }
@@ -1499,13 +1514,15 @@ class InstalledConsumersTests(unittest.TestCase):
 
         stdlib = self.directory("target-library")
         stdlib_file = stdlib / "libstd-fixture.rlib"
-        for host, target_arch, image_arch, prepared, complete, failure in (
+        cases = (
             ("x64", "x64", "x64", True, True, None),
             ("arm64", "arm64", "arm64", True, True, None),
             ("arm64", "x64", "x64", True, True, None),
             ("arm64", "x64", "arm64", True, True, "Expected target-native x64 PE image"),
             ("arm64", "x64", "x64", False, True, "Install the pinned Rust standard library"),
             ("x64", "x64", "x64", True, False, "successful native build"),
+            ("x64", "x64", "x64", True, True, ambiguous),
+            ("x64", "x64", "x64", True, True, wrong_identity),
             (
                 "x64",
                 "arm64",
@@ -1514,9 +1531,10 @@ class InstalledConsumersTests(unittest.TestCase):
                 True,
                 "Select the native Windows Rust target or x64 on ARM64",
             ),
-        ):
+        )
+        for index, (host, target_arch, image_arch, prepared, complete, failure) in enumerate(cases):
             target = windows.MSVC_TARGETS[target_arch]
-            report = self.work / f"{host}-{target_arch}-{image_arch}-{prepared}-{complete}.json"
+            report = self.work / f"windows-consumer-{index}.json"
             actions = []
             if prepared:
                 stdlib_file.touch()
@@ -1555,6 +1573,13 @@ class InstalledConsumersTests(unittest.TestCase):
             if failure:
                 self.assertNotIn("execute", actions)
                 self.assertNotIn("execution", evidence.get("rust", {}))
+                if failure in (ambiguous, wrong_identity):
+                    retained = failure == ambiguous
+                    self.assertNotIn("build", actions)
+                    self.assertEqual(actions.count("Windows Cargo metadata"), 1)
+                    self.assertEqual("rust" in evidence, retained)
+                    self.assertEqual(report.with_suffix(".Cargo.lock").is_file(), retained)
+                    self.assertEqual(report.with_suffix(".cargo-metadata.json").is_file(), retained)
                 if (host, target_arch) == ("x64", "arm64"):
                     self.assertEqual(actions, [])
                 if not prepared:
@@ -1571,7 +1596,16 @@ class InstalledConsumersTests(unittest.TestCase):
                 actions,
                 ["-vV"]
                 + (["--print"] if host != target_arch else [])
-                + ["fetch", "metadata", "build", "execute"],
+                + [
+                    "fixture-dependencies",
+                    "fetch",
+                    "Cargo.lock",
+                    "metadata",
+                    "Windows Cargo metadata",
+                    "build",
+                    "select-executable",
+                    "execute",
+                ],
             )
 
     def test_windows_rejects_wrong_compiler_host_before_resolving_dependencies(self):

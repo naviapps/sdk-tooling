@@ -1,7 +1,10 @@
 use std::{
     io::Write,
+    path::Path,
     process::{Command, Output, Stdio},
 };
+
+const PINNED_SOURCE: &str = "git+https://example.org/sdk?rev=aaa#aaa";
 
 fn request(operation: &str, input: &[u8]) -> Output {
     let mut process = Command::new(env!("CARGO_BIN_EXE_sdk-cargo-consumer-identity"))
@@ -25,18 +28,70 @@ fn rejected(output: Output, diagnostic: &str) {
     assert_eq!(output.stderr, format!("{diagnostic}\n").as_bytes());
 }
 
+fn cargo_metadata(operation: &str, source: &str, extra_records: &[[&str; 5]]) -> Output {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let manifest = Path::new(root).join("Cargo.toml");
+    let mut fields = vec![root, root];
+    fields.extend(["git", "sdk", PINNED_SOURCE, "", ""]);
+    fields.extend([
+        "package",
+        "sdk",
+        source,
+        "1.0.0",
+        manifest.to_str().unwrap(),
+    ]);
+    fields.extend(["package", "client", "", "1.0.0", manifest.to_str().unwrap()]);
+    fields.extend(extra_records.iter().flatten().copied());
+    select(operation, &fields)
+}
+
 #[test]
-fn cargo_metadata_names_a_default_or_one_binary() {
-    for fields in [["", "fixture"].as_slice(), &["fixture", "other", "fixture"]] {
-        let output = select("select-binary", fields);
+fn verified_windows_cargo_metadata_names_a_default_or_one_binary() {
+    for (default, binaries, selection) in [
+        (Some(""), ["fixture"].as_slice(), "=fixture"),
+        (Some("fixture"), &["other", "fixture"], "=fixture"),
+        (Some(""), &[], "="),
+        (Some(""), &[""], "="),
+        (Some(""), &["a", "b"], "="),
+        (Some("wrong"), &["fixture"], "="),
+        (None, &[], "="),
+    ] {
+        let mut records = Vec::new();
+        if let Some(default) = default {
+            records.push(["fixture", default, "", "", ""]);
+        }
+        records.extend(binaries.iter().map(|&name| ["bin", name, "", "", ""]));
+        let output = cargo_metadata("Windows Cargo metadata", PINNED_SOURCE, &records);
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(output.stdout, b"fixture");
+        assert_eq!(output.stdout, selection.as_bytes());
         assert!(output.stderr.is_empty());
     }
-    for fields in [[""].as_slice(), &["", "a", "b"], &["wrong", "fixture"]] {
+}
+
+#[test]
+fn invalid_windows_cargo_identity_cannot_select_a_binary() {
+    rejected(
+        cargo_metadata(
+            "Windows Cargo metadata",
+            "git+https://example.org/sdk?rev=aaa#bbb",
+            &[["fixture", "", "", "", ""], ["bin", "fixture", "", "", ""]],
+        ),
+        "The client Cargo metadata must retain the exact public SDK Git identities",
+    );
+}
+
+#[test]
+fn fixture_records_require_windows_cargo_metadata_and_one_fixture() {
+    let fixture = ["fixture", "", "", "", ""];
+    let bin = ["bin", "fixture", "", "", ""];
+    for (operation, records) in [
+        ("Cargo metadata", [fixture, bin].as_slice()),
+        ("Windows Cargo metadata", &[bin, fixture]),
+        ("Windows Cargo metadata", &[fixture, bin, fixture]),
+    ] {
         rejected(
-            select("select-binary", fields),
-            "Select the external Rust fixture binary with default-run",
+            cargo_metadata(operation, PINNED_SOURCE, records),
+            "Invalid Cargo package evidence record",
         );
     }
 }

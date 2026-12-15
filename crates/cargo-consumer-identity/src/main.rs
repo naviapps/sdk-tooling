@@ -7,6 +7,7 @@ use std::{
 };
 
 const PUBLIC_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const WINDOWS_METADATA: &str = "Windows Cargo metadata";
 
 struct Package<'a> {
     name: &'a str,
@@ -15,9 +16,14 @@ struct Package<'a> {
     manifest: &'a str,
 }
 
-fn verify(label: &str, input: &str) -> Result<(), String> {
+fn verify<'a>(operation: &str, input: &'a str) -> Result<Option<&'a str>, String> {
     // NUL framing preserves paths and Git identities containing whitespace.
     let mut fields = input.split('\0');
+    let label = if operation == WINDOWS_METADATA {
+        "Cargo metadata"
+    } else {
+        operation
+    };
     let roots = match label {
         "Cargo.lock" => None,
         "Cargo metadata" => Some([
@@ -34,6 +40,8 @@ fn verify(label: &str, input: &str) -> Result<(), String> {
     let mut packages = Vec::new();
     let mut git = BTreeMap::new();
     let mut registry = Vec::new();
+    let mut fixture_default = None;
+    let mut binaries = Vec::new();
     for record in records {
         match *record {
             ["git", name, source, optional @ ("" | "optional"), ""] => {
@@ -56,6 +64,12 @@ fn verify(label: &str, input: &str) -> Result<(), String> {
                     manifest,
                 });
             }
+            ["fixture", default, "", "", ""]
+                if operation == WINDOWS_METADATA && fixture_default.is_none() =>
+            {
+                fixture_default = Some(default);
+            }
+            ["bin", name, "", "", ""] if fixture_default.is_some() => binaries.push(name),
             _ => return Err("Invalid Cargo package evidence record".into()),
         }
     }
@@ -98,7 +112,7 @@ fn verify(label: &str, input: &str) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(fixture_default.and_then(|default| select_binary(default, &binaries)))
 }
 
 fn evidence_path(value: &str) -> Result<PathBuf, String> {
@@ -253,19 +267,13 @@ fn fixture_dependencies(input: &str) -> Result<String, String> {
     Ok(output)
 }
 
-fn select_binary(input: &str) -> Result<&str, String> {
-    let mut fields = input.split('\0');
-    let default = fields.next().unwrap_or_default();
-    let error = "Select the external Rust fixture binary with default-run";
+fn select_binary<'a>(default: &'a str, binaries: &[&'a str]) -> Option<&'a str> {
     if !default.is_empty() {
-        return fields
-            .any(|name| name == default)
-            .then_some(default)
-            .ok_or_else(|| error.into());
+        return binaries.contains(&default).then_some(default);
     }
-    match (fields.next(), fields.next()) {
-        (Some(binary), None) if !binary.is_empty() => Ok(binary),
-        _ => Err(error.into()),
+    match binaries {
+        [binary] if !binary.is_empty() => Some(binary),
+        _ => None,
     }
 }
 
@@ -328,13 +336,17 @@ fn run() -> Result<(), String> {
         .map_err(|_| "Cannot read Cargo package evidence")?;
     let rendered;
     let selected = match operation.as_str() {
-        "select-binary" => select_binary(&input)?,
+        WINDOWS_METADATA => {
+            let binary = verify(&operation, &input)?.unwrap_or_default();
+            rendered = format!("={binary}");
+            &rendered
+        }
         "select-executable" => select_executable(&input)?,
         "fixture-dependencies" => {
             rendered = fixture_dependencies(&input)?;
             &rendered
         }
-        _ => return verify(&operation, &input),
+        _ => return verify(&operation, &input).map(|_| ()),
     };
     io::stdout()
         .lock()
@@ -383,7 +395,7 @@ mod tests {
                 ""
             });
         }
-        verify(label, &fields.join("\0"))
+        verify(label, &fields.join("\0")).map(|_| ())
     }
 
     #[test]
