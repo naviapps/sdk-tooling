@@ -1,0 +1,31 @@
+{
+  "component": "Rust runtime and standard library",
+  "files": {
+    "COPYRIGHT": {
+      "bytes": 1571,
+      "sha256": "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af"
+    },
+    "COPYRIGHT-library.html": {
+      "bytes": 1512515,
+      "sha256": "626556344c12679d7cab2c1aa2ce80de01937b62c2c88c62f0650a469be18799"
+    },
+    "LICENSE-APACHE": {
+      "bytes": 9723,
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    },
+    "LICENSE-MIT": {
+      "bytes": 1068,
+      "sha256": "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1"
+    }
+  },
+  "provenance": {
+    "kind": "public-source-manifest",
+    "repository": "https://github.com/rust-lang/rust",
+    "revision": "0ef1bc386059596dada8fb65b50425aab2ea637a",
+    "sourceArchiveSHA256": "3fcd7f1709f62dda58bf4db2dcfd630a451e750aadaaa551a21cc4a627a37b4c",
+    "sourceArchiveURL": "https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-apple-darwin.tar.xz",
+    "sourceManifestSHA256": "215eeefdba7e16a9eff5b6a49370ec989d55a15bc2ccd7014de8e3ee45cb9e15"
+  },
+  "schemaVersion": 1,
+  "version": "1.100.0"
+}

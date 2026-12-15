@@ -9,6 +9,7 @@ from . import c_abi
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
+    BUNDLED_RUST_NOTICES,
     REGISTRY_NOTICE_INDEX,
     REGISTRY_UPSTREAM_INDEX,
     CargoDependencies,
@@ -41,7 +42,7 @@ def tool_input_hashes(*platform_sources):
         package / "registry_sources.py",
         package / "runtime_notices.py",
     )
-    return hashes([*shared_sources, *platform_sources], package)
+    return hashes([*shared_sources, *files(BUNDLED_RUST_NOTICES), *platform_sources], package)
 
 
 class FfiProduct:

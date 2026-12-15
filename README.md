@@ -146,8 +146,9 @@ checks in `fixtures/acceptance`. Declare SDK-specific packaging and verification
 in `[distribution]`.
 
 Ignore generated output including `.native-build`, `Artifacts` and `target`.
-Preserve active native build locks during cleanup. `ThirdParty` retains runtime
-notices and originals absent from the locked Cargo archives.
+Preserve active native build locks during cleanup. `ThirdParty` retains originals
+absent from locked Cargo archives and any SDK-specific notice inputs. SDK Tooling
+ships [shared Rust release snapshots](sdk_tooling/rust-notices/) for pinned runtime notices.
 
 ## Ownership boundaries
 

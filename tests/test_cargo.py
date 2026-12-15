@@ -24,6 +24,7 @@ from sdk_tooling.cargo import (
     registry_notice_files,
     retain_runtime_notices,
     runtime_notice_files,
+    runtime_notice_inputs,
 )
 from sdk_tooling.ffi import FfiProduct
 from tests.filesystem_fixtures import symlink_or_skip
@@ -1414,6 +1415,26 @@ class RuntimeRetentionTests(unittest.TestCase):
         self.assertEqual(self.tree(), before)
         self.assertEqual(self.env, original_env)
         self.assertEqual(self.command.call_count, 2)
+
+    def test_bundled_notices_preserve_bytes_and_do_not_mask_a_partial_local_snapshot(self):
+        self.retain()
+        retained = runtime_notice_inputs(self.root)
+        catalog = self.base / "catalog"
+        bundled = catalog / "1.99.1"
+        catalog.mkdir()
+        self.destination.rename(bundled)
+        with patch.object(cargo_module, "BUNDLED_RUST_NOTICES", catalog):
+            self.assertEqual(runtime_notice_inputs(self.root), retained)
+            self.command.assert_not_called()
+            self.install_compiler_fixture()
+            self.assertEqual(
+                runtime_notice_files(self.root, self.env),
+                retained | {"COPYRIGHT-library.html": self.files["COPYRIGHT-library.html"]},
+            )
+            self.assertFalse(self.destination.exists())
+            self.destination.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "Missing retained Rust provenance"):
+                runtime_notice_inputs(self.root)
 
     def test_retained_runtime_provenance_preserves_original_bytes_and_requires_public_origin(self):
         manifest = self.retain()

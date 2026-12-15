@@ -535,8 +535,12 @@ retained file. Delete stale rows and their unreferenced files when the dependenc
 graph changes. The retained originals ship in native and managed packages, and
 the index remains a build input. A crate with an archived notice uses that notice.
 
-Before the first native build, retain the notices from a verified public
-release tree or prepared source manifest matching `rust-toolchain.toml`:
+SDK Tooling ships [the original Rust runtime notices and their provenance][runtime snapshots]
+for the stable releases in its catalog. A build selects the exact release from
+`rust-toolchain.toml` when the product's `ThirdParty/Rust` directory is absent.
+A local directory takes precedence and must provide a complete, valid snapshot.
+Use an explicit verified public release tree or prepared source manifest for
+a release that the catalog does not cover:
 
 ```sh
 sdk-tooling retain-rust-notices --source /absolute/path/to/verified-rust-source
@@ -548,8 +552,9 @@ For a Rust compiler distribution archive, verify the archive checksum first.
 Place its `version`, `git-commit-hash`, `COPYRIGHT`, `LICENSE-APACHE`,
 `LICENSE-MIT` and `COPYRIGHT-library.html` in the selected source directory.
 The library notice is in the archive's `rustc/share/doc/rust` directory.
-Keep the three small originals and `ThirdParty/Rust/provenance.json` in the SDK
-checkout. During packaging, the builder reads `COPYRIGHT-library.html` from the
+The catalog keeps the original bytes once in the pinned Tooling source and wheel.
+For a local snapshot, retain the three originals and `ThirdParty/Rust/provenance.json`.
+During packaging, the builder reads `COPYRIGHT-library.html` from the
 selected compiler's `share/doc/rust` directory and verifies its version, commit,
 size and SHA-256 against the retained provenance. The `rustc` component provides
 this file in a minimal toolchain. Artifact verification uses the receipt without
@@ -560,8 +565,12 @@ Consumers with their own packaging workflow can reuse the standalone
 `source_manifest` to validate an explicit source and prepare its retention
 manifest. The consumer owns publication and can check the returned revision
 against its selected compiler before installing it. `notice_files` reads
-the retained originals and exact compiler HTML. `read_retained` verifies the
-retained files without a compiler and preserves the original provenance bytes.
+the retained originals and exact compiler HTML. For Tooling's bundled or local
+snapshot, use `sdk_tooling.cargo.runtime_notice_inputs` to verify the original
+files and provenance without invoking a compiler. Use `runtime_notice_files`
+to include the compiler HTML.
+
+[runtime snapshots]: ../sdk_tooling/rust-notices/
 
 ### Windows builds and inspection
 

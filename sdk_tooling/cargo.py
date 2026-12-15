@@ -39,6 +39,7 @@ _SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "_
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
 _REGISTRY_UPSTREAM = "RegistryUpstream"
+BUNDLED_RUST_NOTICES = Path(__file__).resolve().with_name("rust-notices")
 
 
 def build_script_targets(package):
@@ -607,15 +608,34 @@ def _runtime_input(reader, *arguments, **options):
         raise RuntimeError(str(error)) from None
 
 
+def _runtime_snapshot(root, notice_directory):
+    version = _runtime_input(runtime_notices.rust_pin, root)
+    destination = _runtime_destination(root, notice_directory)
+    bundled = BUNDLED_RUST_NOTICES / version
+    if not destination.exists() and (bundled.exists() or bundled.is_symlink()):
+        destination = bundled
+    return _runtime_input(
+        runtime_notices.read_retained, destination, version, exact=destination == bundled
+    )
+
+
+def runtime_notice_inputs(root, *, notice_directory="ThirdParty"):
+    """Return the exact retained snapshot for the pinned release without invoking rustc."""
+    return _runtime_snapshot(root, notice_directory)[1]
+
+
 def runtime_notice_files(root: Path, env: dict, *, notice_directory="ThirdParty"):
     """Read verified runtime notice bytes for their logical paths in an artifact."""
     root = Path(root).resolve()
-    return _runtime_input(
-        runtime_notices.notice_files,
+    manifest, files = _runtime_snapshot(root, notice_directory)
+    library = _runtime_input(
+        runtime_notices.library_notice,
         root,
-        _runtime_destination(root, notice_directory),
+        manifest,
+        manifest["version"],
         env=_offline_environment(env),
     )
+    return files | {runtime_notices.LIBRARY_NOTICE: library}
 
 
 def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directory="ThirdParty"):

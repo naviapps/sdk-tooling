@@ -62,7 +62,9 @@ def _stage_c(root, work, framework, record):
     install = work / "install"
     install.mkdir()
     shutil.copytree(source_framework, install / framework.name, symlinks=True)
-    shutil.copytree(root / "ThirdParty", install / "ThirdParty", symlinks=True)
+    third_party = root / "ThirdParty"
+    if third_party.exists() or third_party.is_symlink():
+        shutil.copytree(third_party, install / third_party.name, symlinks=True)
     if (root / "LICENSE").is_file():
         shutil.copy2(root / "LICENSE", install / "LICENSE", follow_symlinks=False)
     if escaping_symlink(install) is not None:

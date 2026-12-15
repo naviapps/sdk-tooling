@@ -529,6 +529,11 @@ class NativeInputsTests(unittest.TestCase):
         windows_sources = {"windows.py", "windows_msvc.py", "workspaces.py"}
         for name in expected_shared | windows_sources | {"xcframework.py", "macos_framework.py"}:
             (package / name).write_text(name, encoding="utf-8")
+        catalog = package / "rust-notices"
+        snapshot = catalog / "1.100.0" / "provenance.json"
+        snapshot.parent.mkdir(parents=True)
+        snapshot.write_bytes(b"bundled notice provenance")
+        expected_shared.add(snapshot.relative_to(package).as_posix())
         mac_inspector = tooling / MACHO_INSPECTOR
         mac_inspector.parent.mkdir(parents=True)
         mac_inspector.write_text("Mach-O inspector", encoding="utf-8")
@@ -542,6 +547,7 @@ class NativeInputsTests(unittest.TestCase):
 
         with (
             patch.object(ffi, "__file__", str(package / "ffi.py")),
+            patch.object(ffi, "BUNDLED_RUST_NOTICES", catalog),
             patch.object(windows, "__file__", str(package / "windows.py")),
             patch.object(xcframework, "__file__", str(package / "xcframework.py")),
             patch.object(xcframework.rust_tools, "__file__", str(package / "rust_tools.py")),
@@ -620,6 +626,10 @@ class NativeInputsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):
                     windows.verify_artifact(product, "x64")
                 (package / name).write_text(name, encoding="utf-8")
+            snapshot.write_bytes(b"new bundled notice provenance")
+            self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
+            with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                windows.verify_artifact(product, "x64")
 
     @unittest.skipUnless(sys.platform == "darwin", "Native framework producers require macOS")
     def test_production_sources_filter_the_real_parser_batch(self):
