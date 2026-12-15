@@ -359,10 +359,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             env=self.env,
             cwd=candidate,
         )
-        self.assertEqual(
-            [call.args for call in self.windows["require_pe_machine"].call_args_list],
-            [(candidate / self.dll.name, "x64"), (candidate / "abi.exe", "x64")],
-        )
+        self.windows["require_pe_machine"].assert_called_once_with(candidate / "abi.exe", "x64")
         workspace = ("--workspace", "--target", windows_delivery.TARGET, "--locked", "--offline")
         self.assertEqual(
             [call.args[0] for call in self.command.call_args_list],

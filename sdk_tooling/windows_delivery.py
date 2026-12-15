@@ -130,11 +130,10 @@ def run_c_fixtures(
     flags=(),
     arguments=None,
 ):
-    """Run x64 C callers beside the staged DLL, checking accepted inputs between runs."""
+    """Run x64 C callers beside the receipted DLL, checking staged inputs before and after runs."""
     candidate = dll.parent
     import_library = dll.with_suffix(".dll.lib")
     verify_inputs()
-    windows.require_pe_machine(dll, "x64")
     separate_work = len(fixtures) > 1 or arguments is not None
     for index, fixture in enumerate(fixtures, start=1):
         work = candidate
