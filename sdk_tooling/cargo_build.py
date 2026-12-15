@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from itertools import islice
 from pathlib import Path
 
 
@@ -18,32 +19,128 @@ def _package(package):
     return package["name"], package["version"], package.get("source") or "workspace"
 
 
-def _word(value):
-    return (
-        isinstance(value, str)
-        and bool(value)
-        and value.isprintable()
-        and not any(separator in value for separator in ("/", "\\"))
-    )
+_UNIT_FIELDS = ("name", "version", "source", "targetName", "compilation")
 
 
-def _words(words, *, allow_empty=False):
-    return (
-        isinstance(words, list)
-        and (allow_empty or bool(words))
-        and all(_word(word) for word in words)
-        and words == sorted(set(words))
-    )
+def _vector(values):
+    if not isinstance(values, (list, tuple)):
+        raise TypeError("Expected a list of Cargo build evidence fields")
+    return [str(len(values)), *values]
 
 
-def _unit_key(unit):
-    return (
-        *_package(unit),
-        unit["targetName"],
-        tuple(unit["kind"]),
-        unit["compilation"],
-        tuple(unit["features"]),
-    )
+def _read_vector(fields):
+    count = int(next(fields))
+    values = list(islice(fields, count))
+    if len(values) != count:
+        raise ValueError("Incomplete compiled unit fields")
+    return values
+
+
+class CargoBuildReceipt:
+    """Project Cargo JSON into the pinned Rust compiler-evidence protocol."""
+
+    def __init__(self, run):
+        self._run = run
+
+    def _request(self, operation, fields):
+        if any(not isinstance(field, str) or "\0" in field for field in fields):
+            raise ValueError("Invalid Cargo build evidence field")
+        result = self._run(operation, input_bytes="\0".join(fields).encode("utf-8"))
+        if result.returncode == 2 and result.stderr and not result.stdout:
+            raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
+        if result.returncode or result.stderr or bool(result.stdout) != (operation == "record"):
+            raise ValueError("Unexpected response from the Cargo build receipt verifier")
+        return result.stdout
+
+    def record(self, package, target, target_directory, library, packages, artifacts):
+        dependencies = [[item["id"], item["manifest_path"], *_package(item)] for item in packages]
+        rows = [
+            [
+                artifact["package_id"],
+                artifact["manifest_path"],
+                artifact["target"]["name"],
+                *_vector(artifact["target"]["kind"]),
+                *_vector(artifact["target"]["crate_types"]),
+                *_vector(artifact["filenames"]),
+                *_vector(artifact["features"]),
+            ]
+            for artifact in artifacts
+        ]
+        output = self._request(
+            "record",
+            [
+                package,
+                target,
+                str(target_directory),
+                str(library),
+                str(len(dependencies)),
+                *(field for row in dependencies for field in row),
+                str(len(rows)),
+                *(field for row in rows for field in row),
+            ],
+        )
+        try:
+            fields = iter(output.decode("utf-8").split("\0"))
+            units = []
+            for _ in range(int(next(fields))):
+                unit = {field: next(fields) for field in _UNIT_FIELDS}
+                unit["kind"] = _read_vector(fields)
+                unit["features"] = _read_vector(fields)
+                units.append(unit)
+            if next(fields, None) is not None:
+                raise ValueError("Trailing compiled unit fields")
+        except (ValueError, StopIteration):
+            raise ValueError("Unexpected response from the Cargo build receipt verifier") from None
+        return units
+
+    def verify(self, build, dependencies, targets, package, library):
+        if not isinstance(build, dict):
+            raise ValueError("Cargo build receipt differs from the selected targets")
+        try:
+            known = [
+                [
+                    *_package(item),
+                    str(len(item["features"])),
+                    *(
+                        field
+                        for target, features in item["features"].items()
+                        for field in (target, *_vector(features))
+                    ),
+                ]
+                for item in dependencies["packages"]
+            ]
+            fields = [
+                package,
+                library,
+                *_vector(targets),
+                *_vector(list(build)),
+                *_vector(dependencies["roots"]),
+                *_vector(dependencies["targets"]),
+                str(len(known)),
+                *(field for row in known for field in row),
+            ]
+        except (AttributeError, KeyError, TypeError):
+            raise ValueError(
+                "Cargo build receipt requires verified dependency information"
+            ) from None
+        for units in build.values():
+            if not isinstance(units, list):
+                raise ValueError("Cargo build receipt has no compiled units")
+            fields.append(str(len(units)))
+            try:
+                for unit in units:
+                    if not isinstance(unit, dict) or set(unit) != {
+                        *_UNIT_FIELDS,
+                        "kind",
+                        "features",
+                    }:
+                        raise TypeError("Invalid compiled unit fields")
+                    fields.extend(unit[name] for name in _UNIT_FIELDS)
+                    fields.extend(_vector(unit["kind"]))
+                    fields.extend(_vector(unit["features"]))
+            except TypeError:
+                raise ValueError("Cargo build receipt has an invalid compiler artifact") from None
+        self._request("verify", fields)
 
 
 def compiler_artifacts(command, *, root, env):
@@ -83,7 +180,7 @@ def completed_artifacts(output):
     raise ValueError("Cargo didn't report a successful native build")
 
 
-def compile_units(*, graph, target, library, env, rustc_args):
+def compile_units(*, graph, target, library, env, rustc_args, receipt_tool):
     """Build the selected release library and record its compiler outputs."""
     (selected_package,) = graph.roots
     return _compile_units(
@@ -94,6 +191,7 @@ def compile_units(*, graph, target, library, env, rustc_args):
         library=library,
         env=env,
         rustc_args=rustc_args,
+        receipt_tool=receipt_tool,
     )
 
 
@@ -107,6 +205,7 @@ def compile_darwin_slices(
     minimum_macos,
     target_directory,
     env,
+    receipt_tool,
 ):
     """Build and verify Darwin libraries in the order of the supplied Cargo package graphs."""
     target_directory = (Path(root) / target_directory).resolve()
@@ -138,12 +237,15 @@ def compile_darwin_slices(
             library=path,
             env=env,
             rustc_args=rustc_args,
+            receipt_tool=receipt_tool,
         )
         libraries.append(path)
     return libraries, units
 
 
-def _compile_units(*, root, selected_package, packages, target, library, env, rustc_args):
+def _compile_units(
+    *, root, selected_package, packages, target, library, env, rustc_args, receipt_tool
+):
     command = [
         "cargo",
         "rustc",
@@ -159,93 +261,16 @@ def _compile_units(*, root, selected_package, packages, target, library, env, ru
         "--",
         *rustc_args,
     ]
-    packages_by_id = {package["id"]: package for package in packages}
-    target_dir = Path(env["CARGO_TARGET_DIR"]).resolve()
-    target_output = target_dir / target
-    expected_library = library.resolve()
-    units = {}
-    linked = False
-    for message in compiler_artifacts(command, root=root, env=env):
-        package = packages_by_id.get(message["package_id"])
-        if package is None or message["manifest_path"] != package["manifest_path"]:
-            raise ValueError("Cargo built a package outside the verified dependency graph")
-        paths = [Path(name) for name in message["filenames"]]
-        if not paths or not all(path.is_absolute() for path in paths):
-            raise ValueError("Cargo artifact requires absolute paths to its outputs")
-        paths = [path.resolve() for path in paths]
-        if not all(path.is_relative_to(target_dir) for path in paths):
-            raise ValueError("Cargo artifact has an unexpected compilation directory")
-        locations = {"target" if path.is_relative_to(target_output) else "host" for path in paths}
-        if len(locations) != 1:
-            raise ValueError("Cargo artifact has an unexpected compilation directory")
-        (location,) = locations
-        descriptor = message["target"]
-        name, version, source = _package(package)
-        unit = {
-            "name": name,
-            "version": version,
-            "source": source,
-            "targetName": descriptor["name"],
-            "kind": sorted(descriptor["kind"]),
-            "compilation": location,
-            "features": sorted(message["features"]),
-        }
-        if expected_library in paths:
-            if linked or name != selected_package or location != "target":
-                raise ValueError("Cargo reported an ambiguous native library")
-            if "cdylib" not in descriptor["crate_types"]:
-                raise ValueError("Cargo native library isn't a cdylib")
-            linked = True
-        # Cached artifacts still participate in the build. Drop paths and freshness
-        # so the result describes the same compilation on another checkout.
-        units[_unit_key(unit)] = unit
-    if not linked:
-        raise ValueError("Cargo didn't report the selected native library")
-    return [units[key] for key in sorted(units)]
+    return receipt_tool.record(
+        selected_package,
+        target,
+        env["CARGO_TARGET_DIR"],
+        library,
+        packages,
+        compiler_artifacts(command, root=root, env=env),
+    )
 
 
-def verify_units(build, dependencies, targets, package, library):
+def verify_units(build, dependencies, targets, package, library, *, receipt_tool):
     """Verify portable receipt records against their declared native build scope."""
-    if not isinstance(build, dict) or set(build) != set(targets):
-        raise ValueError("Cargo build receipt differs from the selected targets")
-    if (
-        not isinstance(dependencies, dict)
-        or not isinstance(dependencies.get("packages"), list)
-        or dependencies.get("roots") != [package]
-        or dependencies.get("targets") != sorted(targets)
-    ):
-        raise ValueError("Cargo build receipt requires verified dependency information")
-    known = {_package(item): item["features"] for item in dependencies["packages"]}
-    fields = {"name", "version", "source", "targetName", "kind", "compilation", "features"}
-    for target, units in build.items():
-        if not isinstance(units, list) or not units:
-            raise ValueError("Cargo build receipt has no compiled units")
-        ordered, linked = [], 0
-        for unit in units:
-            if (
-                not isinstance(unit, dict)
-                or set(unit) != fields
-                or not all(
-                    _word(unit[field]) for field in ("name", "version", "targetName", "compilation")
-                )
-                or not isinstance(unit["source"], str)
-                or not _words(unit["kind"])
-                or unit["compilation"] not in {"host", "target"}
-                or not _words(unit["features"], allow_empty=True)
-            ):
-                raise ValueError("Cargo build receipt has an invalid compiler artifact")
-            resolved = known.get(_package(unit), {}).get(target)
-            if resolved is None or not set(unit["features"]).issubset(resolved):
-                raise ValueError(
-                    "Cargo build receipt contains a package or feature outside its dependency graph"
-                )
-            ordered.append(_unit_key(unit))
-            linked += (
-                unit["name"] == package
-                and unit["source"] == "workspace"
-                and unit["targetName"] == library
-                and "cdylib" in unit["kind"]
-                and unit["compilation"] == "target"
-            )
-        if linked != 1 or ordered != sorted(set(ordered)):
-            raise ValueError("Cargo build receipt doesn't identify one ordered native build")
+    receipt_tool.verify(build, dependencies, targets, package, library)

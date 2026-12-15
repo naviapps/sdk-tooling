@@ -2,13 +2,14 @@ import ctypes
 import json
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sdk_tooling import windows_msvc, workspaces
 from sdk_tooling.artifacts import file_sha256, files, hashes, publish, stage_native
+from sdk_tooling.ffi import CARGO_BUILD_RECEIPT
 from sdk_tooling.windows import (
     MSVC_TARGETS,
     build_library,
@@ -85,6 +86,11 @@ class WindowsToolsTests(unittest.TestCase):
             abi_probe = dict(receipt, abiProbeArchitecture="x64")
             (destination / "native-build.json").write_text(json.dumps(abi_probe))
             with self.assertRaisesRegex(ValueError, "ABI receipt"):
+                verify_artifact(builder)
+            bad_unit = dict(FIXTURE_UNIT, compilation="host")
+            wrong_compilation = dict(receipt, cargoBuild={receipt["target"]: [bad_unit]})
+            (destination / "native-build.json").write_text(json.dumps(wrong_compilation))
+            with self.assertRaisesRegex(ValueError, "ordered native build"):
                 verify_artifact(builder)
             (destination / "native-build.json").write_text(json.dumps(receipt))
             sources["runtime.rs"] = "changed source"
@@ -541,7 +547,7 @@ class WindowsPublicationTests(unittest.TestCase):
         self.assertEqual(library.read_bytes(), b"known DLL")
         self.assertEqual(list(root.iterdir()), [output])
 
-    def compile(self, *, graph, target, library, env, rustc_args):
+    def compile(self, *, graph, target, library, env, rustc_args, receipt_tool):
         self.assertEqual(rustc_args, ("-Clink-arg=/Brepro",))
         out = Path(env["CARGO_TARGET_DIR"]) / target / "release"
         out.mkdir(parents=True, exist_ok=True)
@@ -562,6 +568,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 return_value="rustc 1.99.1 fixture\nhost: aarch64-pc-windows-msvc\n",
             ),
             patch("sdk_tooling.windows.compile_units", side_effect=self.compile),
+            patch("sdk_tooling.windows.cargo_build_receipt", return_value=nullcontext(Mock())),
             patch("sdk_tooling.windows.probe_abi", side_effect=probe),
         ):
             target = MSVC_TARGETS[options.get("architecture", "arm64")]
@@ -815,15 +822,28 @@ class WindowsPublicationTests(unittest.TestCase):
         arm64 = "aarch64-pc-windows-msvc"
         x64 = "x86_64-pc-windows-msvc"
 
-        def compile(*, graph, target, library, env, rustc_args):
+        produced, reopened = Mock(), Mock()
+
+        def select_native_environment(host, environment):
+            self.assertEqual(host, "arm64")
+            self.assertEqual(environment["VSCMD_ARG_TGT_ARCH"], "x64")
+            return environment | {"VSCMD_ARG_TGT_ARCH": "arm64", "LIB": "native ARM64 libs"}, tools
+
+        def compile(*, graph, target, library, env, rustc_args, receipt_tool):
             self.assertEqual(target, x64)
             self.assertEqual(env["RUSTC"], str(rustc))
             self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
             self.assertEqual(
                 env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"], str(tools / "link.exe")
             )
+            self.assertIs(receipt_tool, produced)
             return self.compile(
-                graph=graph, target=target, library=library, env=env, rustc_args=rustc_args
+                graph=graph,
+                target=target,
+                library=library,
+                env=env,
+                rustc_args=rustc_args,
+                receipt_tool=receipt_tool,
             )
 
         for host, compiler_host, target_installed, selected_tools, failure in (
@@ -851,6 +871,14 @@ class WindowsPublicationTests(unittest.TestCase):
                 ) as probe,
                 patch("sdk_tooling.windows.compile_units", side_effect=compile) as run,
                 patch("sdk_tooling.windows.probe_abi") as abi_probe,
+                patch(
+                    "sdk_tooling.windows.native_msvc_environment",
+                    side_effect=select_native_environment,
+                ) as native_msvc,
+                patch(
+                    "sdk_tooling.windows.cargo_build_receipt",
+                    side_effect=[nullcontext(produced), nullcontext(reopened)],
+                ) as evidence,
             ):
                 graph, _ = builder.prepare_dependencies.return_value
                 graph.configure_remaps.return_value = fixture_dependencies(x64)
@@ -869,6 +897,8 @@ class WindowsPublicationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, failure):
                         build()
                     run.assert_not_called()
+                    native_msvc.assert_not_called()
+                    evidence.assert_not_called()
                     if host == "x64" or selected_tools != tools:
                         probe.assert_not_called()
                 else:
@@ -881,7 +911,31 @@ class WindowsPublicationTests(unittest.TestCase):
                             [str(rustc), "--print", "target-libdir", "--target", x64],
                         ],
                     )
-                    _, receipt = verify_artifact(builder, "x64")
+                    produced.verify.assert_called_once_with(
+                        {x64: [FIXTURE_UNIT]},
+                        fixture_dependencies(x64),
+                        [x64],
+                        "fixture-ffi",
+                        "fixture",
+                    )
+                    _, receipt = verify_artifact(builder, "x64", environment=env)
+                    reopened.verify.assert_called_once_with(
+                        {x64: [FIXTURE_UNIT]},
+                        fixture_dependencies(x64),
+                        [x64],
+                        "fixture-ffi",
+                        "fixture",
+                    )
+                    self.assertEqual(native_msvc.call_count, 2)
+                    for call in evidence.call_args_list:
+                        self.assertEqual(call.kwargs["cwd"], root)
+                        self.assertEqual(call.kwargs["target"], arm64)
+                        self.assertEqual(call.kwargs["env"]["LIB"], "native ARM64 libs")
+                        self.assertEqual(
+                            call.kwargs["expected_sha256"],
+                            receipt["toolInputs"][CARGO_BUILD_RECEIPT.as_posix()],
+                        )
+                    self.assertEqual(evidence.call_args_list[0].kwargs["env"]["RUSTC"], str(rustc))
                     self.assertEqual(
                         receipt["toolchain"], {"backend": "msvc", "host": arm64, "target": x64}
                     )

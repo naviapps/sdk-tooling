@@ -1,11 +1,14 @@
 """Shared Rust C ABI product metadata, dependencies and build input provenance."""
 
+import os
 import re
 import subprocess
+import tempfile
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
-from . import c_abi
+from . import c_abi, rust_tools
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
@@ -17,11 +20,32 @@ from .cargo import (
     registry_notice_files,
     runtime_notice_files,
 )
+from .cargo_build import CargoBuildReceipt
 from .manifest import MANIFEST, NATIVE_SECTION_INPUT, native_section_sha256
 
 DARWIN_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc"
 NOTICE_TARGETS = (*DARWIN_TARGETS, WINDOWS_X64_TARGET)
+CARGO_BUILD_RECEIPT = Path("crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs")
+
+
+@contextmanager
+def cargo_build_receipt(*, cwd, env=None, target=None, expected_sha256=None):
+    source = Path(__file__).resolve().parents[1] / CARGO_BUILD_RECEIPT
+    env = dict(os.environ if env is None else env)
+    executable = "sdk-cargo-build-receipt.exe" if os.name == "nt" else "sdk-cargo-build-receipt"
+    with tempfile.TemporaryDirectory(prefix="sdk-cargo-build-receipt-") as temporary:
+        tool = rust_tools.StandaloneTool(
+            source,
+            Path(temporary).resolve() / executable,
+            label="Cargo build receipt verifier",
+            cwd=cwd,
+            env=env,
+            rustc=env.get("RUSTC", "rustc"),
+            target=target,
+            digest=expected_sha256,
+        )
+        yield CargoBuildReceipt(tool.run)
 
 
 def tool_input_hashes(*platform_sources):
@@ -42,7 +66,9 @@ def tool_input_hashes(*platform_sources):
         package / "registry_sources.py",
         package / "runtime_notices.py",
     )
-    return hashes([*shared_sources, *files(BUNDLED_RUST_NOTICES), *platform_sources], package)
+    return hashes(
+        [*shared_sources, *files(BUNDLED_RUST_NOTICES), *platform_sources], package
+    ) | hashes([package.parent / CARGO_BUILD_RECEIPT], package.parent)
 
 
 class FfiProduct:

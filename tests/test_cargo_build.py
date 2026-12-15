@@ -6,9 +6,10 @@ from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sdk_tooling.cargo_build import compile_darwin_slices, compile_units, verify_units
+from sdk_tooling.ffi import cargo_build_receipt
 from tests.cargo_build_fixtures import FIXTURE_PACKAGE, FIXTURE_UNIT, fixture_dependencies
 
 TARGET = "x86_64-pc-windows-msvc"
@@ -21,11 +22,25 @@ def cargo_output(artifacts, *, complete=True):
     return "\n".join(map(json.dumps, messages)).encode("utf-8")
 
 
+def cargo_process(**options):
+    return patch(
+        "sdk_tooling.cargo_build.subprocess",
+        SimpleNamespace(
+            run=Mock(**options),
+            PIPE=subprocess.PIPE,
+            CalledProcessError=subprocess.CalledProcessError,
+        ),
+    )
+
+
 class CargoBuildTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.target_dir = self.root / "target"
         self.library = self.target_dir / TARGET / "release/fixture.dll"
+        self.library.parent.mkdir(parents=True)
+        self.library.touch()
+        self.receipt_tool = self.enterContext(cargo_build_receipt(cwd=self.root))
         self.env = {"CARGO_TARGET_DIR": str(self.target_dir)}
         self.identity = self.root.as_uri() + "#fixture-ffi@0.1.0"
         self.manifest = str(self.root / "Cargo.toml")
@@ -43,6 +58,9 @@ class CargoBuildTests(unittest.TestCase):
         )
 
     def artifact(self, path, *, features=(), kind="cdylib", **values):
+        if path.is_absolute():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
         return {
             "reason": "compiler-artifact",
             "package_id": self.identity,
@@ -54,17 +72,16 @@ class CargoBuildTests(unittest.TestCase):
 
     def compile(self, artifacts, *, complete=True):
         output = cargo_output(artifacts, complete=complete)
-        with patch(
-            "sdk_tooling.cargo_build.subprocess.run", return_value=SimpleNamespace(stdout=output)
-        ) as run:
+        with cargo_process(return_value=SimpleNamespace(stdout=output)) as cargo:
             units = compile_units(
                 graph=self.graph,
                 target=TARGET,
                 library=self.library,
                 env=self.env,
                 rustc_args=("-Clink-arg=/Brepro",),
+                receipt_tool=self.receipt_tool,
             )
-        run.assert_called_once_with(
+        cargo.run.assert_called_once_with(
             [
                 "cargo",
                 "rustc",
@@ -108,7 +125,14 @@ class CargoBuildTests(unittest.TestCase):
         self.assertNotIn(str(self.root), json.dumps(units))
         dependencies = fixture_dependencies(TARGET)
         dependencies["packages"][0]["features"][TARGET] = ["build", "runtime", "workspace-only"]
-        verify_units({TARGET: units}, dependencies, [TARGET], "fixture-ffi", "fixture")
+        verify_units(
+            {TARGET: units},
+            dependencies,
+            [TARGET],
+            "fixture-ffi",
+            "fixture",
+            receipt_tool=self.receipt_tool,
+        )
 
     def test_requires_exact_package_and_named_output_from_successful_build(self):
         cases = [
@@ -136,7 +160,7 @@ class CargoBuildTests(unittest.TestCase):
             outputs = [
                 SimpleNamespace(stdout=cargo_output([self.artifact(path)])) for path in paths
             ]
-            with patch("sdk_tooling.cargo_build.subprocess.run", side_effect=outputs) as run:
+            with cargo_process(side_effect=outputs) as cargo:
                 libraries, units = compile_darwin_slices(
                     root=self.root,
                     package="fixture-ffi",
@@ -146,11 +170,12 @@ class CargoBuildTests(unittest.TestCase):
                     minimum_macos="26.0",
                     target_directory=self.target_dir,
                     env=environment,
+                    receipt_tool=self.receipt_tool,
                 )
             self.assertEqual(libraries, paths)
             self.assertEqual(list(units), list(targets))
             self.assertEqual(list(units.values()), [[FIXTURE_UNIT], [FIXTURE_UNIT]])
-            calls = run.call_args_list
+            calls = cargo.run.call_args_list
             commands = [call.args[0] for call in calls]
             self.assertEqual(
                 [command[command.index("--target") + 1] for command in commands], list(targets)
@@ -190,12 +215,17 @@ class CargoBuildTests(unittest.TestCase):
         failure = subprocess.CalledProcessError(101, ["cargo"], output=output)
         stderr = StringIO()
         with (
-            patch("sdk_tooling.cargo_build.subprocess.run", side_effect=failure),
+            cargo_process(side_effect=failure),
             redirect_stderr(stderr),
             self.assertRaises(subprocess.CalledProcessError) as raised,
         ):
             compile_units(
-                graph=self.graph, target=TARGET, library=self.library, env=self.env, rustc_args=()
+                graph=self.graph,
+                target=TARGET,
+                library=self.library,
+                env=self.env,
+                rustc_args=(),
+                receipt_tool=self.receipt_tool,
             )
         self.assertIs(raised.exception, failure)
         self.assertEqual(stderr.getvalue(), "error: invalid source\n")
@@ -216,5 +246,10 @@ class CargoBuildTests(unittest.TestCase):
         for receipt, error in cases:
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 verify_units(
-                    receipt, fixture_dependencies(TARGET), [TARGET], "fixture-ffi", "fixture"
+                    receipt,
+                    fixture_dependencies(TARGET),
+                    [TARGET],
+                    "fixture-ffi",
+                    "fixture",
+                    receipt_tool=self.receipt_tool,
                 )

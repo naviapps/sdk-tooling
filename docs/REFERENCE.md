@@ -325,8 +325,9 @@ and reject parent paths or symlinked ancestors.
 Applications with product-owned receipts can use the standalone native helpers
 from a pinned SDK Tooling revision. The [native source catalog](../sdk_tooling/native-sources.json)
 maps stable roles to source paths in that revision. Each Python source loads
-independently with the standard library. The `macos-inspector` and `windows-pe`
-roles supply standalone Rust source for the caller to compile. Consumers can select these files from a Git
+independently with the standard library. The `cargo-build-receipt`, `macos-inspector`
+and `windows-pe` roles supply standalone Rust source for the caller to compile.
+Consumers can select these files from a Git
 source archive and verify a SHA-256 over the selected contents before use.
 File moves update the catalog while the role names and their callable interfaces
 stay stable.
@@ -336,6 +337,10 @@ target, library stem, install name, deployment version and build environment.
 It builds offline, admits the expected dylibs from Cargo's compiler-artifact
 messages and returns the library paths in target order and the recorded Cargo
 units per target. Callers provide their own dependency provenance and remaps.
+Compile the verified `cargo-build-receipt` source with `StandaloneTool` from
+`rust-tools`, then pass `CargoBuildReceipt(tool.run)` from `cargo-build` as
+`receipt_tool`. The Rust helper owns compiled-unit admission and receipt
+validation for both native producers.
 
 Use the `c-abi` role to render cbindgen output and module declarations,
 read ABI version macros, and derive exported function names from uncommented C

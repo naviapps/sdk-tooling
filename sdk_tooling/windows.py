@@ -6,7 +6,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
@@ -23,7 +23,7 @@ from .artifacts import (
     write_json,
 )
 from .cargo_build import compile_units, rustflags, verify_units
-from .ffi import tool_input_hashes
+from .ffi import CARGO_BUILD_RECEIPT, cargo_build_receipt, tool_input_hashes
 from .registry_sources import RegistryArchiveIndex, RegistryInputs
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
@@ -182,6 +182,22 @@ def _output(builder, architecture, output_root):
     return parent / ("win-" + architecture), target
 
 
+def _cargo_receipt(cwd, environment, expected_sha256, *, target=None):
+    if sys.platform == "win32" and environment:
+        host = environment.get("VSCMD_ARG_HOST_ARCH", "").lower()
+        selected = environment.get("VSCMD_ARG_TGT_ARCH", "").lower()
+        if host in MSVC_TARGETS and selected in MSVC_TARGETS and selected != host:
+            # The helper links against host libraries, even for a cross-built DLL.
+            environment, _ = native_msvc_environment(host, environment)
+            target = MSVC_TARGETS[host]
+    return cargo_build_receipt(
+        cwd=cwd,
+        env=environment or None,
+        target=target,
+        expected_sha256=expected_sha256,
+    )
+
+
 def verify_artifact(
     builder,
     architecture="arm64",
@@ -219,6 +235,7 @@ def _verify_receipt(
     architecture,
     receipt,
     *,
+    receipt_tool=None,
     source_inputs=None,
     inspect=None,
     environment=None,
@@ -226,22 +243,29 @@ def _verify_receipt(
 ):
     target = MSVC_TARGETS[architecture]
     receipt_path = destination / "native-build.json"
+    tools = tool_inputs()
     if (
         receipt.get("schema") != 2
         or receipt.get("target") != target
         or receipt.get("inputs") != (source_inputs or builder.build_sources)()
-        or receipt.get("toolInputs") != tool_inputs()
+        or receipt.get("toolInputs") != tools
     ):
         raise ValueError("Windows native sources or build contract changed")
     if not receipt.get("compiler", "").startswith("rustc " + builder.compiler + " "):
         raise ValueError("Windows native compiler differs from its pin")
-    verify_units(
-        receipt.get("cargoBuild"),
-        receipt.get("dependencies"),
-        [target],
-        builder.package,
-        builder.library,
-    )
+    with (
+        nullcontext(receipt_tool)
+        if receipt_tool is not None
+        else _cargo_receipt(builder.root, environment, tools[CARGO_BUILD_RECEIPT.as_posix()])
+    ) as tool:
+        verify_units(
+            receipt.get("cargoBuild"),
+            receipt.get("dependencies"),
+            [target],
+            builder.package,
+            builder.library,
+            receipt_tool=tool,
+        )
     outputs = hashes([p for p in files(destination) if p != receipt_path], destination)
     if receipt.get("outputs") != outputs:
         raise ValueError("Windows native artifact differs from its receipt")
@@ -351,7 +375,7 @@ def build_library(
         env["RUSTC"] = rustc
     _use_static_crt(env)
     inputs_for = source_inputs or (lambda: builder.build_sources())
-    with build_lock(builder.root / ".native-build"):
+    with build_lock(builder.root / ".native-build"), ExitStack() as resources:
         tools_before = tool_inputs()
         toolchain = {"backend": "msvc"}
         compiler = subprocess.check_output(
@@ -383,12 +407,21 @@ def build_library(
         dependencies = graph.configure_remaps(env, registry_inputs=registry_inputs)
         notices = builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
         library = Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
+        receipt_tool = resources.enter_context(
+            _cargo_receipt(
+                builder.root,
+                dict(env, RUSTC=rustc),
+                tools_before[CARGO_BUILD_RECEIPT.as_posix()],
+                target=compiler_host,
+            )
+        )
         units = compile_units(
             graph=graph,
             target=target,
             library=library,
             env=env,
             rustc_args=("-Clink-arg=/Brepro",),
+            receipt_tool=receipt_tool,
         )
         if (
             inputs_for() != inputs
@@ -524,6 +557,7 @@ def build_library(
                     destination,
                     architecture,
                     receipt,
+                    receipt_tool=receipt_tool,
                     source_inputs=inputs_for,
                     environment=env,
                     archive_index=archive_index,

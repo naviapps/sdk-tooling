@@ -114,6 +114,7 @@ def support_inputs(root=None):
             if not EXCLUDED.intersection(path.relative_to(package).parts[:-1])
         ),
         _TOOLING_ROOT / "crates/cargo-consumer-identity/src/main.rs",
+        _TOOLING_ROOT / "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
         _TOOLING_ROOT / "crates/macos-inspector/src/lib.rs",
         _TOOLING_ROOT / "crates/windows-pe/src/lib.rs",
     ]

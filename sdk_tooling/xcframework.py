@@ -23,7 +23,13 @@ from .artifacts import (
 )
 from .cargo import build_script_targets
 from .cargo_build import compile_darwin_slices, verify_units
-from .ffi import DARWIN_TARGETS, FfiProduct, tool_input_hashes
+from .ffi import (
+    CARGO_BUILD_RECEIPT,
+    DARWIN_TARGETS,
+    FfiProduct,
+    cargo_build_receipt,
+    tool_input_hashes,
+)
 from .manifest import (
     DEFAULT_FFI,
     DEFAULT_RECEIPT,
@@ -313,11 +319,21 @@ class XcframeworkBuilder(FfiProduct):
         receipt = json.loads(self.receipt.read_text())
         self._verify_receipt(receipt, env=env, inspect_native=inspect_native, inspector=inspector)
 
-    def _verify_receipt(self, receipt, *, env=None, inspect_native, placement=None, inspector=None):
+    def _verify_receipt(
+        self,
+        receipt,
+        *,
+        env=None,
+        inspect_native,
+        placement=None,
+        inspector=None,
+        receipt_tool=None,
+    ):
         env = env or os.environ.copy()
         if macos_framework.framework_receipt_configuration(receipt) != self.configuration:
             raise ValueError("Native build contract changed; rebuild with the pinned tooling")
-        if receipt.get("toolInputs") != self.tool_inputs() or (
+        tool_inputs = self.tool_inputs()
+        if receipt.get("toolInputs") != tool_inputs or (
             receipt["inputs"],
             receipt.get("buildScriptInputDirectories"),
         ) != self._input_snapshot(receipt=receipt):
@@ -326,13 +342,15 @@ class XcframeworkBuilder(FfiProduct):
             )
         if not receipt["compiler"].startswith("rustc " + self.compiler + " "):
             raise ValueError("Native compiler differs from rust-toolchain.toml")
-        verify_units(
-            receipt.get("cargoBuild"),
-            receipt.get("dependencies"),
-            self.targets,
-            self.package,
-            self.library,
-        )
+        with self._cargo_receipt_session(receipt_tool, env, tool_inputs) as verifier:
+            verify_units(
+                receipt.get("cargoBuild"),
+                receipt.get("dependencies"),
+                self.targets,
+                self.package,
+                self.library,
+                receipt_tool=verifier,
+            )
         if not macos_framework.framework_outputs_match(
             receipt, self.artifact, relative_to=self.root
         ):
@@ -422,7 +440,22 @@ class XcframeworkBuilder(FfiProduct):
             build_lock(self.root / ".native-build"),
             self._inspection_session(inspector, environment) as session,
         ):
-            self._build(environment, inspector=session, archive_index=archive_index)
+            tool_inputs = self.tool_inputs()
+            with self._cargo_receipt_session(None, environment, tool_inputs) as receipt_tool:
+                self._build(
+                    environment,
+                    inspector=session,
+                    archive_index=archive_index,
+                    receipt_tool=receipt_tool,
+                    tool_inputs=tool_inputs,
+                )
+
+    def _cargo_receipt_session(self, receipt_tool, env, tool_inputs):
+        if receipt_tool is not None:
+            return nullcontext(receipt_tool)
+        return cargo_build_receipt(
+            cwd=self.root, env=env, expected_sha256=tool_inputs[CARGO_BUILD_RECEIPT.as_posix()]
+        )
 
     def _inspection_session(self, inspector, env):
         if inspector is None:
@@ -442,11 +475,10 @@ class XcframeworkBuilder(FfiProduct):
             paths.append(self.receipt)
         return self.artifact.is_dir(), hashes(paths, self.root)
 
-    def _build(self, env, *, inspector, archive_index):
+    def _build(self, env, *, inspector, archive_index, receipt_tool, tool_inputs):
         compiler = run("rustc", "--version", "--verbose", env=env)
         if not compiler.startswith("rustc " + self.compiler + " "):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
-        tool_inputs = self.tool_inputs()
         before = self.build_sources()
         graph, notice_graph = self.prepare_dependencies(
             env, targets=self.targets, archive_index=archive_index
@@ -468,6 +500,7 @@ class XcframeworkBuilder(FfiProduct):
             minimum_macos=self.minimum_macos,
             target_directory=self.target_directory,
             env=env,
+            receipt_tool=receipt_tool,
         )
         production = self._production_sources(
             inspector, expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()]
@@ -548,7 +581,13 @@ class XcframeworkBuilder(FfiProduct):
             def verify_installation():
                 if self.receipt.is_symlink() or json.loads(self.receipt.read_bytes()) != record:
                     raise ValueError("Installed framework receipt changed")
-                self._verify_receipt(record, env=env, inspect_native=False, placement=placement)
+                self._verify_receipt(
+                    record,
+                    env=env,
+                    inspect_native=False,
+                    placement=placement,
+                    receipt_tool=receipt_tool,
+                )
 
             if destination.exists():
                 publish_framework(output, receipt, destination, verify_installation)

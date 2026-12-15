@@ -29,6 +29,12 @@ class NativeInputsTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        self.receipt_tool = Mock()
+        self.open_receipt_tool = self.enterContext(
+            patch.object(
+                xcframework, "cargo_build_receipt", return_value=nullcontext(self.receipt_tool)
+            )
+        )
         self.runtime_notices = self.enterContext(
             patch(
                 "sdk_tooling.ffi.runtime_notice_files",
@@ -305,6 +311,18 @@ class NativeInputsTests(unittest.TestCase):
             self.builder.verify(env=env)
 
         open_inspector.assert_called_once_with(cwd=self.root, env=env)
+        self.open_receipt_tool.assert_called_once_with(
+            cwd=self.root,
+            env=env,
+            expected_sha256=receipt["toolInputs"][ffi.CARGO_BUILD_RECEIPT.as_posix()],
+        )
+        self.receipt_tool.verify.assert_called_once_with(
+            receipt["cargoBuild"],
+            receipt["dependencies"],
+            self.builder.targets,
+            self.builder.package,
+            self.builder.library,
+        )
         inspect.assert_called_once_with(
             library,
             minimum_macos="26.0",
@@ -540,6 +558,10 @@ class NativeInputsTests(unittest.TestCase):
         inspector = tooling / windows.PE_INSPECTOR
         inspector.parent.mkdir(parents=True)
         inspector.write_text("inspector", encoding="utf-8")
+        cargo_receipt = tooling / ffi.CARGO_BUILD_RECEIPT
+        cargo_receipt.parent.mkdir(parents=True)
+        cargo_receipt.write_text("Cargo build receipt verifier", encoding="utf-8")
+        expected_shared.add(ffi.CARGO_BUILD_RECEIPT.as_posix())
         product = ffi.FfiProduct(self.root, symbol_prefix="fixture_")
         destination = self.root / ".native-build/windows/win-x64"
         destination.mkdir(parents=True)
@@ -549,6 +571,7 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(ffi, "__file__", str(package / "ffi.py")),
             patch.object(ffi, "BUNDLED_RUST_NOTICES", catalog),
             patch.object(windows, "__file__", str(package / "windows.py")),
+            patch.object(windows, "verify_units"),
             patch.object(xcframework, "__file__", str(package / "xcframework.py")),
             patch.object(xcframework.rust_tools, "__file__", str(package / "rust_tools.py")),
             patch.object(macos_framework, "__file__", str(package / "macos_framework.py")),
@@ -613,6 +636,11 @@ class NativeInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
                 windows.verify_artifact(product, "x64")
             (package / "workspaces.py").write_text("workspaces.py", encoding="utf-8")
+            cargo_receipt.write_text("new Cargo build receipt verifier", encoding="utf-8")
+            self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
+            with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                windows.verify_artifact(product, "x64")
+            cargo_receipt.write_text("Cargo build receipt verifier", encoding="utf-8")
             for name in (
                 "c_abi.py",
                 "c_headers.py",
@@ -791,6 +819,7 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(
             list(cargo.call_args.kwargs["packages_by_target"]), list(self.builder.targets)
         )
+        self.assertIs(cargo.call_args.kwargs["receipt_tool"], self.receipt_tool)
         publish.assert_not_called()
         self.assertEqual(artifacts_before, hashes(files(self.root / "Artifacts"), self.root))
 
@@ -889,6 +918,8 @@ class NativeInputsTests(unittest.TestCase):
 
         publish_framework = xcframework.publish_framework
         for failure, message in stages:
+            self.open_receipt_tool.reset_mock()
+            self.receipt_tool.verify.reset_mock()
 
             def inspect_library(library, **_):
                 self.assertTrue(library.is_relative_to(self.root / ".native-build"))
@@ -921,7 +952,7 @@ class NativeInputsTests(unittest.TestCase):
                 patch.object(self.builder, "_production_sources", return_value=self.production),
                 patch.object(
                     xcframework, "compile_darwin_slices", return_value=([], baseline["cargoBuild"])
-                ),
+                ) as compile_slices,
                 patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
                 patch.object(macos_framework, "create_xcframework", side_effect=assemble),
                 patch.object(macos_framework, "verify_signature") as signature,
@@ -934,12 +965,16 @@ class NativeInputsTests(unittest.TestCase):
             ):
                 self.builder.build()
             inspect.assert_called_once()
+            self.open_receipt_tool.assert_called_once()
+            self.assertIs(compile_slices.call_args.kwargs["receipt_tool"], self.receipt_tool)
             if failure == "symbols":
                 publish.assert_not_called()
+                self.receipt_tool.verify.assert_not_called()
             else:
                 signature.assert_called_once()
                 probe.assert_called_once()
                 publish.assert_called_once()
+                self.receipt_tool.verify.assert_called_once()
             self.assertEqual(baseline["outputs"], hashes(files(self.builder.artifact), self.root))
             self.assertEqual(baseline, json.loads(self.builder.receipt.read_text()))
 
