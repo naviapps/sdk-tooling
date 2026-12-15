@@ -32,6 +32,11 @@ class NativeInputsTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
+        self.compiler_launcher = self.write(
+            "compiler/rustc.exe" if os.name == "nt" else "compiler/rustc", ""
+        )
+        self.compiler_launcher.chmod(0o755)
+        self.build_environment = {"RUSTC": str(self.compiler_launcher)}
         self.receipt_tool = Mock()
         self.open_receipt_tool = self.enterContext(
             patch.object(
@@ -876,7 +881,7 @@ class NativeInputsTests(unittest.TestCase):
             graph.workspace_packages = [self.package("crates/core", "build.rs")]
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "directories changed during build"):
-                self.builder.build()
+                self.builder.build(self.build_environment)
         cargo.assert_called_once()
         self.assertEqual(
             list(cargo.call_args.kwargs["packages_by_target"]), list(self.builder.targets)
@@ -905,7 +910,7 @@ class NativeInputsTests(unittest.TestCase):
             graph.workspace_packages = []
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "tooling changed during build"):
-                self.builder.build()
+                self.builder.build(self.build_environment)
         publish.assert_not_called()
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
 
@@ -945,7 +950,7 @@ class NativeInputsTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "Third-party notices changed"),
         ):
             assemble.side_effect = lambda output, *args, **kwargs: output.mkdir()
-            self.builder.build()
+            self.builder.build(self.build_environment)
         self.assertIn(
             b"ThirdParty/fixture-registry-1.0.0/LICENSE =====\n" + original,
             assemble.call_args.kwargs["notices"],
@@ -956,9 +961,7 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
 
     def test_build_rechecks_the_selected_compiler_before_publication(self):
-        launcher = self.write("compiler/rustc.exe" if os.name == "nt" else "compiler/rustc", "")
-        launcher.chmod(0o755)
-        selection = str(launcher.relative_to(self.root))
+        selection = str(self.compiler_launcher.relative_to(self.root))
         environment = {"CARGO_BUILD_RUSTC": selection}
         accepted = hashes(files(self.root / "Artifacts"), self.root)
         graph = Mock(workspace_packages=[])
@@ -994,7 +997,7 @@ class NativeInputsTests(unittest.TestCase):
             self.builder.build(environment)
 
         build_env = cargo.call_args.kwargs["env"]
-        self.assertEqual(build_env["RUSTC"], str(launcher))
+        self.assertEqual(build_env["RUSTC"], str(self.compiler_launcher))
         self.assertNotIn("CARGO_BUILD_RUSTC", build_env)
         self.assertEqual(environment, {"CARGO_BUILD_RUSTC": selection})
         self.assertIs(inspector.call_args.kwargs["env"], build_env)
@@ -1075,7 +1078,7 @@ class NativeInputsTests(unittest.TestCase):
                 ) as publish,
                 self.assertRaisesRegex(ValueError, message),
             ):
-                self.builder.build()
+                self.builder.build(self.build_environment)
             inspect.assert_called_once()
             self.open_receipt_tool.assert_called_once()
             self.assertIs(compile_slices.call_args.kwargs["receipt_tool"], self.receipt_tool)

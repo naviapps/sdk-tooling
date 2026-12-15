@@ -692,7 +692,7 @@ class WindowsPublicationTests(unittest.TestCase):
 
         def run_helper(command, *, env, **_):
             self.assertEqual(env["LIB"], "ARM64 libs")
-            if command[0] == str(rustc):
+            if Path(command[0]) == rustc:
                 self.assertEqual(command[command.index("--target") + 1], native)
                 executable = command[command.index("-o") + 1]
                 executable.write_bytes(b"checked ARM64 helper")
@@ -1064,7 +1064,7 @@ class WindowsPublicationTests(unittest.TestCase):
 
         def compile(*, graph, target, library, env, rustc_args, receipt_tool):
             self.assertEqual(target, x64)
-            self.assertEqual(env["RUSTC"], str(rustc))
+            self.assertEqual(Path(env["RUSTC"]), rustc)
             self.assertNotIn("CARGO_BUILD_RUSTC", env)
             self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
             self.assertEqual(
@@ -1144,14 +1144,17 @@ class WindowsPublicationTests(unittest.TestCase):
                 else:
                     result = build()
                     self.assertEqual(result.name, "win-x64")
+                    commands = [call.args[0] for call in probe.call_args_list]
+                    for command in commands:
+                        self.assertEqual(Path(command[0]), rustc)
                     self.assertEqual(
-                        [call.args[0] for call in probe.call_args_list],
+                        [command[1:] for command in commands],
                         [
-                            [str(rustc), "--version", "--verbose"],
-                            [str(rustc), "--print", "sysroot"],
-                            [str(rustc), "--print", "target-libdir", "--target", x64],
-                            [str(rustc), "--version", "--verbose"],
-                            [str(rustc), "--print", "sysroot"],
+                            ["--version", "--verbose"],
+                            ["--print", "sysroot"],
+                            ["--print", "target-libdir", "--target", x64],
+                            ["--version", "--verbose"],
+                            ["--print", "sysroot"],
                         ],
                     )
                     produced.verify.assert_called_once_with(
@@ -1179,7 +1182,7 @@ class WindowsPublicationTests(unittest.TestCase):
                             call.kwargs["expected_sha256"],
                             receipt["toolInputs"][CARGO_BUILD_RECEIPT.as_posix()],
                         )
-                    self.assertEqual(evidence.call_args_list[0].kwargs["env"]["RUSTC"], str(rustc))
+                    self.assertEqual(Path(evidence.call_args_list[0].kwargs["env"]["RUSTC"]), rustc)
                     self.assertEqual(
                         receipt["toolchain"], {"backend": "msvc", "host": arm64, "target": x64}
                     )
