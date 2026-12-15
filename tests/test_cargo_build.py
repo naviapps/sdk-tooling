@@ -34,13 +34,17 @@ def cargo_process(**options):
 
 
 class CargoBuildTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
+        cls.receipt_tool = cls.enterClassContext(cargo_build_receipt(cwd=directory))
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.target_dir = self.root / "target"
         self.library = self.target_dir / TARGET / "release/fixture.dll"
         self.library.parent.mkdir(parents=True)
         self.library.touch()
-        self.receipt_tool = self.enterContext(cargo_build_receipt(cwd=self.root))
         self.env = {"CARGO_TARGET_DIR": str(self.target_dir)}
         self.identity = self.root.as_uri() + "#fixture-ffi@0.1.0"
         self.manifest = str(self.root / "Cargo.toml")
