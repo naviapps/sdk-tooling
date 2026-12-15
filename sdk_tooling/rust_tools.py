@@ -135,15 +135,27 @@ class _MacOSInspector:
         if result.returncode or result.stdout or result.stderr:
             raise ValueError("Unexpected response from the Mach-O inspector")
 
-    def dependency_sources(self, paths, *, expected_sha256):
-        return self._dependency_paths("--dep-info", *paths, expected_sha256=expected_sha256)
+    def production_sources(self, paths, *, root, target_directory, required, expected_sha256):
+        """Select repository-relative compiler sources across all native targets."""
+        root = Path(root)
+        output = self._read_dependencies(
+            "--production-sources",
+            root,
+            target_directory,
+            required,
+            *paths,
+            expected_sha256=expected_sha256,
+        )
+        return [root / os.fsdecode(path) for path in output.split(b"\0")]
 
     def clang_dependency_sources(self, text, target, *, expected_sha256):
-        return self._dependency_paths(
+        output = self._read_dependencies(
             "--clang-dep-info", target, expected_sha256=expected_sha256, input_bytes=text.encode()
         )
+        if output:
+            yield from map(Path, output.decode().split("\n"))
 
-    def _dependency_paths(self, *arguments, expected_sha256, input_bytes=None):
+    def _read_dependencies(self, *arguments, expected_sha256, input_bytes=None):
         if self._source_sha256 != expected_sha256:
             raise ValueError("The compiler dependency parser differs from its build input")
         result = self._run(*arguments, input_bytes=input_bytes)
@@ -152,8 +164,7 @@ class _MacOSInspector:
         if result.returncode == 1 and result.stderr and not result.stdout:
             raise OSError(result.stderr.decode().strip())
         result.check_returncode()
-        if result.stdout:
-            yield from map(Path, result.stdout.decode().split("\n"))
+        return result.stdout
 
 
 @contextmanager

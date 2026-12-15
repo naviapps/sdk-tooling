@@ -53,10 +53,11 @@ impl Rules {
         path
     }
 
-    fn read(&self, files: &[&Path]) -> Output {
+    fn read(&self, required: &str, files: &[&Path]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_sdk-macos-inspector"))
-            .current_dir(&self.0)
-            .arg("--dep-info")
+            .arg("--production-sources")
+            .arg(&self.0)
+            .args(["target", required])
             .args(files)
             .stdin(Stdio::null())
             .output()
@@ -85,47 +86,34 @@ pub use shared::probe;
     let first_rule = rules.compiler_rule(&first, "first output.d");
     let second_rule = rules.compiler_rule(&second, "second output.d");
 
-    let output = rules.read(&[&first_rule, &second_rule]);
+    let output = rules.read("first input.rs", &[&first_rule, &second_rule]);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     let selected: Vec<_> = text
-        .split('\n')
+        .split('\0')
         .map(|name| rules.0.join(name).canonicalize().unwrap())
         .collect();
-    let expected = [&first, &shared, &second, &shared].map(|path| path.canonicalize().unwrap());
-    // The compiler may order sources differently within a rule on each host.
-    assert_eq!(selected.len(), expected.len());
-    for (actual, expected) in selected
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(expected.as_chunks::<2>().0)
-    {
-        assert_eq!(actual.iter().min(), expected.iter().min());
-        assert_eq!(actual.iter().max(), expected.iter().max());
-    }
+    let expected = [&first, &shared, &second].map(|path| path.canonicalize().unwrap());
+    assert_eq!(selected, expected);
 }
 
 #[test]
-fn normalizes_crlf_and_lone_cr_rules_in_the_original_file_order() {
+fn merges_crlf_and_lone_cr_rules_in_path_order() {
     let rules = Rules::new();
     let first = rules.write(
         "first rule.d",
-        b"# compiler comment\r\noutput: first.rs \\\r\n generated.rs\r\n",
+        b"# compiler comment\r\noutput: first.rs \\\r\n target/generated.rs\r\n",
     );
     let second = rules.write(
         "second rule.d",
         b"# compiler comment\routput: second.rs \\\r with\\ space.rs\r",
     );
 
-    let output = rules.read(&[&first, &second]);
+    let output = rules.read("first.rs", &[&first, &second]);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
-    assert_eq!(
-        output.stdout,
-        b"first.rs\ngenerated.rs\nsecond.rs\nwith space.rs"
-    );
+    assert_eq!(output.stdout, b"first.rs\0second.rs\0with space.rs");
 }
 
 #[test]
@@ -136,7 +124,7 @@ fn reports_only_the_failed_read_and_withholds_earlier_output() {
     let missing = rules.0.join("missing last.d");
 
     for failed in [&malformed, &missing] {
-        let output = rules.read(&[&first, failed]);
+        let output = rules.read("first.rs", &[&first, failed]);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -146,4 +134,14 @@ fn reports_only_the_failed_read_and_withholds_earlier_output() {
         );
         assert!(!stderr.contains("first rule.d"), "{stderr}");
     }
+}
+
+#[test]
+fn rejects_a_malformed_later_rule_without_publishing_an_inventory() {
+    let rules = Rules::new();
+    let first = rules.write("first rule.d", b"output: first.rs\n");
+    let invalid = rules.write("invalid rule.d", b"missing rule\n");
+    let output = rules.read("first.rs", &[&first, &invalid]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
 }

@@ -202,14 +202,6 @@ class NativeInputsTests(unittest.TestCase):
         subprocess_run.assert_not_called()
         inspector.assert_not_called()
 
-    def production_sources(self, builder=None, paths=None):
-        inspector = Mock(
-            dependency_sources=Mock(return_value=self.production if paths is None else paths)
-        )
-        return (builder or self.builder)._production_sources(
-            inspector, expected_sha256="fixture inspector digest"
-        )
-
     def test_test_only_rust_edit_does_not_invalidate_production(self):
         before = self.builder.inputs()
         self.write("crates/core/src/tests.rs", "#[test] fn a_different_test() {}\n")
@@ -352,7 +344,13 @@ class NativeInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, "dependency parser differs from its build input"
             ):
-                list(verify.dependency_sources([], expected_sha256="0" * 64))
+                verify.production_sources(
+                    [],
+                    root=self.root,
+                    target_directory="target",
+                    required="fixture.c",
+                    expected_sha256="0" * 64,
+                )
             run.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "darwin", "Requires Xcode framework tools")
@@ -417,8 +415,14 @@ class NativeInputsTests(unittest.TestCase):
             rust_tools.macho_inspector(inspector_source.read_bytes()) as inspect,
         ):
             self.assertEqual(
-                list(inspect.dependency_sources([rule], expected_sha256=tool_digest)),
-                [Path("fixture.c")],
+                inspect.production_sources(
+                    [rule],
+                    root=self.root,
+                    target_directory="target",
+                    required="fixture.c",
+                    expected_sha256=tool_digest,
+                ),
+                [self.root / "fixture.c"],
             )
             inspect(binary, expected_exports={"_fixture_abi_version"}, **policy)
             with self.assertRaisesRegex(ValueError, "Native exports differ"):
@@ -662,11 +666,16 @@ class NativeInputsTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "Native framework producers require macOS")
     def test_production_sources_filter_the_real_parser_batch(self):
         first, second = self.production
-        generated = self.builder.target_directory / "generated.rs"
+        alias = self.root / "alias.rs"
+        symlink_or_skip(self, alias, second.relative_to(self.root))
+        generated = (self.builder.target_directory / "generated.rs").relative_to(self.root)
         upstream = self.root.parent / "upstream.rs"
-        rules = ((first, generated), (second, first, upstream))
-        for target, rule in zip(self.builder.targets, rules, strict=True):
-            path = self.builder.target_directory / target / "release/libfixture.d"
+        rules = ((first.relative_to(self.root), generated), (alias, second, first, upstream))
+        rule_paths = [
+            self.builder.target_directory / target / "release/libfixture.d"
+            for target in self.builder.targets
+        ]
+        for path, rule in zip(rule_paths, rules, strict=True):
             path.parent.mkdir(parents=True)
             words = " ".join(str(source).replace(" ", r"\ ") for source in rule)
             path.write_text(f"output: {words}\n")
@@ -676,23 +685,16 @@ class NativeInputsTests(unittest.TestCase):
                 self.builder._production_sources(inspector, expected_sha256=digest),
                 sorted(self.production),
             )
-
-    @unittest.skipUnless(sys.platform == "darwin", "Native framework producers require macOS")
-    def test_dep_info_reports_a_missing_file_as_an_io_error(self):
-        missing = self.root / "missing rule.d"
-        digest = self.builder.tool_inputs()[MACHO_INSPECTOR.as_posix()]
-        with (
-            xcframework.framework_inspector(cwd=self.root) as inspector,
-            self.assertRaises(OSError) as failure,
-        ):
-            list(inspector.dependency_sources([missing], expected_sha256=digest))
-        self.assertIn(str(missing), str(failure.exception))
+            for path in rule_paths:
+                path.write_text(f"output: {second.relative_to(self.root)}\n")
+            with self.assertRaisesRegex(ValueError, "omits the FFI"):
+                self.builder._production_sources(inspector, expected_sha256=digest)
 
     def test_local_build_script_keeps_directory_inputs_conservative(self):
         self.write("crates/core/build.rs", "fn main() {}")
         extra = self.write("crates/core/data/input.txt", "build-time input")
         roots = self.builder._build_script_roots([self.package("crates/core", "build.rs")])
-        selected = self.builder.inputs(self.production_sources(), build_script_roots=roots)
+        selected = self.builder.inputs(self.production, build_script_roots=roots)
         self.assertIn(extra.relative_to(self.root).as_posix(), selected)
 
     def test_added_build_script_input_invalidates_accepted_sources(self):
@@ -783,7 +785,6 @@ class NativeInputsTests(unittest.TestCase):
         roots = self.builder._build_script_roots(descriptors)
         self.accept(roots)
         reused = XcframeworkBuilder(self.root, symbol_prefix="fixture_", minimum_macos="26.0")
-        self.assertEqual(self.production_sources(reused), sorted(self.production))
         self.assertEqual(reused._build_script_roots(descriptors), roots)
         self.verify_without_tools(reused)
         self.write("crates/core/new-input.txt", "new input after a cached build")
@@ -1097,10 +1098,6 @@ class NativeInputsTests(unittest.TestCase):
         self.builder.receipt.write_text(json.dumps(receipt))
         with self.assertRaisesRegex(ValueError, "contract changed"):
             self.verify_without_tools()
-
-    def test_missing_ffi_in_dep_info_is_an_error(self):
-        with self.assertRaisesRegex(ValueError, "omits the FFI"):
-            self.production_sources(paths=self.production[1:])
 
     def test_build_configuration_is_derived_from_cargo_and_module_map(self):
         self.assertEqual(self.builder.configuration["library"], "fixture")

@@ -183,8 +183,7 @@ fn rejects_inconsistent_slice_metadata_and_invalid_symbol_ranges() {
 }
 
 mod dep_info {
-    use super::super::{clang_dependencies, rust_dependencies, write_sources};
-    use std::{io, process::ExitCode};
+    use super::super::{clang_dependencies, rust_dependencies};
 
     #[test]
     fn decodes_make_escapes_without_shell_tokenization() {
@@ -216,42 +215,6 @@ mod dep_info {
             rust_dependencies("   \nvalid: ok.rs"),
             Err("Rust dependency information has no dependency rule")
         );
-    }
-
-    #[test]
-    fn writes_the_complete_sequence_in_file_and_rule_order() {
-        let mut output = Vec::new();
-        let inputs = [
-            Ok("out: first second".into()),
-            Ok("out: second third".into()),
-        ];
-        assert_eq!(
-            write_sources(inputs, rust_dependencies, &mut output).unwrap(),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(output, b"first\nsecond\nsecond\nthird");
-    }
-
-    #[test]
-    fn a_failed_later_input_leaves_no_partial_output() {
-        let mut output = Vec::new();
-        let inputs = [Ok("out: first".into()), Ok("missing rule".into())];
-        assert_eq!(
-            write_sources(inputs, rust_dependencies, &mut output).unwrap(),
-            ExitCode::from(2)
-        );
-        assert!(output.is_empty());
-        let inputs = [
-            Ok("out: first".into()),
-            Err(io::ErrorKind::InvalidData.into()),
-        ];
-        assert_eq!(
-            write_sources(inputs, rust_dependencies, &mut output)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(output.is_empty());
     }
 
     #[test]

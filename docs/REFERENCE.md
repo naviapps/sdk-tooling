@@ -354,9 +354,11 @@ it ad hoc before running Xcode's XCFramework packager. Before publication, open
 role with the verified `macos-inspector` source bytes. The context compiles the
 inspector once and yields a callable accepting a library path, `minimum_macos`,
 `install_name` and `expected_exports`. It checks both slices from one read of
-the library. SDK builds use the same executable to read the compiler's dependency
-rules for both targets before assembly. Use `verify_signature` from the
-`macos-framework` role to check the packaged framework's signature.
+the library. SDK builds use `production_sources` on the same inspector before
+assembly. It reads both compiler rules, resolves repository-local sources,
+excludes the target directory and requires the declared FFI source in the result.
+Use `verify_signature` from the `macos-framework` role to check the packaged
+framework's signature.
 Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
 SHA-256 digests of regular files and literal in-bundle symlinks. It checks the
 same member paths and modes as the ZIP writer. The caller owns its input

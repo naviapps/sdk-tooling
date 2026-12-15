@@ -153,20 +153,17 @@ class XcframeworkBuilder(FfiProduct):
         ) | hashes([root / MACHO_INSPECTOR], root)
 
     def _production_sources(self, inspector, *, expected_sha256):
-        selected = set()
         deps = [
             self.target_directory / target / "release" / ("lib" + self.library + ".d")
             for target in self.targets
         ]
-        for path in inspector.dependency_sources(deps, expected_sha256=expected_sha256):
-            path = path.resolve()
-            if path.is_relative_to(self.root) and not path.is_relative_to(
-                self.target_directory.resolve()
-            ):
-                selected.add(path)
-        if self.ffi / "src/lib.rs" not in selected:
-            raise ValueError("Production dependency information omits the FFI root")
-        return sorted(selected)
+        return inspector.production_sources(
+            deps,
+            root=self.root,
+            target_directory=self.target_directory,
+            required=self.ffi.relative_to(self.root) / "src/lib.rs",
+            expected_sha256=expected_sha256,
+        )
 
     def _input_roots(self, roots):
         if not isinstance(roots, list):

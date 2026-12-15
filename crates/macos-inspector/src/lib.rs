@@ -6,7 +6,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -553,39 +553,97 @@ fn read_rule(path: &Path) -> io::Result<String> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
-fn write_sources(
-    inputs: impl IntoIterator<Item = io::Result<String>>,
-    parse: impl Fn(&str) -> Result<Vec<String>, &'static str>,
+enum SourceError {
+    Read(io::Error),
+    Invalid(&'static str),
+}
+
+impl From<io::Error> for SourceError {
+    fn from(error: io::Error) -> Self {
+        Self::Read(error)
+    }
+}
+
+fn canonical_source_path(path: &Path) -> io::Result<PathBuf> {
+    // A dep-info file can also mention absent generated or external paths.
+    // Resolve their existing ancestors before checking the source boundary.
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                Ok(canonical_source_path(parent)?.join(name))
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_production_sources(
+    root: &Path,
+    target: &Path,
+    required: &Path,
+    rules: &[OsString],
     mut output: impl Write,
-) -> io::Result<ExitCode> {
-    let mut words = Vec::new();
-    for input in inputs {
-        match parse(&input?) {
-            Ok(parsed) => words.extend(parsed),
-            Err(message) => {
-                eprintln!("{message}");
-                return Ok(ExitCode::from(2));
+) -> Result<(), SourceError> {
+    if rules.is_empty() {
+        return Err(SourceError::Invalid(
+            "Production dependency information requires rules",
+        ));
+    }
+    let root = root.canonicalize()?;
+    let target = canonical_source_path(&root.join(target))?;
+    let mut selected = BTreeSet::new();
+    for rule in rules {
+        let text = read_rule(&root.join(rule))?;
+        for word in rust_dependencies(&text).map_err(SourceError::Invalid)? {
+            let path = canonical_source_path(&root.join(word))?;
+            if let Ok(relative) = path.strip_prefix(&root)
+                && !path.starts_with(&target)
+            {
+                selected.insert(relative.to_path_buf());
             }
         }
     }
-    output.write_all(words.join("\n").as_bytes())?;
-    Ok(ExitCode::SUCCESS)
+    if !selected.contains(required) {
+        return Err(SourceError::Invalid(
+            "Production dependency information omits the FFI root",
+        ));
+    }
+    let mut paths = selected.iter().peekable();
+    while let Some(path) = paths.next() {
+        output.write_all(path.as_os_str().as_encoded_bytes())?;
+        if paths.peek().is_some() {
+            output.write_all(b"\0")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_clang_sources(target: &str) -> Result<(), SourceError> {
+    let text = io::read_to_string(io::stdin())?;
+    let sources = clang_dependencies(&text, target).map_err(SourceError::Invalid)?;
+    io::stdout().write_all(sources.join("\n").as_bytes())?;
+    Ok(())
 }
 
 /// Entrypoint for Cargo and standalone `rustc` builds of this source.
 pub fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let dependencies = match arguments.as_slice() {
-        [mode, paths @ ..] if mode == "--dep-info" => write_sources(
-            paths.iter().map(|path| read_rule(Path::new(path))),
-            rust_dependencies,
-            io::stdout(),
-        ),
-        [mode, target] if mode == "--clang-dep-info" => write_sources(
-            [io::read_to_string(io::stdin())],
-            |text| clang_dependencies(text, target.to_str().unwrap_or_default()),
-            io::stdout(),
-        ),
+        [mode, target] if mode == "--clang-dep-info" => {
+            write_clang_sources(target.to_str().unwrap_or_default())
+        }
+        [mode, root, target, required, rules @ ..] if mode == "--production-sources" => {
+            write_production_sources(
+                Path::new(root),
+                Path::new(target),
+                Path::new(required),
+                rules,
+                io::stdout().lock(),
+            )
+        }
         _ => {
             return match inspect_library(&arguments) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -597,8 +655,12 @@ pub fn main() -> ExitCode {
         }
     };
     match dependencies {
-        Ok(status) => status,
-        Err(error) => {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(SourceError::Invalid(message)) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+        Err(SourceError::Read(error)) => {
             eprintln!("Error: {error:?}");
             ExitCode::FAILURE
         }
