@@ -276,8 +276,8 @@ class FfiProduct:
             select(self.notice_packages, (*DARWIN_TARGETS, windows_target)),
         )
 
-    def dependency_provenance(self, env, *, targets, archive_index=None):
-        """Resolve and reverify dependency bytes without changing compiler flags."""
+    def dependency_provenance(self, env, *, targets, archive_index=None, registry_inputs=None):
+        """Resolve fresh dependency provenance without changing compiler flags."""
         return CargoDependencies(
             self.root, [self.package], targets, env, archive_index=archive_index
-        ).provenance()
+        ).provenance(registry_inputs=registry_inputs)

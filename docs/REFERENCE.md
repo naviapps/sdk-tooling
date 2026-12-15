@@ -327,6 +327,9 @@ from a pinned SDK Tooling revision. The [native source catalog](../sdk_tooling/n
 maps stable roles to source paths in that revision. Each Python source loads
 independently with the standard library. The `cargo-build-receipt`, `macos-inspector`
 and `windows-pe` roles supply standalone Rust source for the caller to compile.
+The `rust-copyright`, `rust-license-apache` and `rust-license-mit` roles supply
+original notice bytes from the [runtime catalog][runtime snapshots]. Check these
+bytes against the provenance for the application's pinned Rust release.
 Consumers can select these files from a Git
 source archive and verify a SHA-256 over the selected contents before use.
 File moves update the catalog while the role names and their callable interfaces
@@ -572,7 +575,11 @@ Consumers with their own packaging workflow can reuse the standalone
 `source_manifest` to validate an explicit source and prepare its retention
 manifest. The consumer owns publication and can check the returned revision
 against its selected compiler before installing it. `notice_files` reads
-the retained originals and exact compiler HTML. For Tooling's bundled or local
+the retained originals and exact compiler HTML. For notice bytes from the
+native source catalog, use `read_provenance` to validate the application's
+provenance file and `verified_notice` to check each original against it. Use
+`library_notice` to verify and read the selected compiler's copyright HTML.
+For Tooling's bundled or local
 snapshot, use `sdk_tooling.cargo.runtime_notice_inputs` to verify the original
 files and provenance without invoking a compiler. Use `runtime_notice_files`
 to include the compiler HTML.

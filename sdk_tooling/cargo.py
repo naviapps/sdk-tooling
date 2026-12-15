@@ -345,8 +345,8 @@ class CargoDependencies:
     """Resolve the union of explicit targets' selected normal/build closures.
 
     No Cargo build, fetch, Git network command or credential helper is invoked.
-    Resolution is fixed at construction. Reads verify source bytes unless an
-    initial build phase explicitly shares its inspected registry inputs.
+    Resolution is fixed at construction. Reads verify source bytes unless the
+    caller supplies inspected registry inputs to reverify before publication.
     """
 
     @classmethod
@@ -443,9 +443,11 @@ class CargoDependencies:
             )
         return repository, verified
 
-    def provenance(self):
+    def provenance(self, *, registry_inputs=None):
         """Return {roots, targets, workspaceInputs, packages}; no local absolute paths."""
-        return self._dependency_inputs(RegistryInputs(self._archive_index))[0]
+        if registry_inputs is None:
+            registry_inputs = RegistryInputs(self._archive_index)
+        return self._dependency_inputs(registry_inputs)[0]
 
     def _dependency_inputs(self, registry_inputs):
         workspace = {

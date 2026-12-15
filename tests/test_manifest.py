@@ -7,7 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from sdk_tooling import runtime_notices
 from sdk_tooling.manifest import MANIFEST, read_section
+
+RUNTIME_NOTICE_ROLES = {
+    "rust-copyright": "COPYRIGHT",
+    "rust-license-apache": "LICENSE-APACHE",
+    "rust-license-mit": "LICENSE-MIT",
+}
 
 
 class ManifestTests(unittest.TestCase):
@@ -23,7 +30,7 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(path.resolve(strict=True), path)
                 source = path.read_bytes()
                 self.assertTrue(source)
-                if path.suffix == ".rs":
+                if path.suffix == ".rs" or role in RUNTIME_NOTICE_ROLES:
                     continue
                 self.assertEqual(path.suffix, ".py")
                 for node in ast.walk(ast.parse(source, filename=str(path))):
@@ -33,6 +40,19 @@ class ManifestTests(unittest.TestCase):
                     elif isinstance(node, ast.Import):
                         for alias in node.names:
                             self.assertIn(alias.name.split(".")[0], sys.stdlib_module_names)
+
+    def test_native_catalog_notice_roles_match_the_reviewed_runtime_originals(self):
+        repository = Path(__file__).resolve().parents[1]
+        catalog = json.loads((repository / "sdk_tooling/native-sources.json").read_bytes())
+        for role, name in RUNTIME_NOTICE_ROLES.items():
+            with self.subTest(role=role):
+                path = repository / catalog[role]
+                self.assertEqual(path.name, name)
+                self.assertEqual(path.parent.parent, repository / "sdk_tooling/rust-notices")
+                manifest, _ = runtime_notices.read_provenance(
+                    path.parent / "provenance.json", path.parent.name
+                )
+                runtime_notices.verified_notice(path.read_bytes(), manifest, name)
 
     def test_missing_manifest_allows_only_optional_sections(self):
         self.assertIsNone(read_section(self.root, "checks", required=False))

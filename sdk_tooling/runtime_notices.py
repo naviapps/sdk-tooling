@@ -269,6 +269,17 @@ def _retained_revision(manifest, version):
     raise ValueError("Retained Rust runtime provenance requires the full Rust release commit")
 
 
+def read_provenance(manifest_path, version=None):
+    """Validate a selected runtime provenance and return it with its original bytes."""
+    manifest_path = Path(manifest_path)
+    _verify_directory(manifest_path.parent)
+    raw = _read_file(manifest_path, _MAXIMUM_METADATA_BYTES)
+    manifest = json.loads(raw, object_pairs_hook=_distinct_fields)
+    _retained_revision(manifest, version)
+    _file_records(manifest)
+    return manifest, raw
+
+
 def read_retained(directory, version=None, *, exact=False):
     """Verify retained originals and return the unmodified provenance bytes without rustc."""
     directory = Path(directory)
@@ -279,9 +290,7 @@ def read_retained(directory, version=None, *, exact=False):
         raise ValueError(
             "Missing retained Rust provenance.json; invoke retain_runtime_notices explicitly"
         )
-    raw = _read_file(manifest_path, _MAXIMUM_METADATA_BYTES)
-    manifest = json.loads(raw, object_pairs_hook=_distinct_fields)
-    _retained_revision(manifest, version)
+    manifest, raw = read_provenance(manifest_path, version)
     files = read_files(directory, manifest, ORIGINALS)
     files["provenance.json"] = raw
     if exact and {path.name for path in directory.iterdir()} != files.keys():

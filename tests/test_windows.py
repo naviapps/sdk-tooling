@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from sdk_tooling import windows_msvc, workspaces
 from sdk_tooling.artifacts import file_sha256, files, hashes, publish, stage_native
 from sdk_tooling.ffi import CARGO_BUILD_RECEIPT
+from sdk_tooling.registry_sources import RegistryInputs
 from sdk_tooling.windows import (
     MSVC_TARGETS,
     build_library,
@@ -685,14 +686,12 @@ class WindowsPublicationTests(unittest.TestCase):
                 self.assertEqual(options["windows_target"], MSVC_TARGETS["arm64"])
                 index = options["archive_index"]
                 indices.append(index)
-                self.assertEqual(
-                    [
-                        call.kwargs["archive_index"]
-                        for call in builder.dependency_provenance.call_args_list
-                        if call.kwargs
-                    ],
-                    [index] * 3,
+                built, staged, installed = (
+                    call for call in builder.dependency_provenance.call_args_list if call.kwargs
                 )
+                self.assertIs(built.kwargs["archive_index"], index)
+                self.assertIsNotNone(staged.kwargs["registry_inputs"])
+                self.assertIs(installed.kwargs["archive_index"], index)
                 self.assertEqual(
                     (result / "ThirdParty/notice.txt").read_bytes(), b"original\r\nnotice"
                 )
@@ -714,15 +713,21 @@ class WindowsPublicationTests(unittest.TestCase):
         graph, notice_graph = builder.prepare_dependencies.return_value
         sources = hashes([root / "LICENSE", *files(root / "ThirdParty")], root)
 
-        result = self.build(builder)
+        with patch.object(
+            RegistryInputs, "reverify", autospec=True, side_effect=RegistryInputs.reverify
+        ) as reverify:
+            result = self.build(builder)
 
         self.assertEqual(builder.capture_notices.call_count, 2)
         initial, recheck = builder.capture_notices.call_args_list
+        registry_inputs = initial.kwargs["registry_inputs"]
+        self.assertIs(registry_inputs, graph.configure_remaps.call_args.kwargs["registry_inputs"])
+        self.assertIs(registry_inputs, recheck.kwargs["registry_inputs"])
         self.assertIs(
-            initial.kwargs["registry_inputs"],
-            graph.configure_remaps.call_args.kwargs["registry_inputs"],
+            registry_inputs,
+            builder.dependency_provenance.call_args_list[-2].kwargs["registry_inputs"],
         )
-        self.assertNotIn("registry_inputs", recheck.kwargs)
+        reverify.assert_called_once_with(registry_inputs)
         for call in (initial, recheck):
             self.assertIs(call.args[0], notice_graph)
             self.assertEqual(call.args[1]["CARGO_TARGET_DIR"], str(result.parent / "target"))

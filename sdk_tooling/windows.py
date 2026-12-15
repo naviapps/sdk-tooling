@@ -511,9 +511,12 @@ def build_library(
             )
             if (
                 inputs_for() != inputs
-                or builder.dependency_provenance(env, targets=[target], archive_index=archive_index)
+                or builder.dependency_provenance(
+                    env, targets=[target], registry_inputs=registry_inputs
+                )
                 != dependencies
-                or builder.capture_notices(notice_graph, env) != notices
+                or builder.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
+                != notices
             ):
                 raise ValueError(
                     "Native sources, dependencies or notices changed during Windows staging"
@@ -546,6 +549,7 @@ def build_library(
             receipt_bytes = receipt_path.read_bytes()
             if json.loads(receipt_bytes) != receipt:
                 raise ValueError("Staged Windows native receipt changed")
+            registry_inputs.reverify()
 
             def verify_publication():
                 installed_receipt = destination / receipt_path.name

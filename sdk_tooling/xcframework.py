@@ -554,7 +554,10 @@ class XcframeworkBuilder(FfiProduct):
             )
             receipt = stage / self.receipt.name
             write_json(receipt, record)
-            if self.capture_notices(notice_graph, env) != notice_files:
+            if (
+                self.capture_notices(notice_graph, env, registry_inputs=registry_inputs)
+                != notice_files
+            ):
                 raise ValueError(
                     "Third-party notices changed during build; staged output was not installed"
                 )
@@ -563,7 +566,9 @@ class XcframeworkBuilder(FfiProduct):
                 output, record, relative_to=work, env=env, inspect_native=True, inspector=inspector
             )
             if (
-                self.dependency_provenance(env, targets=self.targets, archive_index=archive_index)
+                self.dependency_provenance(
+                    env, targets=self.targets, registry_inputs=registry_inputs
+                )
                 != dependencies
                 or self.build_sources() != before
                 or self.tool_inputs() != tool_inputs
@@ -574,6 +579,7 @@ class XcframeworkBuilder(FfiProduct):
                 raise ValueError(
                     "SDK source or artifact changed during build; staged output was not installed"
                 )
+            registry_inputs.reverify()
 
             def verify_installation():
                 if self.receipt.is_symlink() or json.loads(self.receipt.read_bytes()) != record:

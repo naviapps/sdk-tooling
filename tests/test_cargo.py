@@ -363,7 +363,8 @@ class CargoTests(unittest.TestCase):
         )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
         registry_inputs = registry_sources.RegistryInputs(archive_index)
-        self.assertIn("other-only-1.2.3", notices.registry_notices(registry_inputs=registry_inputs))
+        snapshot = notices.registry_notices(registry_inputs=registry_inputs)
+        self.assertIn("other-only-1.2.3", snapshot)
         self.assertFalse((self.root / "ThirdParty").exists())
         receipt = dependencies.configure_remaps(self.env.copy(), registry_inputs=registry_inputs)
         self.assertCountEqual(
@@ -379,8 +380,16 @@ class CargoTests(unittest.TestCase):
         self.select(other, target=TARGETS[0])
         original_env = self.env.copy()
         prepublication_calls = len(self.calls)
+        tree_reads.reset_mock()
         current = product.dependency_provenance(
-            self.env, targets=TARGETS[:2], archive_index=archive_index
+            self.env, targets=TARGETS[:2], registry_inputs=registry_inputs
+        )
+        self.assertEqual(notices.registry_notices(registry_inputs=registry_inputs), snapshot)
+        tree_reads.assert_not_called()
+        registry_inputs.reverify()
+        self.assertCountEqual(
+            [call.args[0].name for call in tree_reads.call_args_list],
+            ["public-dep-1.2.3", "other-only-1.2.3"],
         )
         self.assertIn("other-ffi", {p["name"] for p in current["packages"]})
         self.assertEqual(
@@ -393,6 +402,8 @@ class CargoTests(unittest.TestCase):
         )
         source = Path(self.registry["manifest_path"]).parent / "src/lib.rs"
         source.write_bytes(source.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "verified locked archive"):
+            registry_inputs.reverify()
         for check in (dependencies.provenance, notices.registry_notices):
             with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
                 check()
