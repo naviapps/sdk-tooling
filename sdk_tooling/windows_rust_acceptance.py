@@ -7,6 +7,7 @@ from tempfile import mkdtemp
 
 from . import artifacts, vm_environment, windows
 from .adapters import support_inputs
+from .distribution import ordinary_file
 from .windows_delivery import RID, TARGET, acceptance_source, locked_fetch_args
 
 
@@ -18,6 +19,26 @@ def acceptance_output(root, environment):
             raise ValueError("Set RUNNER_TEMP to an absolute runner temporary directory")
         return temporary / "sdk-acceptance"
     return vm_environment.artifacts_dir(environment) or Path(root) / ".native-build"
+
+
+def fixture_executable(directory, name):
+    """Return an ordinary x64 PE fixture executable from the build output."""
+    executable = ordinary_file(directory, name)
+    windows.require_pe_machine(executable, "x64")
+    return executable
+
+
+class FixtureInventory:
+    """Capture the fixture bytes used for the receipt and verify them after execution."""
+
+    def __init__(self, directory, executables):
+        self._directory = directory
+        self._executables = tuple(executables)
+        self.hashes = artifacts.hashes(self._executables, self._directory)
+
+    def verify_unchanged(self, error_message):
+        if artifacts.hashes(self._executables, self._directory) != self.hashes:
+            raise ValueError(error_message)
 
 
 class RustAcceptance:

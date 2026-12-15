@@ -1,5 +1,6 @@
 import json
 import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +38,25 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         self.support = self.enterContext(
             patch.object(driver, "support_inputs", return_value={"fixture": "c" * 64})
         )
+
+    def test_fixture_executable_and_inventory_bind_x64_build_output(self):
+        executable = self.root / "fixture.exe"
+        header = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0"
+        executable.write_bytes(header + struct.pack("<H", 0x8664))
+        self.assertEqual(driver.fixture_executable(self.root, executable.name), executable)
+        inventory = driver.FixtureInventory(self.root, iter((executable,)))
+        self.assertEqual(
+            inventory.hashes, {executable.name: driver.artifacts.file_sha256(executable)}
+        )
+        inventory.verify_unchanged("Fixture changed")
+
+        executable.write_bytes(header + struct.pack("<H", 0xAA64))
+        with self.assertRaisesRegex(ValueError, "Fixture changed"):
+            inventory.verify_unchanged("Fixture changed")
+        with self.assertRaisesRegex(ValueError, "Expected target-native x64"):
+            driver.fixture_executable(self.root, executable.name)
+        with self.assertRaisesRegex(ValueError, "Expected an ordinary file"):
+            driver.fixture_executable(self.root, "../fixture.exe")
 
     def test_detached_cargo_commands_and_windows_x64_receipt(self):
         self.environment["RUNNER_TEMP"] = str(self.root)

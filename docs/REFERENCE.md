@@ -670,6 +670,10 @@ provenance. The driver selects its Cargo packages and owns the fixture commands,
 desktop restrictions and fixture evidence. `fetch`, `check` and `run` accept an
 explicit `cwd` for staged source checkouts. `verify_source` rechecks the original
 checkout or captured source and support inputs before publishing a receipt.
+Use `fixture_executable` to select an ordinary x64 PE executable from the build
+output and `FixtureInventory` to capture the executable hashes for the receipt.
+Call `verify_unchanged` on the inventory after fixture execution and before
+publishing the receipt.
 
 Run the [isolated CLI at the producer revision](../README.md#use-a-pinned-revision)
 declared in the SDK's `sdk-tooling.toml` on each build host.
