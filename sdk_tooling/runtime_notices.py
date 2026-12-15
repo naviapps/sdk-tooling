@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tomllib
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 LIBRARY_NOTICE = "COPYRIGHT-library.html"
@@ -18,6 +19,13 @@ _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _REVISION = re.compile(r"[a-f0-9]{40}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _MAXIMUM_METADATA_BYTES = 1024 * 1024
+
+
+class RustCompiler(NamedTuple):
+    banner: str
+    version: str
+    revision: str
+    sysroot: Path
 
 
 def _read_file(path, limit):
@@ -313,28 +321,31 @@ def _rustc(root, *arguments, env, compiler):
         ) from None
 
 
-def compiler_revision(root, version, *, env=None, compiler=None):
-    report = _rustc(root, "--version", "--verbose", env=env, compiler=compiler)
-    return _compiler_report_revision(report, version)
-
-
 def library_notice(root, manifest, version, *, env=None, compiler=None):
     """Read the exact standard-library notice installed by the selected rustc."""
+    return library_notice_with_compiler(root, manifest, version, env=env, compiler=compiler)[0]
+
+
+def library_notice_with_compiler(root, manifest, version, *, env=None, compiler=None):
+    """Read the installed notice and the compiler identity that verifies it."""
     expected = _retained_revision(manifest, version)
     recorded = _file_records(manifest)[LIBRARY_NOTICE]
-    if compiler_revision(root, version, env=env, compiler=compiler) != expected:
+    report = _rustc(root, "--version", "--verbose", env=env, compiler=compiler)
+    revision = _compiler_report_revision(report, version)
+    if revision != expected:
         raise ValueError("Rust compiler differs from the retained notice release and commit")
     sysroot = Path(_rustc(root, "--print", "sysroot", env=env, compiler=compiler).strip())
     if not sysroot.is_absolute() or not sysroot.is_dir():
         raise ValueError("Rust compiler did not report an installed absolute sysroot")
-    sysroot = sysroot.resolve(strict=True)
-    notice = sysroot / "share/doc/rust" / LIBRARY_NOTICE
+    installed_sysroot = sysroot.resolve(strict=True)
+    notice = installed_sysroot / "share/doc/rust" / LIBRARY_NOTICE
     resolved = notice.resolve()
-    if not resolved.is_relative_to(sysroot):
+    if not resolved.is_relative_to(installed_sysroot):
         raise ValueError("Rust compiler library notice escapes its installed sysroot")
     if resolved != notice:
         raise ValueError("Rust compiler library notice contains a symlink")
-    return verified_notice(_read_file(notice, recorded["bytes"]), manifest, LIBRARY_NOTICE)
+    data = verified_notice(_read_file(notice, recorded["bytes"]), manifest, LIBRARY_NOTICE)
+    return data, RustCompiler(report.strip().splitlines()[0], version, revision, sysroot)
 
 
 def notice_files(root, directory, *, env=None, compiler=None, exact=False):

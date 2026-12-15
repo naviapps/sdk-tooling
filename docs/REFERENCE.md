@@ -582,7 +582,9 @@ provenance file and `verified_notice` to check each original against it. Use
 For Tooling's bundled or local
 snapshot, use `sdk_tooling.cargo.runtime_notice_inputs` to verify the original
 files and provenance without invoking a compiler. Use `runtime_notice_files`
-to include the compiler HTML.
+to include the compiler HTML. A producer that also needs the compiler banner,
+release, revision or reported sysroot can use `runtime_notice_files_with_compiler`
+to obtain those values from the same verification.
 
 [runtime snapshots]: ../sdk_tooling/rust-notices/
 

@@ -627,16 +627,21 @@ def runtime_notice_inputs(root, *, notice_directory="ThirdParty"):
 
 def runtime_notice_files(root: Path, env: dict, *, notice_directory="ThirdParty"):
     """Read verified runtime notice bytes for their logical paths in an artifact."""
+    return runtime_notice_files_with_compiler(root, env, notice_directory=notice_directory)[0]
+
+
+def runtime_notice_files_with_compiler(root: Path, env: dict, *, notice_directory="ThirdParty"):
+    """Return the verified runtime notices and the compiler queried for them."""
     root = Path(root).resolve()
     manifest, files = _runtime_snapshot(root, notice_directory)
-    library = _runtime_input(
-        runtime_notices.library_notice,
+    library, compiler = _runtime_input(
+        runtime_notices.library_notice_with_compiler,
         root,
         manifest,
         manifest["version"],
         env=_offline_environment(env),
     )
-    return files | {runtime_notices.LIBRARY_NOTICE: library}
+    return files | {runtime_notices.LIBRARY_NOTICE: library}, compiler
 
 
 def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directory="ThirdParty"):

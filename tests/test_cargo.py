@@ -24,6 +24,7 @@ from sdk_tooling.cargo import (
     registry_notice_files,
     retain_runtime_notices,
     runtime_notice_files,
+    runtime_notice_files_with_compiler,
     runtime_notice_inputs,
 )
 from sdk_tooling.ffi import FfiProduct
@@ -1443,6 +1444,23 @@ class RuntimeRetentionTests(unittest.TestCase):
         self.assertNotIn("COPYRIGHT-library.html", before)
         self.assertEqual(self.tree(), before)
         self.assertEqual(self.env, original_env)
+        self.assertEqual(self.command.call_count, 2)
+
+    def test_runtime_notice_capture_reuses_the_verified_compiler_and_reported_sysroot(self):
+        self.retain()
+        alias = self.base / "compiler alias"
+        symlink_or_skip(self, alias, self.sysroot, target_is_directory=True)
+        self.install_compiler_fixture(sysroot=alias)
+
+        files, compiler = runtime_notice_files_with_compiler(self.root, self.env)
+
+        self.assertEqual(
+            files[runtime_notices.LIBRARY_NOTICE], self.files["COPYRIGHT-library.html"]
+        )
+        self.assertEqual(compiler.banner, "rustc 1.99.1 fixture")
+        self.assertEqual(compiler.version, "1.99.1")
+        self.assertEqual(compiler.revision, self.revision)
+        self.assertEqual(compiler.sysroot, alias)
         self.assertEqual(self.command.call_count, 2)
 
     def test_bundled_notices_preserve_bytes_and_do_not_mask_a_partial_local_snapshot(self):
