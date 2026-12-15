@@ -517,9 +517,11 @@ without needing to populate the Cargo cache.
 Applications with their own notice manifests can use the standalone
 [`registry_sources.py`](../sdk_tooling/registry_sources.py) at a pinned revision.
 It resolves target-specific graphs, looks up exact lock entries, and checks
-registry archives against the unpacked sources. `RegistryInputs.reverify()`
-checks the same inputs before publication. Set `include_nested=True` when
-selecting notices from nested directories, such as vendored code.
+registry archives against the unpacked sources. Pass a selected package and the
+index from `lock_index()` to `RegistryInputs.notices()` for its verified source
+and notice bytes. Set `include_nested=True` to include notices from nested
+directories, such as vendored code. `RegistryInputs.reverify()` checks the
+same inputs before publication.
 The default graph includes both macOS targets and Windows x64. Explicit Windows
 builds select the Windows target from the build, including on ARM64 hosts.
 

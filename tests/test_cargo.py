@@ -604,11 +604,13 @@ class CargoTests(unittest.TestCase):
             },
         )
         crate = Path(package["manifest_path"]).parent
-        registry, manifest = registry_sources.inspect_registry_source(
-            crate, package["name"], package["version"], self.locked[-1]["checksum"]
-        )
+        self.write_lock()
+        locked = registry_sources.lock_index((self.root / "Cargo.lock").read_bytes())
+        inputs = registry_sources.RegistryInputs()
+        registry, files = inputs.notices(package, locked)
+        self.assertEqual(registry.checksum, self.locked[-1]["checksum"])
         self.assertEqual(
-            registry_sources.select_notices(registry.files, manifest, registry.read),
+            files,
             {
                 "LICENCE": b"Package licence\r\n",
                 "LICENSE": b"Package license\r\n",
@@ -616,9 +618,7 @@ class CargoTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            registry_sources.select_notices(
-                registry.files, manifest, registry.read, include_nested=True
-            ),
+            inputs.notices(package, locked, include_nested=True)[1],
             {
                 "LICENCE": b"Package licence\r\n",
                 "LICENSE": b"Package license\r\n",
@@ -628,11 +628,21 @@ class CargoTests(unittest.TestCase):
                 "src/vendor/COPYRIGHT": b"Vendored copyright\n",
             },
         )
+        with self.assertRaisesRegex(RuntimeError, "no exact Cargo.lock identity"):
+            inputs.notices(package | {"source": "registry+https://example.com/index"}, locked)
         (crate / "src/vendor/NOTICE").write_bytes(b"Changed after archive inspection")
         with self.assertRaisesRegex(ValueError, "verified locked archive"):
-            registry_sources.select_notices(
-                registry.files, manifest, registry.read, include_nested=True
-            )
+            inputs.notices(package, locked, include_nested=True)
+
+    def test_registry_notices_require_a_locked_checksum_before_inspection(self):
+        self.locked[-1].pop("checksum")
+        self.write_lock()
+        locked = registry_sources.lock_index((self.root / "Cargo.lock").read_bytes())
+        inputs = registry_sources.RegistryInputs()
+        with patch.object(inputs, "inspect") as inspect:
+            with self.assertRaisesRegex(ValueError, "Missing locked checksum.*public-dep"):
+                inputs.notices(self.registry, locked)
+            inspect.assert_not_called()
 
     def test_recursive_sqlite_notices_preserve_original_at_generated_notice_path(self):
         header = b"/* The author disclaims copyright. */\n#include <header.h>\n"

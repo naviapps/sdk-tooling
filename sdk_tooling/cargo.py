@@ -29,7 +29,6 @@ from .registry_sources import (
     lock_index,
     locked_metadata,
     locked_package,
-    select_notices,
     select_targets,
 )
 
@@ -320,14 +319,14 @@ def _upstream_notices(third_party):
     return records
 
 
-def _verify_upstream_notice(crate, digests, locked, record):
-    if record["source"] != locked["source"] or record["checksum"] != locked["checksum"]:
+def _verify_upstream_notice(registry, source, record):
+    if record["source"] != source or record["checksum"] != registry.checksum:
         raise RuntimeError("Registry upstream notice does not match its locked crate")
     name = ".cargo_vcs_info.json"
-    if name not in digests:
+    if name not in registry.files:
         raise RuntimeError("Registry upstream notice requires archive Git provenance")
-    metadata = _source_file(crate / name, crate)
-    if _hash(metadata) != digests[name]:
+    metadata = _source_file(registry.crate / name, registry.crate)
+    if _hash(metadata) != registry.files[name]:
         raise RuntimeError("Registry Git provenance differs from its verified locked archive")
     vcs = json.loads(metadata, object_pairs_hook=_distinct_fields)
     git = vcs.get("git") if isinstance(vcs, dict) else None
@@ -550,9 +549,8 @@ class CargoDependencies:
         locked_packages = lock_index(_read(self.root / "Cargo.lock")) if packages else {}
         selected = set()
         for package in packages:
-            _source(package["source"])
-            locked = locked_package(locked_packages, package)
-            registry, manifest = self._registry(registry_inputs, package, locked)
+            source = package["source"]
+            _source(source)
             name = package["name"] + "-" + package["version"]
             if not _GENERATED.fullmatch(name):
                 raise RuntimeError("Invalid generated registry notice directory")
@@ -560,20 +558,20 @@ class CargoDependencies:
                 raise RuntimeError("Registry notice directory has conflicting package sources")
             selected.add(name)
             try:
-                files = select_notices(registry.files, manifest, registry.read)
+                registry, files = registry_inputs.notices(package, locked_packages)
             except ValueError as error:
                 raise RuntimeError(str(error)) from error
             retained = upstream.pop(name, None)
             if not files:
                 if retained is None:
                     raise RuntimeError(f"Missing upstream license notices for {name}")
-                _verify_upstream_notice(registry.crate, registry.files, locked, retained)
+                _verify_upstream_notice(registry, source, retained)
                 continue
             if retained is not None:
                 raise RuntimeError(f"Registry archive already contains license notices for {name}")
             result[name] = {
-                "source": package["source"],
-                "checksum": locked["checksum"],
+                "source": source,
+                "checksum": registry.checksum,
                 "files": files,
             }
         if upstream:

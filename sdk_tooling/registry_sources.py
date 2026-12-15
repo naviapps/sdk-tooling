@@ -337,6 +337,21 @@ class RegistryInputs:
             self._verify_path(crate, self._entries[key][0])
         return self._entries[key]
 
+    def notices(
+        self, package, locked_packages, *, include_nested: bool = False
+    ) -> tuple[RegistrySource, dict[str, bytes]]:
+        """Return a verified registry source and its notices from an exact lock entry."""
+        record = locked_package(locked_packages, package)
+        if record.get("checksum") is None:
+            raise ValueError(
+                f"Missing locked checksum for upstream registry package: {package['name']}"
+            )
+        registry, manifest = self.inspect(package, record)
+        files = select_notices(
+            registry.files, manifest, registry.read, include_nested=include_nested
+        )
+        return registry, files
+
     @staticmethod
     def _verify_path(crate, registry):
         if crate.resolve(strict=True) != registry.crate:
