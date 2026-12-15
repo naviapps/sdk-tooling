@@ -57,6 +57,7 @@ def check_installed(
     c_arguments=None,
     c_fixture=c_framework._C_FIXTURE,
     c_receipt=c_framework._C_RECEIPT,
+    c_tools=None,
     argv=None,
     args=None,
     rust_git_dependencies=None,
@@ -64,7 +65,10 @@ def check_installed(
     rust_mode_check=None,
     rust_registry_dependencies=None,
 ):
-    """Run the SDK's own Rust/C API assertions using only independently delivered inputs."""
+    """Run the SDK's own Rust/C API assertions using only independently delivered inputs.
+
+    Pass the active value from installed_c_tools to share helpers across C checks.
+    """
     if args is None:
         parser = argparse.ArgumentParser(description=__doc__)
         add_arguments(parser)
@@ -253,6 +257,7 @@ def check_installed(
                             c_arguments,
                             c_fixture=c_fixture,
                             c_receipt=c_receipt,
+                            c_tools=c_tools,
                         )
             _source_revision(root, revision)
             evidence["state"] = "passed"

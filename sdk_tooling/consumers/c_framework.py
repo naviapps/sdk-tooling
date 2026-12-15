@@ -4,17 +4,34 @@ import json
 import plistlib
 import re
 import shutil
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from ..artifacts import build_lock, files, hashes
 from ..c_compiler import compile_c
 from ..c_headers import prepare_generated
-from ..xcframework import MACHO_INSPECTOR, framework_inspector, xcframeworks
+from ..xcframework import (
+    MACHO_INSPECTOR,
+    framework_inspector,
+    framework_receipt_sessions,
+    xcframeworks,
+)
 from .workspace import _environment, _git, _run, escaping_symlink
 
 _C_FIXTURE = "fixtures/consumers/c/main.c"
 _C_RECEIPT = "Artifacts/native-build.json"
 _C_DEPENDENCY_TARGET = "sdk-consumer"
+
+
+@contextmanager
+def installed_c_tools(root):
+    """Share verification helpers across installed C checks for one SDK checkout."""
+    root = Path(root).resolve(strict=True)
+    with (
+        framework_inspector(cwd=root) as inspector,
+        framework_receipt_sessions() as receipt_session,
+    ):
+        yield root, inspector, receipt_session
 
 
 def _relative(name):
@@ -86,7 +103,7 @@ def _stage_c(root, work, framework, record):
     return install, installed, minimum_macos
 
 
-def _stage_generated_c(root, work, framework, receipt, inspector):
+def _stage_generated_c(root, work, framework, receipt, inspector, receipt_session=None):
     for name, product in xcframeworks(root).items():
         bundle = product.artifact / "macos-arm64_x86_64" / (product.module + ".framework")
         if receipt != product.receipt or root / framework != bundle:
@@ -99,7 +116,12 @@ def _stage_generated_c(root, work, framework, receipt, inspector):
             prepare_generated(root, product=name, verify=True)
             raw = receipt.read_bytes()
             record = json.loads(raw.decode("utf-8"))
-            product._verify_receipt(record, inspect_native=True, inspector=inspector)
+            product._verify_receipt(
+                record,
+                inspect_native=True,
+                inspector=inspector,
+                receipt_session=receipt_session,
+            )
             # Native inspection runs an ABI probe. Recheck producer inputs afterward.
             if (
                 record["inputs"],
@@ -127,6 +149,7 @@ def _run_c(
     *,
     c_fixture=_C_FIXTURE,
     c_receipt=_C_RECEIPT,
+    c_tools=None,
 ):
     receipt = _c_file(root, c_receipt, ".json", directory="Artifacts")
     if receipt != root / _relative(c_receipt):
@@ -147,9 +170,12 @@ def _run_c(
         command.extend(argv)
         return run(argv, cwd=cwd, env=env)
 
-    with framework_inspector(cwd=root) as inspector:
+    scope = installed_c_tools(root) if c_tools is None else nullcontext(c_tools)
+    with scope as (tools_root, inspector, receipt_session):
+        if tools_root != root:
+            raise ValueError("Installed C tools belong to another SDK checkout")
         install, installed, minimum_macos, inspector_sha256 = _stage_generated_c(
-            root, work, framework, receipt, inspector
+            root, work, framework, receipt, inspector, receipt_session
         )
         env = _environment(work)
         client.mkdir()

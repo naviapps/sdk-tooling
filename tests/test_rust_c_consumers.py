@@ -12,7 +12,7 @@ import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import Mock, call, patch
 
 from sdk_tooling import registry_sources, windows
 from sdk_tooling.artifacts import file_sha256, files, hashes
@@ -1134,6 +1134,7 @@ class InstalledConsumersTests(unittest.TestCase):
         (root / "fixtures/consumers/c/main.c").rename(root / fixture)
         self.commit(root)
         report = self.work / "product.json"
+        second_report = self.work / "product-second.json"
         unused_lock = report.with_suffix(".Cargo.lock")
         unused_lock.write_bytes(b"unrelated Rust evidence\n")
         actual_run_c = c_framework._run_c
@@ -1153,22 +1154,32 @@ class InstalledConsumersTests(unittest.TestCase):
             patch.object(sys, "platform", "darwin"),
             patch.object(c_framework, "_run_c", run_c),
             patch.object(c_framework, "_git", wraps=c_framework._git) as tracked,
+            c_framework.installed_c_tools(root) as c_tools,
         ):
-            self.cli(
-                root,
-                ["--language", "c", "--evidence", str(report)],
-                c_fixture=fixture,
-                c_receipt=receipt,
-            )
-        tracked.assert_called_once_with(
-            root, "--literal-pathspecs", "ls-files", "-z", "--", fixture
+            for destination in (report, second_report):
+                self.cli(
+                    root,
+                    ["--language", "c", "--evidence", str(destination)],
+                    c_fixture=fixture,
+                    c_receipt=receipt,
+                    c_tools=c_tools,
+                )
+        self.assertEqual(
+            tracked.call_args_list,
+            [call(root, "--literal-pathspecs", "ls-files", "-z", "--", fixture)] * 2,
         )
-        product._verify_receipt.assert_called_once_with(
-            json.loads((root / receipt).read_bytes()), inspect_native=True, inspector=ANY
-        )
-        evidence = json.loads(report.read_bytes())
-        self.assertEqual(evidence["state"], "passed")
-        self.assertEqual(evidence["c"]["runtimeOutput"], "selected fixture passed\n")
+        first_verification, second_verification = product._verify_receipt.call_args_list
+        self.assertEqual(first_verification, second_verification)
+        self.assertEqual(first_verification.args, (json.loads((root / receipt).read_bytes()),))
+        self.assertTrue(first_verification.kwargs["inspect_native"])
+        self.assertTrue(callable(first_verification.kwargs["receipt_session"]))
+        headers = set()
+        for destination in (report, second_report):
+            evidence = json.loads(destination.read_bytes())
+            self.assertEqual(evidence["state"], "passed")
+            self.assertEqual(evidence["c"]["runtimeOutput"], "selected fixture passed\n")
+            headers.add(evidence["c"]["resolvedFrameworkHeader"])
+        self.assertEqual(len(headers), 2)
         self.assertEqual(unused_lock.read_bytes(), b"unrelated Rust evidence\n")
 
     def test_missing_default_c_fixture_retains_rust_evidence(self):
