@@ -340,6 +340,10 @@ It returns the selected absolute compiler launcher, sets `RUSTC` and removes
 `CARGO_BUILD_RUSTC` in the supplied environment. Paths relative to the checkout
 are resolved against `root`. An explicit `compiler` overrides the environment.
 
+`cached_metadata(root, env)` from `registry-sources` returns a reader for one
+operation. It resolves locked, offline Cargo metadata once per target. Open a
+new reader when rechecking the dependency graph before publication.
+
 `compile_darwin_slices` from the `cargo-build` role takes the selected Cargo package descriptors per
 target, library stem, install name, deployment version and build environment.
 It builds offline, admits the expected dylibs from Cargo's compiler-artifact

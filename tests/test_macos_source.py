@@ -79,6 +79,10 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
             os.pathsep.join(("/trusted", str(self.root / "mise.toml"))),
         )
 
+    def test_online_ensure_reuses_verified_outputs_without_installing(self):
+        self.checkout().ensure(available=True)
+        self.assertEqual(self.commands, [SELECT, (*PRODUCER, "--verify")])
+
     def test_producer_failure_is_only_tolerated_when_requested(self):
         checkout = self.checkout()
         verify = (*PRODUCER, "--verify")
@@ -135,7 +139,7 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
 
     def test_offline_preparation_uses_cached_producer_and_dependencies(self):
         checkout = self.checkout(CARGO_NET_OFFLINE="TRUE", UV_OFFLINE="false")
-        checkout.prepare()
+        checkout.ensure(available=True)
         ensure = (*PRODUCER, "--ensure")
         self.assertEqual(self.commands, [SELECT, ensure])
         self.assertEqual(self.command_environment[ensure]["UV_OFFLINE"], "true")

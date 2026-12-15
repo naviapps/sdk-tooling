@@ -24,6 +24,7 @@ from .git_context import repository_environment, source_url
 from .git_sources import pinned_checkout_root, verify_checkout
 from .registry_sources import (
     RegistryInputs,
+    cached_metadata,
     inspection_runner,
     lock_index,
     locked_metadata,
@@ -352,7 +353,7 @@ class CargoDependencies:
     def resolver(cls, root, env, *, archive_index=None):
         """Share Cargo metadata across selections in one preparation phase."""
         root, env = Path(root).resolve(), dict(env)
-        metadata = {}
+        metadata = cached_metadata(root, _offline_environment(env))
 
         def select(packages, targets):
             return cls(
@@ -377,12 +378,7 @@ class CargoDependencies:
         self.roots, self.targets = sorted(set(packages)), sorted(set(targets))
         self.env = _offline_environment(env)
         self._archive_index = archive_index
-        target_metadata = {} if _metadata is None else _metadata
-
-        def metadata(target):
-            if target not in target_metadata:
-                target_metadata[target] = locked_metadata(self.root, target, self.env)
-            return target_metadata[target]
+        metadata = cached_metadata(self.root, self.env) if _metadata is None else _metadata
 
         try:
             selected, workspace, features = select_targets(metadata, self.roots, self.targets)

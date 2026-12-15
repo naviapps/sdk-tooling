@@ -10,6 +10,7 @@ import tarfile
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 _CACHE_MARKERS = {".cargo-checksum.json", ".cargo-ok"}
@@ -104,6 +105,16 @@ def locked_metadata(root, target, env, *, read=None):
     if Path(metadata["workspace_root"]).resolve() != Path(root).resolve():
         raise RuntimeError("Cargo resolved a different workspace root")
     return metadata
+
+
+def cached_metadata(root, env):
+    """Resolve one locked workspace graph per target in the current operation."""
+
+    @cache
+    def load(target):
+        return locked_metadata(root, target, env)
+
+    return load
 
 
 def selected_packages(metadata, names):

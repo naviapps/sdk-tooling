@@ -102,6 +102,11 @@ class MacOSSourceCheckout:
             return False
         return self._run(*_PRODUCER, "--verify", check=check).returncode == 0
 
+    def ensure(self, *, available):
+        """Verify or build in one offline invocation; skip online setup for verified outputs."""
+        if self._offline or not available or not self.verify(check=False):
+            self.prepare()
+
     def _prepare_toolchain(self):
         selected = self._run(
             "rustup",
