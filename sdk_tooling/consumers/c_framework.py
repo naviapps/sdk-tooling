@@ -103,7 +103,7 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
                 # together, before the native probe loads the original library.
                 members = {
                     product.artifact.parent / relative
-                    for relative, (_, _, mode, _) in placement.items()
+                    for relative, (_, _, mode, *_) in placement.items()
                     if not stat.S_ISDIR(mode)
                 }
                 copied = {

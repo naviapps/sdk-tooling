@@ -352,7 +352,7 @@ class NativeInputsTests(unittest.TestCase):
         inner = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework/CFixture"
         for path, changed, message in (
             (self.production[0], b"late source edit", "input bytes differ"),
-            (outer, b"late inventory edit", "framework changed while staging"),
+            (outer, outer.read_bytes().upper(), "framework changed while staging"),
             (inner, b"late framework edit", "framework changed while staging"),
             (
                 self.builder.receipt,
@@ -362,9 +362,11 @@ class NativeInputsTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 original = path.read_bytes()
+                before = path.stat()
 
                 def change(*args, **kwargs):
                     path.write_bytes(changed)
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
 
                 try:
                     with self.assertRaisesRegex(ValueError, message):

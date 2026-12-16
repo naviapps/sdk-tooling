@@ -86,7 +86,15 @@ def _framework_placement(bundle, *, allow_bundle_rename=False):
         # Renaming the bundle can change its own ctime. Descendant ctime also
         # catches extended-attribute changes that byte digests cannot see.
         change_time = None if allow_bundle_rename and path == bundle else info.st_ctime_ns
-        placement[name] = (info.st_dev, info.st_ino, info.st_mode, change_time)
+        # On Windows ctime can still report creation time.
+        placement[name] = (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            change_time,
+        )
     return placement
 
 
