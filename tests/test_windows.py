@@ -875,6 +875,28 @@ class WindowsPublicationTests(unittest.TestCase):
                 probe.assert_not_called()
                 self.assertEqual(hashes(files(built), built), previous)
 
+    def test_probe_rejects_in_place_edits_made_during_pe_inspection(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        builder = self.fixture(root)
+        built = self.build(builder)
+        previous = hashes(files(built), built)
+        builder.compile_abi_probe, builder.run_abi_probe = Mock(), Mock()
+
+        for changed in ("fixture.dll", "fixture.dll.lib"):
+            with self.subTest(changed=changed):
+
+                def inspect(library):
+                    library.with_name(changed).write_bytes(b"changed in place")
+                    return {"exports": ["fixture_run"]}
+
+                with self.assertRaisesRegex(
+                    ValueError, "Native staging changed the accepted artifact bytes"
+                ):
+                    self.build(builder, inspect=inspect, probe=probe_abi, tools=root / "msvc")
+                builder.compile_abi_probe.assert_not_called()
+                builder.run_abi_probe.assert_not_called()
+                self.assertEqual(hashes(files(built), built), previous)
+
     def test_dll_build_preserves_encoded_flag_precedence_and_reuses_static_crt(self):
         with tempfile.TemporaryDirectory() as temporary:
             builder = self.fixture(Path(temporary).resolve())

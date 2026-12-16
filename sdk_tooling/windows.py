@@ -496,11 +496,8 @@ def _built_artifact(
                 expected = tuple(digests)
                 identities = tuple(_native_file_identity(path) for path in images)
 
-                def verify_staged_images():
-                    if (
-                        tuple(_native_file_identity(path) for path in images) != identities
-                        or tuple(file_sha256(path) for path in images) != expected
-                    ):
+                def verify_staged_image_identities():
+                    if tuple(_native_file_identity(path) for path in images) != identities:
                         raise ValueError("Staged Windows DLL or import library changed")
 
                 pdb = library.with_suffix(".pdb")
@@ -508,7 +505,9 @@ def _built_artifact(
                     shutil.copyfile(pdb, stage / pdb.name)
                 if stage_extra:
                     stage_extra(stage, MappingProxyType(notices))
-                    verify_staged_images()
+                    verify_staged_image_identities()
+                    if tuple(file_sha256(path) for path in images) != expected:
+                        raise ValueError("Staged Windows DLL or import library changed")
                 else:
                     for name, content in notices.items():
                         path = stage / name
@@ -537,7 +536,8 @@ def _built_artifact(
                         )
                     }
                 )
-                verify_staged_images()
+                verify_staged_image_identities()
+                # The probe verifies the staged bytes while preparing its own copies.
                 probe_abi(
                     builder,
                     staged_dll,
