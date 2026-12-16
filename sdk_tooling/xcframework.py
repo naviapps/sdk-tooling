@@ -79,14 +79,14 @@ def abi_probe_architecture():
     return architecture
 
 
-def _framework_placement(bundle):
+def _framework_placement(bundle, *, allow_bundle_rename=False):
     bundle = Path(bundle).absolute()
     placement = {}
     for path, name, _, _ in macos_framework.framework_members(bundle):
         info = path.lstat()
         # Renaming the bundle can change its own ctime. Descendant ctime also
         # catches extended-attribute changes that byte digests cannot see.
-        change_time = None if path == bundle else info.st_ctime_ns
+        change_time = None if allow_bundle_rename and path == bundle else info.st_ctime_ns
         placement[name] = (info.st_dev, info.st_ino, info.st_mode, change_time)
     return placement
 
@@ -344,6 +344,7 @@ class XcframeworkBuilder(FfiProduct):
         inspector=None,
         receipt_tool=None,
         receipt_session=None,
+        capture_outputs=None,
     ):
         env = env or os.environ.copy()
         if macos_framework.framework_receipt_configuration(receipt) != self.configuration:
@@ -369,9 +370,13 @@ class XcframeworkBuilder(FfiProduct):
                 self.library,
                 receipt_tool=verifier,
             )
-        if not macos_framework.framework_outputs_match(
-            receipt, self.artifact, relative_to=self.root
-        ):
+        # Match every output to the receipt before the native ABI probe loads it.
+        outputs = (
+            macos_framework.framework_inventory(self.artifact, relative_to=self.root)
+            if capture_outputs is None
+            else capture_outputs()
+        )
+        if receipt.get("outputs") != outputs:
             raise ValueError("Native artifact differs from its receipt")
         if (
             type(receipt.get("abiVersion")) is not int
@@ -387,7 +392,9 @@ class XcframeworkBuilder(FfiProduct):
             inspect_native=inspect_native,
             inspector=inspector,
         )
-        if placement is not None and _framework_placement(self.artifact) != placement:
+        if placement is not None and (
+            _framework_placement(self.artifact, allow_bundle_rename=True) != placement
+        ):
             raise ValueError("Installed framework file identity changed")
         print(
             "Native artifact matches production sources, toolchain, ABI and retained notices: "
@@ -584,7 +591,7 @@ class XcframeworkBuilder(FfiProduct):
             )
             receipt = stage / self.receipt.name
             write_json(receipt, record)
-            placement = _framework_placement(output)
+            placement = _framework_placement(output, allow_bundle_rename=True)
             self._verify_framework(
                 output, record, relative_to=work, env=env, inspect_native=True, inspector=inspector
             )

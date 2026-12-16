@@ -11,7 +11,12 @@ from .artifacts import build_lock, copy_sha256, file_sha256, write_json
 from .c_headers import prepare_generated
 from .git_context import checkout_status
 from .macos_framework import framework_link_sha256, framework_members
-from .xcframework import framework_inspector, framework_receipt_sessions, xcframeworks
+from .xcframework import (
+    _framework_placement,
+    framework_inspector,
+    framework_receipt_sessions,
+    xcframeworks,
+)
 
 INDEX = "xcframeworks.json"
 
@@ -46,14 +51,34 @@ def _write_archive(bundle, output):
     return inventory
 
 
-def _archive_product(product, receipt, record, stage):
-    archive = stage / (product.artifact.name + ".zip")
-    archived = {
-        path.relative_to(product.root).as_posix(): digest
-        for path, digest in _write_archive(product.artifact, archive).items()
-    }
-    if archived != record["outputs"] or product.receipt.read_bytes() != receipt:
+def _require_unchanged(product, receipt, placement):
+    if (
+        _framework_placement(product.artifact) != placement
+        or product.receipt.resolve(strict=True) != product.receipt
+        or product.receipt.read_bytes() != receipt
+    ):
         raise ValueError(f"Native artifact changed during archive: {product.module}")
+
+
+def _archive_product(product, receipt, record, stage, *, inspector, receipt_session):
+    archive = stage / (product.artifact.name + ".zip")
+    placement = _framework_placement(product.artifact)
+
+    def capture_outputs():
+        inventory = {
+            path.relative_to(product.root).as_posix(): digest
+            for path, digest in _write_archive(product.artifact, archive).items()
+        }
+        _require_unchanged(product, receipt, placement)
+        return inventory
+
+    product._verify_receipt(
+        record,
+        inspect_native=True,
+        inspector=inspector,
+        receipt_session=receipt_session,
+        capture_outputs=capture_outputs,
+    )
     staged_receipt = stage / product.receipt.name
     with staged_receipt.open("xb") as target:
         target.write(receipt)
@@ -61,7 +86,7 @@ def _archive_product(product, receipt, record, stage):
     def metadata(path):
         return {"file": path.name, "bytes": path.stat().st_size, "sha256": file_sha256(path)}
 
-    return metadata(archive) | {"receipt": metadata(staged_receipt)}
+    return metadata(archive) | {"receipt": metadata(staged_receipt)}, placement
 
 
 def archive_xcframeworks(root, output, *, revision=None):
@@ -92,26 +117,30 @@ def archive_xcframeworks(root, output, *, revision=None):
                 names.add(name.casefold())
             raw = product.receipt.read_bytes()
             receipts.append((raw, json.loads(raw.decode("utf-8"))))
-        with (
-            framework_inspector(cwd=root) as inspector,
-            framework_receipt_sessions() as receipt_session,
-        ):
-            for product, (_, record) in zip(products, receipts, strict=True):
-                product._verify_receipt(
-                    record,
-                    inspect_native=True,
-                    inspector=inspector,
-                    receipt_session=receipt_session,
-                )
         with tempfile.TemporaryDirectory(dir=output.parent, prefix="sdk-framework-") as temporary:
             stage = Path(temporary) / "archive"
             stage.mkdir()
-            artifacts = {
-                product.module: _archive_product(product, receipt, record, stage)
-                for product, (receipt, record) in zip(products, receipts, strict=True)
-            }
+            artifacts = {}
+            snapshots = []
+            with (
+                framework_inspector(cwd=root) as inspector,
+                framework_receipt_sessions() as receipt_session,
+            ):
+                for product, (receipt, record) in zip(products, receipts, strict=True):
+                    metadata, placement = _archive_product(
+                        product,
+                        receipt,
+                        record,
+                        stage,
+                        inspector=inspector,
+                        receipt_session=receipt_session,
+                    )
+                    artifacts[product.module] = metadata
+                    snapshots.append((product, receipt, placement))
             write_json(stage / INDEX, {"schema": 1, "revision": revision, "artifacts": artifacts})
             _check_source(root, revision)
+            for product, receipt, placement in snapshots:
+                _require_unchanged(product, receipt, placement)
             if output.exists() or output.is_symlink():
                 raise ValueError("Archive output already exists")
             stage.rename(output)

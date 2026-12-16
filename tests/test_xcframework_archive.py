@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from sdk_tooling import c_abi, c_headers
-from sdk_tooling.artifacts import files, hashes
+from sdk_tooling.artifacts import copy_sha256, files, hashes
 from sdk_tooling.macos_framework import framework_inventory
 from sdk_tooling.xcframework_archive import archive_xcframeworks
 from tests.git_fixtures import fixture_git
@@ -27,7 +27,9 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.sdk.mkdir()
         fixture_git(self.sdk, "init", "--quiet")
         (self.sdk / ".gitignore").write_text(
-            "/.native-build/\n/Artifacts/CFixture.xcframework/\n/Artifacts/native-build.json\n",
+            "/.native-build/\n"
+            "/Artifacts/CFixture.xcframework/\n/Artifacts/native-build.json\n"
+            "/Artifacts/CSecond.xcframework/\n/Artifacts/second-native-build.json\n",
             encoding="utf-8",
         )
         self.source = self.sdk / "Cargo.toml"
@@ -49,7 +51,7 @@ class XcframeworkArchiveTests(unittest.TestCase):
             module="CFixture",
             artifact=self.artifact,
             receipt=self.receipt,
-            _verify_receipt=Mock(),
+            _verify_receipt=Mock(side_effect=self.verify_archive_receipt),
         )
         self.inspect = Mock()
         self.open_inspector = self.enterContext(
@@ -69,6 +71,29 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.receipt.write_text(
             json.dumps({"outputs": hashes(files(self.artifact), self.sdk)}), encoding="utf-8"
         )
+
+    @staticmethod
+    def verify_archive_receipt(record, *, capture_outputs, **_):
+        if capture_outputs() != record["outputs"]:
+            raise ValueError("Native artifact differs from its receipt")
+
+    def add_second_product(self):
+        artifact = self.artifact.with_name("CSecond.xcframework")
+        receipt = self.receipt.with_name("second-native-build.json")
+        artifact.mkdir()
+        (artifact / "CSecond").write_bytes(b"second framework binary")
+        receipt.write_text(
+            json.dumps({"outputs": hashes(files(artifact), self.sdk)}), encoding="utf-8"
+        )
+        second = SimpleNamespace(
+            root=self.sdk,
+            module="CSecond",
+            artifact=artifact,
+            receipt=receipt,
+            _verify_receipt=Mock(side_effect=self.verify_archive_receipt),
+        )
+        self.select_products.return_value["second"] = second
+        return second
 
     def test_framework_inventory_matches_existing_digests_from_both_receipt_roots(self):
         self.assertEqual(
@@ -135,33 +160,44 @@ class XcframeworkArchiveTests(unittest.TestCase):
             self.assertIs(call.kwargs["inspector"], self.inspect)
 
     def test_validates_all_archived_products_with_one_inspector_session(self):
-        artifact = self.artifact.with_name("CSecond.xcframework")
-        receipt = self.receipt.with_name("second-native-build.json")
-        artifact.mkdir()
-        (artifact / "CSecond").write_bytes(b"second framework binary")
-        record = {"outputs": hashes(files(artifact), self.sdk)}
-        receipt.write_text(json.dumps(record), encoding="utf-8")
-        with (self.sdk / ".gitignore").open("a", encoding="utf-8") as ignore:
-            ignore.write("/Artifacts/CSecond.xcframework/\n/Artifacts/second-native-build.json\n")
-        fixture_git(self.sdk, "add", ".gitignore")
-        fixture_git(self.sdk, "commit", "--quiet", "-m", "Ignore the second framework")
-        second = SimpleNamespace(
-            root=self.sdk,
-            module="CSecond",
-            artifact=artifact,
-            receipt=receipt,
-            _verify_receipt=Mock(),
-        )
-        self.select_products.return_value["second"] = second
+        second = self.add_second_product()
 
         index = archive_xcframeworks(self.sdk, self.workspace / "archive")
 
         self.assertEqual(set(json.loads(index.read_bytes())["artifacts"]), {"CFixture", "CSecond"})
         self.open_inspector.assert_called_once()
         first_call = self.product._verify_receipt.call_args
-        second._verify_receipt.assert_called_once_with(record, **first_call.kwargs)
+        second_call = second._verify_receipt.call_args
+        self.assertEqual(second._verify_receipt.call_count, 1)
+        self.assertEqual(second_call.args, (json.loads(second.receipt.read_bytes()),))
         self.assertIs(first_call.kwargs["inspector"], self.inspect)
+        self.assertIs(second_call.kwargs["inspector"], self.inspect)
+        self.assertTrue(second_call.kwargs["inspect_native"])
         self.assertTrue(callable(first_call.kwargs["receipt_session"]))
+        self.assertIs(second_call.kwargs["receipt_session"], first_call.kwargs["receipt_session"])
+        self.assertIsNot(
+            second_call.kwargs["capture_outputs"], first_call.kwargs["capture_outputs"]
+        )
+
+    def test_rejects_an_earlier_product_changed_during_later_native_verification(self):
+        second = self.add_second_product()
+        destination = self.workspace / "archive"
+        for path, changed in (
+            (self.library, b"drift"),
+            (self.receipt, self.receipt.read_bytes() + b"\n"),
+        ):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+
+                def change_earlier_product(record, *, capture_outputs, **kwargs):
+                    self.verify_archive_receipt(record, capture_outputs=capture_outputs, **kwargs)
+                    path.write_bytes(changed)
+
+                second._verify_receipt.side_effect = change_earlier_product
+                with self.assertRaisesRegex(ValueError, "changed during archive: CFixture"):
+                    archive_xcframeworks(self.sdk, destination)
+                self.assertFalse(destination.exists())
+                path.write_bytes(original)
 
     def test_rejects_source_edits_and_unowned_artifacts(self):
         destination = self.workspace / "archive"
@@ -262,7 +298,7 @@ class XcframeworkArchiveTests(unittest.TestCase):
                 archive.read(header.relative_to(self.artifact.parent).as_posix()), fresh_header
             )
 
-    def test_rejects_an_escaping_symlink_and_drift_from_verified_receipt(self):
+    def test_rejects_an_escaping_symlink(self):
         destination = self.workspace / "archive"
         self.alias.unlink()
         self.alias.symlink_to(self.source)
@@ -270,12 +306,28 @@ class XcframeworkArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "link escapes"):
             archive_xcframeworks(self.sdk, destination)
         self.assertFalse(destination.exists())
-        self.alias.unlink()
-        self.alias.symlink_to("Versions/A/CFixture")
-        self.record()
-        self.product._verify_receipt.side_effect = lambda *_, **__: self.library.write_bytes(
-            b"drift"
-        )
-        with self.assertRaisesRegex(ValueError, "changed during archive"):
+
+    def test_rejects_framework_bytes_that_differ_from_the_receipt(self):
+        destination = self.workspace / "archive"
+        self.library.write_bytes(b"drift")
+        with self.assertRaisesRegex(ValueError, "Native artifact differs from its receipt"):
+            archive_xcframeworks(self.sdk, destination)
+        self.assertFalse(destination.exists())
+
+    def test_rejects_framework_root_permission_drift_during_capture(self):
+        destination = self.workspace / "archive"
+        self.artifact.chmod(0o755)
+
+        def change_root_permissions(source, target):
+            digest = copy_sha256(source, target)
+            self.artifact.chmod(0o700)
+            return digest
+
+        with (
+            patch(
+                "sdk_tooling.xcframework_archive.copy_sha256", side_effect=change_root_permissions
+            ),
+            self.assertRaisesRegex(ValueError, "changed during archive: CFixture"),
+        ):
             archive_xcframeworks(self.sdk, destination)
         self.assertFalse(destination.exists())

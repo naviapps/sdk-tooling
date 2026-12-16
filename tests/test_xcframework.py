@@ -1251,6 +1251,43 @@ class NativeInputsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ABI receipt"):
             self.verify_without_tools()
 
+    def test_captured_inventory_must_match_before_native_verification(self):
+        receipt = self.accept([])
+        capture_outputs = Mock(return_value=receipt["outputs"])
+        with (
+            patch.object(macos_framework, "framework_inventory") as inventory,
+            patch.object(self.builder, "_verify_framework") as verify_native,
+        ):
+            self.builder._verify_receipt(
+                receipt, inspect_native=True, capture_outputs=capture_outputs
+            )
+            capture_outputs.assert_called_once_with()
+            verify_native.assert_called_once()
+
+            capture_outputs.reset_mock(return_value=True)
+            library = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework/CFixture"
+            name = library.relative_to(self.root).as_posix()
+            capture_outputs.return_value = receipt["outputs"] | {name: "changed digest"}
+            verify_native.reset_mock()
+            with self.assertRaisesRegex(ValueError, "Native artifact differs from its receipt"):
+                self.builder._verify_receipt(
+                    receipt, inspect_native=True, capture_outputs=capture_outputs
+                )
+            capture_outputs.assert_called_once_with()
+            verify_native.assert_not_called()
+        inventory.assert_not_called()
+
+    def test_standalone_verification_rejects_changed_framework_bytes_before_native_checks(self):
+        self.accept([])
+        library = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework/CFixture"
+        library.write_bytes(b"changed framework binary")
+        with (
+            patch.object(self.builder, "_verify_framework") as verify_native,
+            self.assertRaisesRegex(ValueError, "Native artifact differs from its receipt"),
+        ):
+            self.builder.verify()
+        verify_native.assert_not_called()
+
     @unittest.skipIf(os.name == "nt", "Requires Unix file modes")
     def test_receipt_verification_checks_permissions_even_when_output_hashes_match(self):
         receipt = self.accept([])
