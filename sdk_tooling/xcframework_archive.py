@@ -74,7 +74,6 @@ def _archive_product(product, receipt, record, stage, *, inspector, receipt_sess
 
     product._verify_receipt(
         record,
-        inspect_native=True,
         inspector=inspector,
         receipt_session=receipt_session,
         capture_outputs=capture_outputs,

@@ -115,7 +115,6 @@ class NativeInputsTests(unittest.TestCase):
 
         inspector = Mock()
         inspector.inspect_c_header.side_effect = header_contract
-        inspector.read_c_header.side_effect = header_contract
         return inspector
 
     @staticmethod
@@ -218,7 +217,7 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(self.builder, "tool_inputs", side_effect=replace_after_read),
             self.assertRaisesRegex(ValueError, "Production source"),
         ):
-            self.builder.verify(inspect_native=False)
+            self.builder.verify()
 
     def test_offline_snapshot_binds_bundle_declarations_and_tracked_sources(self):
         accepted = self.accept([])
@@ -273,8 +272,11 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.ffi.CargoDependencies") as cargo,
             patch.object(subprocess, "run") as subprocess_run,
             patch.object(xcframework, "framework_inspector") as inspector,
+            patch.object(macos_framework, "verify_signature"),
+            patch.object(XcframeworkBuilder, "probe_abi"),
         ):
-            (builder or self.builder).verify(inspect_native=False, inspector=inspect)
+            (builder or self.builder).verify(inspector=inspect)
+        inspect.inspect_c_header.assert_called_once()
         cargo.assert_not_called()
         self.runtime_notices.assert_not_called()
         subprocess_run.assert_not_called()
@@ -518,7 +520,12 @@ class NativeInputsTests(unittest.TestCase):
                 check=True,
             )
             slices.append(slice_path)
-        header = b"#define FIXTURE_ABI_VERSION 1u\nunsigned int fixture_abi_version(void);\n"
+        header = (
+            b"#define FIXTURE_ABI_VERSION 1u\n"
+            b"unsigned int fixture_abi_version(void);\n"
+            b"// unsigned int fixture_windows_abi_version(void);\n"
+            b"/* unsigned int fixture_undelivered(void); */\n"
+        )
         module_map = b'framework module CFixture { header "public/Foo.h" export * }\n'
         notice = b"fixture notice\n"
         macos_framework.create_xcframework(
@@ -1337,27 +1344,6 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(self.builder.configuration["module"], "CFixture")
         self.assertEqual(self.builder.configuration["bundleIdentifier"], "org.example.fixture")
 
-    def test_header_inspector_ignores_commented_declarations(self):
-        path = self.write(
-            "crates/ffi/include/fixture.h",
-            "#define FIXTURE_ABI_VERSION 4U\n"
-            "uint32_t fixture_abi_version(void);\n"
-            "// uint32_t fixture_windows_abi_version(void);\n"
-            "/* uint32_t fixture_undelivered(void); */\n",
-        )
-        tool_inputs = self.builder.tool_inputs()
-        with xcframework.framework_inspector() as inspector:
-            self.assertEqual(
-                inspector.read_c_header(
-                    path.read_bytes(),
-                    symbol_prefix="fixture_",
-                    abi_macro="FIXTURE_ABI_VERSION",
-                    expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
-                    expected_header_sha256=tool_inputs[C_HEADER_SOURCE.as_posix()],
-                ),
-                (["_fixture_abi_version"], 4),
-            )
-
     def test_sdk_bundle_identifier_must_match_even_when_output_hashes_match(self):
         receipt = self.accept([])
         self.verify_without_tools()
@@ -1385,9 +1371,7 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(macos_framework, "framework_inventory") as inventory,
             patch.object(self.builder, "_verify_framework") as verify_native,
         ):
-            self.builder._verify_receipt(
-                receipt, inspect_native=True, capture_outputs=capture_outputs
-            )
+            self.builder._verify_receipt(receipt, capture_outputs=capture_outputs)
             capture_outputs.assert_called_once_with()
             verify_native.assert_called_once()
 
@@ -1397,9 +1381,7 @@ class NativeInputsTests(unittest.TestCase):
             capture_outputs.return_value = receipt["outputs"] | {name: "changed digest"}
             verify_native.reset_mock()
             with self.assertRaisesRegex(ValueError, "Native artifact differs from its receipt"):
-                self.builder._verify_receipt(
-                    receipt, inspect_native=True, capture_outputs=capture_outputs
-                )
+                self.builder._verify_receipt(receipt, capture_outputs=capture_outputs)
             capture_outputs.assert_called_once_with()
             verify_native.assert_not_called()
         inventory.assert_not_called()

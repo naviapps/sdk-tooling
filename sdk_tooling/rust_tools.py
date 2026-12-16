@@ -194,28 +194,11 @@ class _MacOSInspector:
     ):
         if not self._matches(expected_sha256, expected_header_sha256):
             raise ValueError("Mach-O inspector source differs from the build receipt")
-        return self._header_contract(
+        result = self._run(
             "--inspect-c-header",
             Path(library).absolute(),
             minimum_macos,
             install_name,
-            header=header,
-            symbol_prefix=symbol_prefix,
-            abi_macro=abi_macro,
-        )
-
-    def read_c_header(
-        self, header, *, symbol_prefix, abi_macro, expected_sha256, expected_header_sha256
-    ):
-        if not self._matches(expected_sha256, expected_header_sha256):
-            raise ValueError("Mach-O inspector source differs from the build receipt")
-        return self._header_contract(
-            "--c-header", header=header, symbol_prefix=symbol_prefix, abi_macro=abi_macro
-        )
-
-    def _header_contract(self, *args, header, symbol_prefix, abi_macro):
-        result = self._run(
-            *args,
             symbol_prefix,
             abi_macro,
             input_bytes=header,

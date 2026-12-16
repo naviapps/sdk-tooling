@@ -520,9 +520,11 @@ fn inspect_library_file(
 }
 
 fn inspect_c_header(
+    library: &OsStr,
+    minimum: u32,
+    install: &OsStr,
     prefix: &OsStr,
     macros: &[OsString],
-    library: Option<(&OsStr, u32, &OsStr)>,
 ) -> Result<(), String> {
     let prefix = c_header::identifier(prefix).ok_or("A C identifier prefix is required")?;
     let text = io::read_to_string(io::stdin())
@@ -532,18 +534,16 @@ fn inspect_c_header(
         .iter()
         .map(|name| header.version(name))
         .collect::<Result<Vec<_>, _>>()?;
-    if let Some((library, minimum, install)) = library {
-        if header.functions.is_empty() {
-            return Err("No public C functions match the SDK's declared prefix".into());
-        }
-        let names: Vec<_> = header
-            .functions
-            .iter()
-            .map(|name| format!("_{name}"))
-            .collect();
-        let exports = names.iter().map(|name| name.as_bytes()).collect();
-        inspect_library_file(library, minimum, install, &exports)?;
+    if header.functions.is_empty() {
+        return Err("No public C functions match the SDK's declared prefix".into());
     }
+    let names: Vec<_> = header
+        .functions
+        .iter()
+        .map(|name| format!("_{name}"))
+        .collect();
+    let exports = names.iter().map(|name| name.as_bytes()).collect();
+    inspect_library_file(library, minimum, install, &exports)?;
     let fields: Vec<_> = versions
         .iter()
         .map(u32::to_string)
@@ -556,13 +556,11 @@ fn inspect_c_header(
 
 fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
     match arguments {
-        [mode, prefix, macros @ ..] if mode == "--c-header" => inspect_c_header(prefix, macros, None),
         [mode, library, minimum, install, prefix, macros @ ..] if mode == "--inspect-c-header" => {
-            inspect_c_header(prefix, macros, Some((library, minimum_macos(minimum)?, install)))
+            inspect_c_header(library, minimum_macos(minimum)?, install, prefix, macros)
         }
-        [mode] if mode == "--c-header" => Err("Usage: sdk-macos-inspector --c-header PREFIX [MACRO ...]".into()),
         [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX [MACRO ...]".into()),
-        _ => Err("Expected --c-header, --inspect-c-header, --production-sources or --verify-clang-dependencies".into()),
+        _ => Err("Expected --inspect-c-header, --production-sources or --verify-clang-dependencies".into()),
     }
 }
 

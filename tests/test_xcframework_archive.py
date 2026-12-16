@@ -156,7 +156,6 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.assertEqual(self.product._verify_receipt.call_count, 2)
         for call in self.product._verify_receipt.call_args_list:
             self.assertEqual(call.args, (json.loads(self.receipt.read_bytes()),))
-            self.assertTrue(call.kwargs["inspect_native"])
             self.assertIs(call.kwargs["inspector"], self.inspect)
 
     def test_validates_all_archived_products_with_one_inspector_session(self):
@@ -172,7 +171,6 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.assertEqual(second_call.args, (json.loads(second.receipt.read_bytes()),))
         self.assertIs(first_call.kwargs["inspector"], self.inspect)
         self.assertIs(second_call.kwargs["inspector"], self.inspect)
-        self.assertTrue(second_call.kwargs["inspect_native"])
         self.assertTrue(callable(first_call.kwargs["receipt_session"]))
         self.assertIs(second_call.kwargs["receipt_session"], first_call.kwargs["receipt_session"])
         self.assertIsNot(

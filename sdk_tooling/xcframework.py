@@ -331,12 +331,11 @@ class XcframeworkBuilder(FfiProduct):
     def _install_name(self):
         return macos_framework.framework_install_name(self.module)
 
-    def verify(self, env=None, *, inspect_native=True, inspector=None, receipt_session=None):
+    def verify(self, env=None, *, inspector=None, receipt_session=None):
         receipt = json.loads(self.receipt.read_text())
         self._verify_receipt(
             receipt,
             env=env,
-            inspect_native=inspect_native,
             inspector=inspector,
             receipt_session=receipt_session,
         )
@@ -346,7 +345,6 @@ class XcframeworkBuilder(FfiProduct):
         receipt,
         *,
         env=None,
-        inspect_native,
         placement=None,
         inspector=None,
         receipt_tool=None,
@@ -392,26 +390,14 @@ class XcframeworkBuilder(FfiProduct):
             "x86_64",
         }:
             raise ValueError("Native ABI receipt differs from the public headers")
-        if not inspect_native:
-            if verified_abi is None:
-                with self._inspection_session(inspector, env) as inspect:
-                    _, verified_abi = inspect.read_c_header(
-                        b"\n".join(path.read_bytes() for path in self.headers),
-                        symbol_prefix=self.symbol_prefix,
-                        abi_macro=self._abi_getter.upper(),
-                        expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
-                        expected_header_sha256=tool_inputs[rust_tools.C_HEADER_SOURCE.as_posix()],
-                    )
-            if abi_version != verified_abi:
-                raise ValueError("Native ABI receipt differs from the public headers")
         self._verify_framework(
             self.artifact,
             receipt,
             relative_to=self.root,
             env=env,
-            inspect_native=inspect_native,
             inspector=inspector,
             expected_abi=abi_version,
+            verified_abi=verified_abi,
         )
         if placement is not None and (
             _framework_placement(self.artifact, allow_bundle_rename=True) != placement
@@ -429,17 +415,20 @@ class XcframeworkBuilder(FfiProduct):
         *,
         relative_to,
         env,
-        inspect_native,
         inspector=None,
         expected_abi=None,
+        verified_abi=None,
     ):
+        if verified_abi is not None and verified_abi != expected_abi:
+            raise ValueError("Native ABI receipt differs from the public headers")
         framework = artifact / "macos-arm64_x86_64" / (self.module + ".framework")
         info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
         if info["MinimumOSVersion"] != self.minimum_macos:
             raise ValueError("Framework metadata differs from the SDK minimum OS")
         if info.get("CFBundleIdentifier") != self.bundle_identifier:
             raise ValueError("Framework metadata differs from the SDK bundle identifier")
-        if not inspect_native:
+        if verified_abi is not None:
+            # Publication rechecks the bytes of the framework already probed in staging.
             return None
         library = framework / self.module
         binary = library.resolve(strict=True)
@@ -627,7 +616,7 @@ class XcframeworkBuilder(FfiProduct):
                 outputs=macos_framework.framework_inventory(output, relative_to=work),
             )
             symbols, version = self._verify_framework(
-                output, record, relative_to=work, env=env, inspect_native=True, inspector=inspector
+                output, record, relative_to=work, env=env, inspector=inspector
             )
             record.update(exportedSymbols=symbols, abiVersion=version)
             receipt = stage / self.receipt.name
@@ -669,7 +658,6 @@ class XcframeworkBuilder(FfiProduct):
                 self._verify_receipt(
                     record,
                     env=env,
-                    inspect_native=False,
                     placement=placement,
                     receipt_tool=receipt_tool,
                     verified_abi=version,

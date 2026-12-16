@@ -122,7 +122,6 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
 
             product._verify_receipt(
                 record,
-                inspect_native=True,
                 inspector=inspector,
                 receipt_session=receipt_session,
                 capture_outputs=capture_outputs,

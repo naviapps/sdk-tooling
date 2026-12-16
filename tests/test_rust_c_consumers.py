@@ -1191,7 +1191,6 @@ class InstalledConsumersTests(unittest.TestCase):
         first_verification, second_verification = product._verify_receipt.call_args_list
         for verification in (first_verification, second_verification):
             self.assertEqual(verification.args, (json.loads((root / receipt).read_bytes()),))
-            self.assertTrue(verification.kwargs["inspect_native"])
             self.assertTrue(callable(verification.kwargs["capture_outputs"]))
         self.assertIs(
             first_verification.kwargs["receipt_session"],
