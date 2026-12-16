@@ -157,6 +157,43 @@ class _MacOSInspector:
         if result.returncode or result.stdout or result.stderr:
             raise ValueError("Unexpected response from the Mach-O inspector")
 
+    def inspect_c_header(
+        self,
+        library,
+        *,
+        minimum_macos,
+        install_name,
+        header,
+        symbol_prefix,
+        abi_macro,
+        expected_sha256,
+    ):
+        if self._source_sha256 != expected_sha256:
+            raise ValueError("Mach-O inspector source differs from the build receipt")
+        result = self._run(
+            "--inspect-c-header",
+            Path(library).absolute(),
+            minimum_macos,
+            install_name,
+            symbol_prefix,
+            abi_macro,
+            input_bytes=header,
+        )
+        if result.returncode == 2 and result.stderr and not result.stdout:
+            raise ValueError(os.fsdecode(result.stderr).strip())
+        if result.returncode or result.stderr:
+            raise ValueError("Unexpected response from the Mach-O inspector")
+        version, *symbols = result.stdout.decode("ascii").split("\0")
+        if (
+            not version.isdecimal()
+            or not symbols
+            or any(
+                not name.startswith(symbol_prefix) or not name.isidentifier() for name in symbols
+            )
+        ):
+            raise ValueError("Unexpected C header contract from the Mach-O inspector")
+        return ["_" + name for name in symbols], int(version)
+
     def production_sources(self, paths, *, root, target_directory, required, expected_sha256):
         """Select repository-relative compiler sources across all native targets."""
         root = Path(root)

@@ -139,7 +139,9 @@ class FfiProduct:
             getters.append(windows_getter)
         return {getter: c_abi.abi_version(header, getter.upper()) for getter in getters}
 
-    def compile_abi_probe(self, output, *, compiler, libraries, env, windows=False, flags=()):
+    def compile_abi_probe(
+        self, output, *, compiler, libraries, env, windows=False, flags=(), abi_versions=None
+    ):
         """Link a C caller against the named artifact and compile its ABI assertions."""
         include = self.ffi / "include"
         lines = ["#include <inttypes.h>", "#include <stdio.h>"]
@@ -149,7 +151,9 @@ class FfiProduct:
                 raise ValueError("Invalid public ABI header name")
             lines.append(f'#include "{name}"')
         lines += ["", "int main(void) {"]
-        for index, (getter, expected) in enumerate(self.abi_versions(windows=windows).items()):
+        if abi_versions is None:
+            abi_versions = self.abi_versions(windows=windows)
+        for index, (getter, expected) in enumerate(abi_versions.items()):
             macro = getter.upper()
             # The one legacy consumer supplies its independently pinned value and a
             # historical header without the macro. All current SDKs require it above.

@@ -73,15 +73,30 @@ impl Drop for Fixture {
 }
 
 fn inspect(library: &Path, minimum: &str, install_name: &str, exports: &[u8]) -> Output {
-    let mut inspector = Command::new(env!("CARGO_BIN_EXE_sdk-macos-inspector"))
-        .arg(library)
-        .args([minimum, install_name])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-macos-inspector"));
+    command.arg(library).args([minimum, install_name]);
+    run_inspector(&mut command, exports)
+}
+
+fn inspect_header(library: &Path, header: &[u8]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-macos-inspector"));
+    command.arg("--inspect-c-header").arg(library).args([
+        MINIMUM_MACOS,
+        INSTALL_NAME,
+        "fixture_",
+        "FIXTURE_ABI_VERSION",
+    ]);
+    run_inspector(&mut command, header)
+}
+
+fn run_inspector(command: &mut Command, request: &[u8]) -> Output {
+    let mut inspector = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    inspector.stdin.take().unwrap().write_all(exports).unwrap();
+    inspector.stdin.take().unwrap().write_all(request).unwrap();
     inspector.wait_with_output().unwrap()
 }
 
@@ -112,6 +127,21 @@ __attribute__((visibility(\"default\"))) int fixture_second(void) { return 2; }
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
+    let output = inspect_header(
+        &library,
+        b"#define FIXTURE_ABI_VERSION 2u\nint fixture_second(void);\nint fixture_first(void);\n",
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"2\0fixture_first\0fixture_second");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    rejected(inspect_header(
+        &library,
+        b"#define FIXTURE_ABI_VERSION 2u\nint fixture_second(void);\n",
+    ));
+    rejected(inspect_header(
+        &library,
+        b"#define FIXTURE_ABI_VERSION 2u\n",
+    ));
     for exports in [
         b"_fixture_first\0".as_slice(),
         b"_fixture_first\0_fixture_second\0_fixture_internal\0",

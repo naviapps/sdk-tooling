@@ -9,7 +9,7 @@ import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import c_abi, macos_framework, rust_tools
+from . import macos_framework, rust_tools
 from .artifacts import (
     build_lock,
     canonical_relative,
@@ -313,12 +313,9 @@ class XcframeworkBuilder(FfiProduct):
     def inputs(self, production_sources=None, *, build_script_roots=None):
         return self._input_snapshot(production_sources, build_script_roots=build_script_roots)[0]
 
-    def public_symbols(self):
-        header = b"\n".join(path.read_bytes() for path in self.headers)
-        symbols = c_abi.function_names(header, self.symbol_prefix)
-        if not symbols:
-            raise ValueError("No public C functions match the SDK's declared prefix")
-        return {"_" + name for name in symbols}
+    @property
+    def _abi_getter(self):
+        return self.symbol_prefix + "abi_version"
 
     @property
     def _install_name(self):
@@ -345,6 +342,7 @@ class XcframeworkBuilder(FfiProduct):
         receipt_tool=None,
         receipt_session=None,
         capture_outputs=None,
+        verified_abi=None,
     ):
         env = env or os.environ.copy()
         if macos_framework.framework_receipt_configuration(receipt) != self.configuration:
@@ -378,12 +376,17 @@ class XcframeworkBuilder(FfiProduct):
         )
         if receipt.get("outputs") != outputs:
             raise ValueError("Native artifact differs from its receipt")
-        if (
-            type(receipt.get("abiVersion")) is not int
-            or receipt["abiVersion"] != self.abi_versions()[self.symbol_prefix + "abi_version"]
-            or receipt.get("abiProbeArchitecture") not in {"arm64", "x86_64"}
-        ):
+        abi_version = receipt.get("abiVersion")
+        if type(abi_version) is not int or receipt.get("abiProbeArchitecture") not in {
+            "arm64",
+            "x86_64",
+        }:
             raise ValueError("Native ABI receipt differs from the public headers")
+        if not inspect_native:
+            if verified_abi is None:
+                verified_abi = self.abi_versions()[self._abi_getter]
+            if abi_version != verified_abi:
+                raise ValueError("Native ABI receipt differs from the public headers")
         self._verify_framework(
             self.artifact,
             receipt,
@@ -391,6 +394,7 @@ class XcframeworkBuilder(FfiProduct):
             env=env,
             inspect_native=inspect_native,
             inspector=inspector,
+            expected_abi=abi_version,
         )
         if placement is not None and (
             _framework_placement(self.artifact, allow_bundle_rename=True) != placement
@@ -402,7 +406,15 @@ class XcframeworkBuilder(FfiProduct):
         )
 
     def _verify_framework(
-        self, artifact, receipt, *, relative_to, env, inspect_native, inspector=None
+        self,
+        artifact,
+        receipt,
+        *,
+        relative_to,
+        env,
+        inspect_native,
+        inspector=None,
+        expected_abi=None,
     ):
         framework = artifact / "macos-arm64_x86_64" / (self.module + ".framework")
         info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
@@ -410,26 +422,32 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("Framework metadata differs from the SDK minimum OS")
         if info.get("CFBundleIdentifier") != self.bundle_identifier:
             raise ValueError("Framework metadata differs from the SDK bundle identifier")
-        if inspect_native:
-            library = framework / self.module
-            binary = library.resolve(strict=True)
-            if not binary.is_relative_to(framework.resolve()):
-                raise ValueError("Native framework library escapes its bundle")
-            digest = receipt["outputs"].get(binary.relative_to(relative_to).as_posix())
-            if digest is None:
-                raise ValueError("Native framework library is missing from its receipt")
-            with self._inspection_session(inspector, env) as inspect:
-                inspect(
-                    binary,
-                    expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
-                    minimum_macos=self.minimum_macos,
-                    install_name=self._install_name,
-                    expected_exports=self.public_symbols(),
-                )
-            macos_framework.verify_signature(framework, env=env)
-            self.probe_abi(library, env, expected_sha256=digest)
+        if not inspect_native:
+            return None
+        library = framework / self.module
+        binary = library.resolve(strict=True)
+        if not binary.is_relative_to(framework.resolve()):
+            raise ValueError("Native framework library escapes its bundle")
+        digest = receipt["outputs"].get(binary.relative_to(relative_to).as_posix())
+        if digest is None:
+            raise ValueError("Native framework library is missing from its receipt")
+        with self._inspection_session(inspector, env) as inspect:
+            symbols, version = inspect.inspect_c_header(
+                binary,
+                expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
+                minimum_macos=self.minimum_macos,
+                install_name=self._install_name,
+                header=b"\n".join(path.read_bytes() for path in self.headers),
+                symbol_prefix=self.symbol_prefix,
+                abi_macro=self._abi_getter.upper(),
+            )
+        if expected_abi is not None and version != expected_abi:
+            raise ValueError("Native ABI receipt differs from the public headers")
+        macos_framework.verify_signature(framework, env=env)
+        self.probe_abi(library, env, expected_sha256=digest, abi_version=version)
+        return symbols, version
 
-    def probe_abi(self, library, env, *, expected_sha256=None):
+    def probe_abi(self, library, env, *, expected_sha256=None, abi_version=None):
         architecture = abi_probe_architecture()
         framework_directory = library.parent.parent
         probe_env = {name: value for name, value in env.items() if not name.startswith("DYLD_")}
@@ -441,6 +459,7 @@ class XcframeworkBuilder(FfiProduct):
                 compiler=["xcrun", "clang"],
                 libraries=[library],
                 env=probe_env,
+                abi_versions=None if abi_version is None else {self._abi_getter: abi_version},
                 flags=[
                     "-arch",
                     architecture,
@@ -577,8 +596,6 @@ class XcframeworkBuilder(FfiProduct):
                 deploymentTarget=self.minimum_macos,
                 linkage="dynamic-framework",
                 architectures=["arm64", "x86_64"],
-                exportedSymbols=sorted(self.public_symbols()),
-                abiVersion=self.abi_versions()[self.symbol_prefix + "abi_version"],
                 abiProbeArchitecture=abi_probe_architecture(),
                 dependencies=dependencies,
                 cargoBuild=cargo_build,
@@ -589,12 +606,13 @@ class XcframeworkBuilder(FfiProduct):
                 inputs=source_inputs,
                 outputs=macos_framework.framework_inventory(output, relative_to=work),
             )
+            symbols, version = self._verify_framework(
+                output, record, relative_to=work, env=env, inspect_native=True, inspector=inspector
+            )
+            record.update(exportedSymbols=symbols, abiVersion=version)
             receipt = stage / self.receipt.name
             write_json(receipt, record)
             placement = _framework_placement(output, allow_bundle_rename=True)
-            self._verify_framework(
-                output, record, relative_to=work, env=env, inspect_native=True, inspector=inspector
-            )
             if (
                 self.dependency_provenance(
                     env, targets=self.targets, registry_inputs=registry_inputs
@@ -634,6 +652,7 @@ class XcframeworkBuilder(FfiProduct):
                     inspect_native=False,
                     placement=placement,
                     receipt_tool=receipt_tool,
+                    verified_abi=version,
                 )
 
             if destination.exists():

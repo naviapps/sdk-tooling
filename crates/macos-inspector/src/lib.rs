@@ -1,9 +1,9 @@
-//! Inspect Mach-O images and the native contract of a universal macOS framework library.
+//! Inspect Mach-O images, generated C headers and compiler dependency rules.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -513,18 +513,235 @@ fn inspect_library(arguments: &[OsString]) -> Result<(), String> {
     let [library, minimum, install] = arguments else {
         return Err("Usage: sdk-macos-inspector LIBRARY MINIMUM_MACOS INSTALL_NAME".into());
     };
-    let minimum = minimum
-        .to_str()
-        .and_then(deployment_version)
-        .ok_or("The minimum macOS version must have major.minor form")?;
+    let minimum = minimum_macos(minimum)?;
     let mut bytes = Vec::new();
     io::stdin()
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     let exports = request(&bytes)?;
+    inspect_library_file(library, minimum, install, &exports)
+}
+
+fn minimum_macos(version: &OsStr) -> Result<u32, &'static str> {
+    version
+        .to_str()
+        .and_then(deployment_version)
+        .ok_or("The minimum macOS version must have major.minor form")
+}
+
+fn inspect_library_file(
+    library: &OsStr,
+    minimum: u32,
+    install: &OsStr,
+    exports: &BTreeSet<&[u8]>,
+) -> Result<(), String> {
     let image =
         fs::File::open(library).map_err(|error| format!("Cannot read Mach-O library: {error}"))?;
-    inspect(image, minimum, install.as_encoded_bytes(), &exports)
+    inspect(image, minimum, install.as_encoded_bytes(), exports)
+}
+
+enum HeaderToken<'a> {
+    Word(&'a [u8]),
+    HorizontalSpace,
+    OtherSpace,
+    LineEnd(u8),
+    Literal,
+    Punctuation(u8),
+}
+
+fn c_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn c_identifier(identifier: &str) -> bool {
+    identifier
+        .as_bytes()
+        .split_first()
+        .is_some_and(|(&first, rest)| {
+            (first.is_ascii_alphabetic() || first == b'_') && rest.iter().copied().all(c_word_byte)
+        })
+}
+
+fn header_tokens(mut bytes: &[u8]) -> impl Iterator<Item = HeaderToken<'_>> {
+    use HeaderToken::*;
+    std::iter::from_fn(move || {
+        let &first = bytes.first()?;
+        let (length, token) = match bytes {
+            [b'/', b'/', tail @ ..] => {
+                let end = tail.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+                (2 + end.unwrap_or(tail.len()), HorizontalSpace)
+            }
+            [b'/', b'*', ..] => {
+                let mut end = 2;
+                let mut token = HorizontalSpace;
+                while end < bytes.len() {
+                    if bytes[end..].starts_with(b"*/") {
+                        end += 2;
+                        break;
+                    }
+                    if matches!(bytes[end], b'\n' | b'\r') {
+                        token = LineEnd(bytes[end]);
+                    }
+                    end += 1;
+                }
+                (end, token)
+            }
+            [quote @ (b'"' | b'\''), ..] => {
+                let mut end = 1;
+                while let Some(&byte) = bytes.get(end) {
+                    end += 1;
+                    if byte == *quote {
+                        break;
+                    }
+                    if byte == b'\\' && end < bytes.len() {
+                        end += 1;
+                    }
+                }
+                (end, Literal)
+            }
+            _ if c_word_byte(first) => {
+                let end = bytes
+                    .iter()
+                    .position(|&byte| !c_word_byte(byte))
+                    .unwrap_or(bytes.len());
+                (end, Word(&bytes[..end]))
+            }
+            [b' ' | b'\t', ..] => (1, HorizontalSpace),
+            [b'\x0b' | b'\x0c', ..] => (1, OtherSpace),
+            [b'\n' | b'\r', ..] => (1, LineEnd(first)),
+            _ => (1, Punctuation(first)),
+        };
+        bytes = &bytes[length..];
+        Some(token)
+    })
+}
+
+fn abi_literal(tokens: &[HeaderToken<'_>]) -> Option<u32> {
+    let [HeaderToken::Word(bytes @ [b'1'..=b'9', ..])] = tokens else {
+        return None;
+    };
+    let digits = match bytes {
+        [digits @ .., b'u' | b'U'] => digits,
+        _ => bytes,
+    };
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+struct CHeader<'a> {
+    functions: BTreeSet<&'a str>,
+    versions: Vec<u32>,
+}
+
+fn c_header<'a>(text: &'a str, prefix: &str, macros: &[&str]) -> Result<CHeader<'a>, String> {
+    use HeaderToken::*;
+    let mut functions = BTreeSet::new();
+    let mut versions = BTreeMap::new();
+    let mut pending = None;
+    let mut directive = Vec::new();
+    let mut line_start = true;
+    // Both views see the same tokens. Quoted text cannot supply a function name
+    // or an integer macro value.
+    for token in header_tokens(text.as_bytes()).chain([LineEnd(b'\n')]) {
+        match token {
+            Word(word) if word.starts_with(prefix.as_bytes()) && word.len() > prefix.len() => {
+                pending = Some(std::str::from_utf8(word).unwrap());
+            }
+            Punctuation(b'(') => functions.extend(pending.take()),
+            HorizontalSpace | OtherSpace | LineEnd(_) | Literal => {}
+            _ => pending = None,
+        }
+        match token {
+            HorizontalSpace => {}
+            LineEnd(byte) => {
+                if let [Punctuation(b'#'), Word(b"define"), Word(name), rest @ ..] =
+                    directive.as_slice()
+                {
+                    versions
+                        .entry(*name)
+                        .and_modify(|value| *value = None)
+                        .or_insert_with(|| abi_literal(rest));
+                }
+                directive.clear();
+                // A bare CR ends the value without starting a new directive.
+                line_start = byte == b'\n';
+            }
+            _ => {
+                if !directive.is_empty() || (line_start && matches!(token, Punctuation(b'#'))) {
+                    directive.push(token);
+                }
+                line_start = false;
+            }
+        }
+    }
+    let versions = macros
+        .iter()
+        .map(|name| {
+            versions
+                .get(name.as_bytes())
+                .copied()
+                .flatten()
+                .ok_or_else(|| format!("Declare one positive uint32 ABI version in {name}"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(CHeader {
+        functions,
+        versions,
+    })
+}
+
+fn inspect_c_header(
+    prefix: &OsStr,
+    macros: &[OsString],
+    library: Option<(&OsStr, u32, &OsStr)>,
+) -> Result<(), String> {
+    let prefix = prefix
+        .to_str()
+        .filter(|value| c_identifier(value))
+        .ok_or("A C identifier prefix is required")?;
+    let macros = macros
+        .iter()
+        .map(|name| {
+            name.to_str()
+                .filter(|value| c_identifier(value))
+                .ok_or("A C identifier macro name is required")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let text = io::read_to_string(io::stdin())
+        .map_err(|error| format!("Cannot read C header: {error}"))?;
+    let header = c_header(&text, prefix, &macros)?;
+    if let Some((library, minimum, install)) = library {
+        if header.functions.is_empty() {
+            return Err("No public C functions match the SDK's declared prefix".into());
+        }
+        let names: Vec<_> = header
+            .functions
+            .iter()
+            .map(|name| format!("_{name}"))
+            .collect();
+        let exports = names.iter().map(|name| name.as_bytes()).collect();
+        inspect_library_file(library, minimum, install, &exports)?;
+    }
+    let fields: Vec<_> = header
+        .versions
+        .iter()
+        .map(u32::to_string)
+        .chain(header.functions.iter().map(|&name| name.to_owned()))
+        .collect();
+    io::stdout()
+        .write_all(fields.join("\0").as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
+    match arguments {
+        [mode, prefix, macros @ ..] if mode == "--c-header" => inspect_c_header(prefix, macros, None),
+        [mode, library, minimum, install, prefix, macros @ ..] if mode == "--inspect-c-header" => {
+            inspect_c_header(prefix, macros, Some((library, minimum_macos(minimum)?, install)))
+        }
+        [mode] if mode == "--c-header" => Err("Usage: sdk-macos-inspector --c-header PREFIX [MACRO ...]".into()),
+        [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX [MACRO ...]".into()),
+        _ => inspect_library(arguments),
+    }
 }
 
 fn rust_dependencies(text: &str) -> Result<Vec<String>, &'static str> {
@@ -706,7 +923,7 @@ pub fn main() -> ExitCode {
             )
         }
         _ => {
-            return match inspect_library(&arguments) {
+            return match inspect_command(&arguments) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");

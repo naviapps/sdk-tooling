@@ -108,6 +108,15 @@ class NativeInputsTests(unittest.TestCase):
         }
 
     @staticmethod
+    def framework_inspection():
+        inspector = Mock()
+        inspector.inspect_c_header.side_effect = lambda _, *, symbol_prefix, **options: (
+            ["_" + symbol_prefix + "abi_version"],
+            1,
+        )
+        return inspector
+
+    @staticmethod
     def fixture_remaps(env, *, sysroot, registry_inputs):
         env["CARGO_ENCODED_RUSTFLAGS"] = ""
         return {}
@@ -171,7 +180,7 @@ class NativeInputsTests(unittest.TestCase):
         record["cargoBuild"][second.targets[0]] = [FIXTURE_UNIT]
         second.receipt.write_text(json.dumps(record))
 
-        inspect = Mock()
+        inspect = self.framework_inspection()
         with (
             patch("sdk_tooling.c_headers.prepare_generated"),
             patch.object(xcframework, "cargo_build_receipt", wraps=ffi.cargo_build_receipt),
@@ -190,7 +199,7 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[0], requests[1])
         self.assertFalse(requests[0].parent.exists())
-        inspect.assert_called_once()
+        inspect.inspect_c_header.assert_called_once()
         build.assert_called_once()
         self.assertEqual(build.call_args.args[0].module, second.module)
 
@@ -308,7 +317,11 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(XcframeworkBuilder, "probe_abi", side_effect=change_during_probe),
         ):
             c_framework._stage_generated_c(
-                self.root, Path(work).resolve(), framework, self.builder.receipt, Mock()
+                self.root,
+                Path(work).resolve(),
+                framework,
+                self.builder.receipt,
+                self.framework_inspection(),
             )
         generate.assert_called_once_with(self.root, product="fixture", verify=True)
 
@@ -357,7 +370,7 @@ class NativeInputsTests(unittest.TestCase):
         framework = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework"
         library = framework / "CFixture"
         env = {"RUSTC": "pinned-rustc"}
-        inspect = Mock()
+        inspect = self.framework_inspection()
 
         with (
             patch.object(
@@ -381,15 +394,22 @@ class NativeInputsTests(unittest.TestCase):
             self.builder.package,
             self.builder.library,
         )
-        inspect.assert_called_once_with(
+        inspect.inspect_c_header.assert_called_once_with(
             library,
             minimum_macos="26.0",
             install_name="@rpath/CFixture.framework/Versions/A/CFixture",
-            expected_exports={"_fixture_abi_version"},
+            header=self.builder.headers[0].read_bytes(),
+            symbol_prefix="fixture_",
+            abi_macro="FIXTURE_ABI_VERSION",
             expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
         )
         signature.assert_called_once_with(framework, env=env)
-        self.assertEqual(probe.call_args.args, (library, env))
+        probe.assert_called_once_with(
+            library,
+            env,
+            expected_sha256=receipt["outputs"][library.relative_to(self.root).as_posix()],
+            abi_version=1,
+        )
 
     def test_framework_inspector_rejects_source_outside_the_build_receipt(self):
         library = self.root / "CFixture"
@@ -493,6 +513,22 @@ class NativeInputsTests(unittest.TestCase):
             inspect(binary, expected_exports={"_fixture_abi_version"}, **policy)
             with self.assertRaisesRegex(ValueError, "Native exports differ"):
                 inspect(binary, expected_exports={"_unexpected"}, **policy)
+            operands = {
+                "header": b"#define FIXTURE_ABI_VERSION 1u\n" + header,
+                "abi_macro": "FIXTURE_ABI_VERSION",
+                "symbol_prefix": "fixture_",
+                "expected_sha256": tool_digest,
+            }
+            self.assertEqual(
+                inspect.inspect_c_header(binary, **policy, **operands),
+                (["_fixture_abi_version"], 1),
+            )
+            with self.assertRaisesRegex(ValueError, "Native exports differ"):
+                inspect.inspect_c_header(
+                    binary,
+                    **policy,
+                    **(operands | {"header": operands["header"] + b"void fixture_missing(void);"}),
+                )
         compile.assert_called_once()
 
     def test_scoped_notices_and_specification_exclude_unrelated_host_material(self):
@@ -942,7 +978,9 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
             patch.object(self.builder, "dependency_provenance", return_value={}),
             patch.object(self.builder, "_production_sources", return_value=self.production),
-            patch.object(self.builder, "_verify_framework"),
+            patch.object(
+                self.builder, "_verify_framework", return_value=(["_fixture_abi_version"], 1)
+            ),
             patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=(libraries, units)),
             patch("sdk_tooling.xcframework.abi_probe_architecture", return_value="arm64"),
             patch("sdk_tooling.macos_framework.create_xcframework") as assemble,
@@ -974,6 +1012,7 @@ class NativeInputsTests(unittest.TestCase):
                 self.runtime_files,
                 self.compiler._replace(report=self.compiler.report.replace("21.0.1", "21.0.2")),
             )
+            return ["_fixture_abi_version"], 1
 
         with (
             patch.object(xcframework.sys, "platform", "darwin"),
@@ -1042,6 +1081,7 @@ class NativeInputsTests(unittest.TestCase):
                 self.assertEqual(library.read_bytes(), b"packaged binary")
                 if failure == "symbols":
                     raise ValueError("Native exports differ")
+                return ["_fixture_abi_version"], 1
 
             def change_placed_library(bundle, receipt, destination, verify):
                 def verify_changed_library():
@@ -1058,7 +1098,8 @@ class NativeInputsTests(unittest.TestCase):
 
                 publish_framework(bundle, receipt, destination, verify_changed_library)
 
-            inspect = Mock(side_effect=inspect_library)
+            inspect = self.framework_inspection()
+            inspect.inspect_c_header.side_effect = inspect_library
             with (
                 self.subTest(failure=failure),
                 patch("sdk_tooling.xcframework.sys.platform", "darwin"),
@@ -1079,7 +1120,7 @@ class NativeInputsTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, message),
             ):
                 self.builder.build(self.build_environment)
-            inspect.assert_called_once()
+            inspect.inspect_c_header.assert_called_once()
             self.open_receipt_tool.assert_called_once()
             self.assertIs(compile_slices.call_args.kwargs["receipt_tool"], self.receipt_tool)
             if failure == "symbols":
@@ -1217,7 +1258,6 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(self.builder.configuration["library"], "fixture")
         self.assertEqual(self.builder.configuration["module"], "CFixture")
         self.assertEqual(self.builder.configuration["bundleIdentifier"], "org.example.fixture")
-        self.assertEqual(self.builder.public_symbols(), {"_fixture_abi_version"})
 
     def test_commented_declarations_are_not_exports_or_abi_getters(self):
         path = self.write(
@@ -1227,7 +1267,6 @@ class NativeInputsTests(unittest.TestCase):
             "// uint32_t fixture_windows_abi_version(void);\n"
             "/* uint32_t fixture_undelivered(void); */\n",
         )
-        self.assertEqual(self.builder.public_symbols(), {"_fixture_abi_version"})
         self.assertEqual(windows.public_exports([path], "fixture_"), {"fixture_abi_version"})
         self.assertEqual(self.builder.abi_versions(windows=True), {"fixture_abi_version": 4})
 
@@ -1320,7 +1359,7 @@ class NativeInputsTests(unittest.TestCase):
         receipt["outputs"] = hashes(files(self.builder.artifact), self.root)
         self.builder.receipt.write_text(json.dumps(receipt))
 
-        inspect = Mock()
+        inspect = self.framework_inspection()
         with (
             patch.object(xcframework, "framework_inspector", return_value=nullcontext(inspect)),
             patch.object(self.builder, "compile_abi_probe"),
@@ -1333,7 +1372,11 @@ class NativeInputsTests(unittest.TestCase):
             digest.assert_called_once_with(library)
 
             # Mach-O inspection is between the receipt comparison and the ABI probe.
-            inspect.side_effect = lambda *args, **kwargs: binary.write_bytes(b"changed binary")
+            def change_binary(*args, **kwargs):
+                binary.write_bytes(b"changed binary")
+                return ["_fixture_abi_version"], 1
+
+            inspect.inspect_c_header.side_effect = change_binary
             with self.assertRaisesRegex(ValueError, "changed during the ABI probe"):
                 self.builder.verify()
 
@@ -1370,7 +1413,7 @@ class NativeInputsTests(unittest.TestCase):
         header = self.write(
             "crates/ffi/include/windows/fixture.h", "void fixture_windows_start(void);\n"
         )
-        self.assertEqual(self.builder.public_symbols(), {"_fixture_abi_version"})
+        self.assertEqual(self.builder.headers, [self.root / "crates/ffi/include/fixture.h"])
         self.assertEqual(self.builder.inputs(), before)
         self.assertIn(header.relative_to(self.root).as_posix(), self.builder.build_sources())
 
@@ -1379,7 +1422,7 @@ class NativeInputsTests(unittest.TestCase):
             "crates/ffi/module.modulemap", 'framework module CFixture { header "../Cargo.toml" }'
         )
         with self.assertRaisesRegex(ValueError, "inside the SDK include"):
-            self.builder.public_symbols()
+            _ = self.builder.headers
 
     def test_verification_rejects_changed_production_before_native_effects(self):
         self.accept([])
