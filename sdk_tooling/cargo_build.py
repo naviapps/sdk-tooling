@@ -39,6 +39,9 @@ class CargoBuildReceipt:
         if any(not isinstance(field, str) or "\0" in field for field in fields):
             raise ValueError("Invalid Cargo build evidence field")
         request = "\0".join(fields).encode("utf-8")
+        if operation == "record":
+            # Each new build verifies its own record, even if its fields match.
+            self._verified_request = None
         # Rust verification depends only on the complete request and helper bytes.
         can_reuse = operation == "verify" and self._verify_tool is not None
         if can_reuse and request == self._verified_request:

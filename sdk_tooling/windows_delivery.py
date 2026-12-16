@@ -6,12 +6,15 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
-from . import artifacts, c_compiler, c_headers, vm_environment, windows
+from . import artifacts, c_compiler, c_headers, rust_tools, vm_environment, windows
 from .adapters import support_inputs
 from .distribution import ordinary_file
-from .ffi import NOTICE_TARGETS
+from .ffi import CARGO_BUILD_RECEIPT, NOTICE_TARGETS
 from .git_context import checkout_status
 from .manifest import read_section
 from .native_plan import ffi_product, sdk_relative_path
@@ -20,6 +23,24 @@ from .workspaces import temporary_workspace
 
 TARGET = windows.MSVC_TARGETS["x64"]
 RID = "win-x64"
+
+
+@dataclass(frozen=True, kw_only=True)
+class X64Acceptance:
+    """Select one product's files, fixtures and policy for Windows acceptance."""
+
+    product: str | None = None
+    c_fixture: str
+    additional_c_fixtures: tuple[str, ...] = ()
+    c_arguments: Callable | None = None
+    receipt_name: str | None = None
+    sdk_fixture: Callable | None = None
+    c_standard: str = "c17"
+    c_flags: tuple[str, ...] = ()
+    source_inputs: Callable[[], dict[str, str]] | None = None
+    allow_import: Callable[[str], bool] | None = None
+    stage_extra: Callable | None = None
+    minimum_windows_build: int | None = None
 
 
 def locked_fetch_args(*, notice_targets=NOTICE_TARGETS):
@@ -158,6 +179,13 @@ def _run_c_fixtures(
         subprocess.run((executable, *argv), cwd=work, env=env, check=True)
 
 
+def _require_minimum_windows_build(build):
+    if type(build) is not int or build <= 0:
+        raise ValueError("minimum_windows_build must be a positive integer")
+    if sys.platform != "win32" or sys.getwindowsversion().build < build:
+        raise ValueError(f"Windows build {build} or later is required for SDK acceptance")
+
+
 def accept_manifest(root, *, env):
     """Run independent C callers declared for the SDK's Windows x64 acceptance."""
     checks = read_section(root, "checks")
@@ -181,11 +209,7 @@ def accept_manifest(root, *, env):
     if standard not in ("c11", "c17"):
         raise ValueError("Select c11 or c17 for Windows acceptance")
     if "minimum_windows_build" in settings:
-        build = settings["minimum_windows_build"]
-        if type(build) is not int or build <= 0:
-            raise ValueError("minimum_windows_build must be a positive integer")
-        if sys.platform != "win32" or sys.getwindowsversion().build < build:
-            raise ValueError(f"Windows build {build} or later is required for SDK acceptance")
+        _require_minimum_windows_build(settings["minimum_windows_build"])
 
     fixture, *additional = fixtures
     host = accept_x64(
@@ -232,52 +256,215 @@ def accept_x64(
     stage_extra defines the SDK's published headers and notice layout.
     Build-only mode ends before tests. Return the host architecture.
     """
-    root = Path(root).resolve(strict=True)
-    host = windows.host_architecture()
-    env, tools = windows.native_msvc_environment(host, environment, target_architecture="x64")
-    # Native Windows and its x64 emulation run the accepted target directly.
-    env.pop("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", None)
-    if configure_environment is not None:
-        env = configure_environment(env)
-    env["RUSTUP_AUTO_INSTALL"] = "0"
+    acceptance = X64Acceptance(
+        product=product,
+        c_fixture=c_fixture,
+        additional_c_fixtures=additional_c_fixtures,
+        c_arguments=c_arguments,
+        receipt_name=receipt_name,
+        sdk_fixture=sdk_fixture,
+        c_standard=c_standard,
+        c_flags=c_flags,
+        source_inputs=source_inputs,
+        stage_extra=stage_extra,
+    )
+    session = _AcceptanceSession(
+        root, environment, require_fingerprint, configure_environment, build_only=build_only
+    )
+    fixture_inputs = None if build_only else _fixture_inputs(session.root, acceptance)
+    session.prepare(validate_dependencies)
+    _accept_product(
+        session,
+        acceptance,
+        ffi_product(session.root, product),
+        fixture_inputs,
+        workspace_checks=workspace_checks,
+        build_only=build_only,
+        inspect=inspect,
+    )
+    return session.host
 
-    def run(*command, cwd=root, timeout=None):
-        subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout)
 
-    def source_identity():
+class _AcceptanceSession:
+    def __init__(
+        self,
+        root,
+        environment,
+        require_fingerprint,
+        configure_environment=None,
+        *,
+        build_only=False,
+    ):
+        self.root = Path(root).resolve(strict=True)
+        self.host = windows.host_architecture()
+        env, self.tools = windows.native_msvc_environment(
+            self.host, environment, target_architecture="x64"
+        )
+        # Native Windows and its x64 emulation run the accepted target directly.
+        env.pop("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", None)
+        if configure_environment is not None:
+            env = configure_environment(env)
+        env["RUSTUP_AUTO_INSTALL"] = "0"
+        self.env = env
+        self._require_fingerprint = require_fingerprint
+        self.source = None if build_only else self.source_identity()
+        self.support = support_inputs(self.root)
+
+    def run(self, *command, cwd=None, timeout=None):
+        subprocess.run(command, cwd=cwd or self.root, env=self.env, check=True, timeout=timeout)
+
+    def source_identity(self):
         return acceptance_source(
-            root, match_actions=True, environment=env, require_fingerprint=require_fingerprint
+            self.root,
+            match_actions=True,
+            environment=self.env,
+            require_fingerprint=self._require_fingerprint,
         )
 
-    if not build_only:
-        source_commit, fingerprint = source_identity()
-        if receipt_name is not None:
-            name = artifacts.canonical_relative(receipt_name)
-            if name is None or len(name.parts) != 1 or name.suffix != ".json":
-                raise ValueError("Windows acceptance receipt must be a JSON filename")
+    def prepare(self, validate_dependencies=None):
+        self.run(*locked_fetch_args())
+        if validate_dependencies is not None:
+            validate_dependencies(self.env)
+        c_headers.prepare_generated(self.root, env=self.env)
 
-        fixture_names = (c_fixture, *additional_c_fixtures)
 
-        def c_inputs():
-            sources = (
-                ordinary_file(root, sdk_relative_path(root, name, "C ABI fixture"))
-                for name in fixture_names
+def _fixture_inputs(root, acceptance):
+    if acceptance.receipt_name is not None:
+        name = artifacts.canonical_relative(acceptance.receipt_name)
+        if name is None or len(name.parts) != 1 or name.suffix != ".json":
+            raise ValueError("Windows acceptance receipt must be a JSON filename")
+    names = (acceptance.c_fixture, *acceptance.additional_c_fixtures)
+    sources = (
+        ordinary_file(root, sdk_relative_path(root, name, "C ABI fixture")) for name in names
+    )
+    inputs = {source: artifacts.file_sha256(source) for source in sources}
+    if len(inputs) != len(names):
+        raise ValueError("Windows acceptance requires distinct C fixtures")
+    return inputs
+
+
+def accept_x64_batch(root, acceptances, *, environment=None):
+    """Prepare one checkout and accept each declared product on the same Windows host.
+
+    Each product runs its own C and SDK fixtures and publishes independent evidence.
+    Keep temporary helpers alive for the batch and release them on success or error.
+    Return the native host architecture after every product passes.
+    """
+    acceptances = tuple(acceptances)
+    products = [acceptance.product for acceptance in acceptances]
+    receipts = [
+        acceptance.receipt_name.casefold()
+        for acceptance in acceptances
+        if acceptance.receipt_name is not None
+    ]
+    if (
+        not products
+        or any(not product or not re.fullmatch(r"[a-z][a-z0-9-]*", product) for product in products)
+        or len(set(products)) != len(products)
+        or len(set(receipts)) != len(receipts)
+    ):
+        raise ValueError("Select distinct Windows products and acceptance receipts")
+    for acceptance in acceptances:
+        if acceptance.minimum_windows_build is not None:
+            _require_minimum_windows_build(acceptance.minimum_windows_build)
+
+    session = _AcceptanceSession(root, environment, require_fingerprint=True)
+    root, env = session.root, session.env
+    natives = [ffi_product(root, product) for product in products]
+    fixture_inputs = [_fixture_inputs(root, acceptance) for acceptance in acceptances]
+    session.prepare()
+
+    def product_inputs():
+        return [
+            (
+                dict((acceptance.source_inputs or native.build_sources)()),
+                _header_inputs(native),
             )
-            return {source: artifacts.file_sha256(source) for source in sources}
+            for native, acceptance in zip(natives, acceptances, strict=True)
+        ]
 
-        fixture_inputs = c_inputs()
-        if len(fixture_inputs) != len(fixture_names):
-            raise ValueError("Windows acceptance requires distinct C fixtures")
+    prepared_inputs = product_inputs()
 
-    support = support_inputs(root)
-    run(*locked_fetch_args())
-    if validate_dependencies is not None:
-        validate_dependencies(env)
-    c_headers.prepare_generated(root, env=env)
-    native = ffi_product(root, product)
+    def verify_product_inputs():
+        if product_inputs() != prepared_inputs or any(
+            _fixture_inputs(root, acceptance) != inputs
+            for acceptance, inputs in zip(acceptances, fixture_inputs, strict=True)
+        ):
+            raise ValueError("SDK product inputs changed during Windows acceptance")
+
+    rust_tools.select_build_rustc(root, env, compiler="rustc")
+    tooling = windows.tool_inputs()
+    with (
+        windows.pe_inspector(
+            cwd=root,
+            env=env,
+            target=TARGET,
+            digest=tooling[windows.PE_INSPECTOR.as_posix()],
+            header_digest=tooling[rust_tools.C_HEADER_SOURCE.as_posix()],
+        ) as scan,
+        windows._cargo_receipt(
+            root,
+            env,
+            tooling[CARGO_BUILD_RECEIPT.as_posix()],
+            target=windows.MSVC_TARGETS[session.host],
+        ) as receipt_tool,
+    ):
+        helpers = {"receipt_tool": receipt_tool, "expected_tool_inputs": tooling}
+
+        def inspect(native, acceptance, path):
+            return scan.inspect_c_header(
+                path,
+                windows.MSVC_MACHINES["x64"],
+                native.abi_headers(windows=True),
+                native.symbol_prefix,
+                allow_import=acceptance.allow_import,
+                require_static_crt=True,
+            )
+
+        for index, (acceptance, native, inputs) in enumerate(
+            zip(acceptances, natives, fixture_inputs, strict=True)
+        ):
+            _accept_product(
+                session,
+                acceptance,
+                native,
+                inputs,
+                workspace_checks=index == 0,
+                inspect=partial(inspect, native, acceptance),
+                verify_product_inputs=verify_product_inputs,
+                helper_options=helpers,
+            )
+    return session.host
+
+
+def _header_inputs(native):
+    root = native.root
+    return {
+        header.relative_to(root).as_posix(): artifacts.file_sha256(
+            ordinary_file(root, header.relative_to(root))
+        )
+        for header in native.abi_headers(windows=True)
+    }
+
+
+def _accept_product(
+    session,
+    acceptance,
+    native,
+    fixture_inputs,
+    *,
+    workspace_checks,
+    build_only=False,
+    inspect=None,
+    verify_product_inputs=None,
+    helper_options=None,
+):
+    root, host, env, tools = session.root, session.host, session.env, session.tools
+    support = session.support
+    product = acceptance.product
     artifact_options = {
         "output_root": root / ".native-build/windows" / product if product is not None else None,
-        "source_inputs": source_inputs,
+        "source_inputs": acceptance.source_inputs,
         "archive_index": RegistryArchiveIndex(),
     }
     with windows._built_artifact(
@@ -287,18 +474,19 @@ def accept_x64(
         "x64",
         native_host=host,
         inspect=inspect,
-        stage_extra=stage_extra,
+        stage_extra=acceptance.stage_extra,
         **artifact_options,
+        **(helper_options or {}),
     ) as (built, receipt_tool, verified_contract):
         if build_only:
             if support_inputs(root) != support:
                 raise ValueError("SDK inputs changed during the Windows build")
-            return host
+            return
 
         if workspace_checks:
             workspace = ("--workspace", "--target", TARGET, "--locked", "--offline")
-            run("cargo", "clippy", *workspace, "--all-targets", "--", "-D", "warnings")
-            run("cargo", "test", *workspace)
+            session.run("cargo", "clippy", *workspace, "--all-targets", "--", "-D", "warnings")
+            session.run("cargo", "test", *workspace)
 
         output_dir = root / ".native-build"
         with (
@@ -326,9 +514,9 @@ def accept_x64(
 
             def verify_source_and_staging():
                 if (
-                    source_identity() != (source_commit, fingerprint)
+                    session.source_identity() != session.source
                     or support_inputs(root) != support
-                    or c_inputs() != fixture_inputs
+                    or _fixture_inputs(root, acceptance) != fixture_inputs
                 ):
                     raise ValueError("SDK inputs changed during Windows acceptance")
                 if (
@@ -352,14 +540,14 @@ def accept_x64(
                 tools=tools,
                 env=env,
                 verify_inputs=verify_inputs,
-                standard=c_standard,
-                flags=c_flags,
-                arguments=c_arguments,
+                standard=acceptance.c_standard,
+                flags=acceptance.c_flags,
+                arguments=acceptance.c_arguments,
             )
             extras = {}
-            if sdk_fixture is not None:
+            if acceptance.sdk_fixture is not None:
                 verify_inputs()
-                extras = sdk_fixture(candidate, run)
+                extras = acceptance.sdk_fixture(candidate, session.run)
             verify_source_and_staging()
             # Bind the final inventory to the raw receipt verified before the fixtures.
             final_build, _, _ = windows._verify_artifact(
@@ -373,8 +561,11 @@ def accept_x64(
             )
             if final_build != built:
                 raise ValueError("The Windows native build changed during acceptance")
+            if verify_product_inputs is not None:
+                verify_product_inputs()
 
-            if receipt_name is not None:
+            if acceptance.receipt_name is not None:
+                source_commit, fingerprint = session.source
                 receipt = {
                     "source": source_commit,
                     "workspaceFingerprint": fingerprint,
@@ -395,5 +586,4 @@ def accept_x64(
                 evidence_dir.mkdir(parents=True, exist_ok=True)
                 if evidence_dir.resolve() != output_dir.resolve():
                     export_native(built, inventory, evidence_dir, product=product)
-                artifacts.write_json(evidence_dir / receipt_name, receipt | extras)
-    return host
+                artifacts.write_json(evidence_dir / acceptance.receipt_name, receipt | extras)

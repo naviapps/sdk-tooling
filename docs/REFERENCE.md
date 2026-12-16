@@ -674,11 +674,17 @@ and its working directory. `configure_environment` can select SDK-specific
 build options after MSVC detection. `validate_dependencies` can verify locked
 dependency sources in that environment after Cargo fetch and before building.
 
-For a workspace with several native libraries, pass a declared artifact ID as
-`product`. Each library builds under `.native-build/windows/<product>/win-x64`
-and exports under `sdk-windows/<product>/win-x64` in the evidence directory.
-Drivers can supply `source_inputs` and `inspect` for additional source and PE
-policies and `stage_extra` to arrange the published headers and notices.
+For a workspace with several native libraries, pass `X64Acceptance` selections
+to `windows_delivery.accept_x64_batch`. The batch selects MSVC, fetches locked
+dependencies, generates headers and initializes its native helpers once. Each
+product retains its own C callers, SDK fixture, minimum Windows build, PE import
+policy (`allow_import`) and acceptance receipt. The batch requires a static
+CRT for each product. A product builds under
+`.native-build/windows/<product>/win-x64` and exports under
+`sdk-windows/<product>/win-x64` in the evidence directory. Drivers can supply
+`source_inputs` for the source inventory and `stage_extra` to arrange published
+headers and notices. An individual `accept_x64` call also accepts a declared
+`product` and a custom `inspect` callback.
 When the package has an `include/` directory, C callers use those headers after
 verifying the bytes against the source hashes.
 

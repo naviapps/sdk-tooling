@@ -474,6 +474,8 @@ def _built_artifact(
     inspect,
     stage_extra,
     archive_index,
+    receipt_tool=None,
+    expected_tool_inputs=None,
 ):
     """Retain the receipt verifier after releasing the build lock."""
     if sys.platform != "win32":
@@ -505,6 +507,8 @@ def _built_artifact(
     with ExitStack() as resources:
         with build_lock(builder.root / ".native-build"):
             tools_before = tool_inputs()
+            if expected_tool_inputs is not None and tools_before != expected_tool_inputs:
+                raise ValueError("Native build tooling changed during Windows acceptance")
             toolchain = {"backend": "msvc"}
             runtime_files, compiler = builder.capture_runtime_notices(env)
             if not compiler.report.startswith("rustc " + builder.compiler + " ") or (
@@ -540,14 +544,15 @@ def _built_artifact(
             library = (
                 Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
             )
-            receipt_tool = resources.enter_context(
-                _cargo_receipt(
-                    builder.root,
-                    env,
-                    tools_before[CARGO_BUILD_RECEIPT.as_posix()],
-                    target=compiler_host,
+            if receipt_tool is None:
+                receipt_tool = resources.enter_context(
+                    _cargo_receipt(
+                        builder.root,
+                        env,
+                        tools_before[CARGO_BUILD_RECEIPT.as_posix()],
+                        target=compiler_host,
+                    )
                 )
-            )
             units = compile_units(
                 graph=graph,
                 target=target,

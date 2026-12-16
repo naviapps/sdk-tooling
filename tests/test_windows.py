@@ -687,7 +687,9 @@ class WindowsPublicationTests(unittest.TestCase):
         target = MSVC_TARGETS["x64"]
         graph, _ = builder.prepare_dependencies.return_value
         graph.configure_remaps.return_value = fixture_dependencies(target)
+        builder.symbol_prefix = "fixture_"
         events = []
+        inspections = []
 
         def msvc(host, environment, *, target_architecture="arm64"):
             self.assertEqual(host, "arm64")
@@ -709,15 +711,29 @@ class WindowsPublicationTests(unittest.TestCase):
             )
 
         def run_helper(command, *, env, **_):
-            self.assertEqual(env["LIB"], "ARM64 libs")
             if Path(command[0]) == rustc:
-                self.assertEqual(command[command.index("--target") + 1], native)
                 executable = command[command.index("-o") + 1]
-                executable.write_bytes(b"checked ARM64 helper")
+                if executable.stem == "sdk-windows-pe":
+                    self.assertEqual(command[command.index("--target") + 1], target)
+                    self.assertEqual(env["VSCMD_ARG_TGT_ARCH"], "x64")
+                    write_pe(executable, 0x8664)
+                else:
+                    self.assertEqual(command[command.index("--target") + 1], native)
+                    self.assertEqual(env["LIB"], "ARM64 libs")
+                    executable.write_bytes(b"checked ARM64 helper")
                 events.append((executable, "compile"))
                 return subprocess.CompletedProcess(command, 0)
-            executable, operation = command
+            executable, operation, *arguments = command
             events.append((executable, operation))
+            if operation == "--inspect-c-header":
+                self.assertEqual(env["VSCMD_ARG_TGT_ARCH"], "x64")
+                self.assertEqual(arguments[1:3], ["8664", "fixture_"])
+                self.assertEqual(_["input"], header.read_bytes())
+                inspections.append(arguments[3:])
+                return subprocess.CompletedProcess(
+                    command, 0, b"1\0\0fixture_abi_version\0\0kernel32.dll\0", b""
+                )
+            self.assertEqual(env["LIB"], "ARM64 libs")
             output = json.dumps([FIXTURE_UNIT]).encode() if operation == "record" else b""
             return subprocess.CompletedProcess(command, 0, output, b"")
 
@@ -755,7 +771,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 ),
             ),
             patch.object(windows, "compile_units", side_effect=compile),
-            patch.object(windows, "probe_abi"),
+            patch.object(windows, "probe_abi") as probe,
             patch.object(rust_tools, "subprocess", SimpleNamespace(run=run_helper)),
             patch.object(windows_delivery, "subprocess"),
             patch.object(windows_delivery, "acceptance_source", return_value=("commit", "hash")),
@@ -775,6 +791,51 @@ class WindowsPublicationTests(unittest.TestCase):
             self.assertTrue(staged.parent.parent.name.startswith("stage-"))
             self.assertFalse(executable.parent.exists())
             self.assertEqual(select_msvc.call_count, 2)
+
+            events.clear()
+            select_msvc.reset_mock()
+            probe.reset_mock()
+            imported = []
+
+            def check_import(name, product):
+                imported.append((product, name))
+                return name == "kernel32.dll"
+
+            self.assertEqual(
+                windows_delivery.accept_x64_batch(
+                    root,
+                    [
+                        windows_delivery.X64Acceptance(
+                            product=product,
+                            c_fixture=fixture.name,
+                            allow_import=lambda name, product=product: check_import(name, product),
+                        )
+                        for product in ("recognition", "rendering")
+                    ],
+                ),
+                "arm64",
+            )
+            self.assertEqual(select_msvc.call_count, 2)
+            helper = next(path for path, _ in events if path.stem == "sdk-cargo-build-receipt")
+            scanner = next(path for path, _ in events if path.stem == "sdk-windows-pe")
+            self.assertEqual(
+                [operation for path, operation in events if path == helper],
+                ["compile", "record", "verify", "record", "verify"],
+            )
+            self.assertEqual(
+                [operation for path, operation in events if path == scanner],
+                ["compile", "--inspect-c-header", "--inspect-c-header"],
+            )
+            self.assertEqual(
+                imported, [("recognition", "kernel32.dll"), ("rendering", "kernel32.dll")]
+            )
+            self.assertEqual(inspections, [["--require-static-crt"]] * 2)
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(
+                [call.args[1].parent.parents[1].name for call in probe.call_args_list],
+                ["recognition", "rendering"],
+            )
+            self.assertFalse(helper.parent.exists() or scanner.parent.exists())
 
             events.clear()
             select_msvc.reset_mock()

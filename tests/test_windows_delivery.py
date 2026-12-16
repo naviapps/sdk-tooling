@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, DEFAULT, call, patch, sentinel
@@ -499,6 +500,198 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 self.assertEqual((exported / self.dll.name).read_bytes(), self.dll.read_bytes())
                 self.assertTrue((self.evidence / receipt_name).is_file())
         self.assertIsNot(*indices)
+
+    def batch_fixture(self):
+        stack = self.enterContext(ExitStack())
+        inputs = {
+            windows.PE_INSPECTOR.as_posix(): "pe digest",
+            windows_delivery.rust_tools.C_HEADER_SOURCE.as_posix(): "header tool digest",
+            windows_delivery.CARGO_BUILD_RECEIPT.as_posix(): "receipt tool digest",
+        }
+        self.windows["tool_inputs"].return_value = inputs
+        stack.enter_context(patch.object(windows_delivery.rust_tools, "select_build_rustc"))
+        opened, closed = [], []
+
+        def helper(name):
+            resources = ExitStack()
+            opened.append(name)
+            resources.callback(closed.append, name)
+            return resources
+
+        stack.enter_context(
+            patch.object(windows, "pe_inspector", side_effect=lambda **_: helper("PE"))
+        )
+        stack.enter_context(
+            patch.object(windows, "_cargo_receipt", side_effect=lambda *_, **__: helper("Cargo"))
+        )
+        products = {}
+        for kind in ("recognition", "rendering"):
+            ffi = self.root / "crates" / kind
+            fixture = ffi / "tests/c/abi.c"
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text(f"{kind} C fixture")
+            rust = ffi / "lib.rs"
+            rust.write_text(f"{kind} Rust source")
+            extra_source = self.root / f"{kind}.toml"
+            extra_source.write_text(f"{kind} extra source")
+            header = ffi / "include" / f"{kind}.h"
+            header.parent.mkdir()
+            header.write_text(f"{kind} generated header")
+            native = SimpleNamespace(
+                root=self.root,
+                ffi=ffi,
+                package=kind + "-ffi",
+                compiler=self.native.compiler,
+                library=kind,
+                symbol_prefix=kind + "_",
+                abi_headers=lambda *, windows, header=header: [header],
+                build_sources=lambda rust=rust, header=header: artifacts.hashes(
+                    [rust, header], self.root
+                ),
+                dependency_provenance=lambda *_args, **_options: {},
+            )
+            acceptance = windows_delivery.X64Acceptance(
+                product=kind,
+                c_fixture=fixture.relative_to(self.root).as_posix(),
+                source_inputs=lambda native=native, extra_source=extra_source: (
+                    native.build_sources() | artifacts.hashes([extra_source], self.root)
+                ),
+                receipt_name=f"{kind}.json",
+            )
+            contract = windows.PEContract(
+                {"exports": [kind + "_abi_version"]}, {kind + "_abi_version": 1}
+            )
+            products[kind] = SimpleNamespace(
+                acceptance=acceptance,
+                built=self.output / "windows" / kind / windows_delivery.RID,
+                fixture=fixture,
+                header=header,
+                rust=rust,
+                extra_source=extra_source,
+                native=native,
+                contract=contract,
+            )
+
+        def build(native, *_args, source_inputs, receipt_tool, **_options):
+            product = products[native.library]
+            built = product.built
+            built.mkdir(parents=True)
+            (built / f"{native.library}.dll").write_text(f"{native.library} DLL")
+            (built / f"{native.library}.dll.lib").write_text(f"{native.library} import lib")
+            receipt = self.native_receipt | {
+                "inputs": source_inputs(),
+                "outputs": artifacts.hashes(artifacts.files(built), built),
+                "abiVersions": product.contract.abi_versions,
+                "inspection": product.contract.inspection,
+                "exports": product.contract.inspection["exports"],
+                "toolInputs": inputs,
+            }
+            artifacts.write_json(built / "native-build.json", receipt)
+            return nullcontext((built, receipt_tool, product.contract))
+
+        self.product.side_effect = lambda _root, kind: products[kind].native
+        self.windows["_built_artifact"].side_effect = build
+        return products, opened, closed
+
+    def test_accepts_distinct_products_after_one_shared_setup(self):
+        products, opened, closed = self.batch_fixture()
+        original_headers = {
+            product.header: product.header.read_text() for product in products.values()
+        }
+
+        def generate(_root, *, env):
+            for header, text in original_headers.items():
+                header.write_text(f"{text} after generation")
+
+        self.headers.side_effect = generate
+
+        def compile_c(source, *, include_dirs, libraries, cwd, **_options):
+            product = next(product for product in products.values() if product.fixture == source)
+            self.assertEqual(
+                (include_dirs[0] / product.header.name).read_text(), product.header.read_text()
+            )
+            self.assertEqual(libraries[0].read_text(), f"{product.native.library} import lib")
+            self.assertTrue(cwd.is_dir())
+
+        self.compile_c.side_effect = compile_c
+        host = windows_delivery.accept_x64_batch(
+            self.root, [product.acceptance for product in products.values()], environment=self.env
+        )
+
+        self.assertEqual(host, "arm64")
+        self.headers.assert_called_once_with(self.root, env=self.env)
+        self.windows["native_msvc_environment"].assert_called_once()
+        self.assertEqual(opened, ["PE", "Cargo"])
+        self.assertEqual(closed, ["Cargo", "PE"])
+        self.assertEqual(
+            [call.args[0][1] for call in self.command.call_args_list if call.args[0][0] == "cargo"],
+            ["fetch", "clippy", "test"],
+        )
+        candidates = [call.kwargs["cwd"] for call in self.compile_c.call_args_list]
+        self.assertEqual(len(set(candidates)), 2)
+        self.assertFalse(any(path.exists() for path in candidates))
+        build_calls = self.windows["_built_artifact"].call_args_list
+        first, second = [call.kwargs for call in build_calls]
+        self.assertIs(first["receipt_tool"], second["receipt_tool"])
+        self.assertIsNot(first["archive_index"], second["archive_index"])
+        for kind, product in products.items():
+            evidence = json.loads((self.evidence / f"{kind}.json").read_text())
+            export = self.evidence / "sdk-windows" / kind / windows_delivery.RID
+            self.assertEqual(evidence["exports"], product.contract.inspection["exports"])
+            self.assertEqual(
+                evidence["nativeBuildSha256"], artifacts.file_sha256(export / "native-build.json")
+            )
+            self.assertEqual(evidence["dllSha256"], artifacts.file_sha256(export / f"{kind}.dll"))
+            self.assertEqual(self.support.return_value, evidence["supportInputs"])
+
+    def test_batch_rejects_mutated_inputs_for_a_later_product(self):
+        products, opened, closed = self.batch_fixture()
+        first, second = products.values()
+        for name in ("fixture", "rust", "extra_source", "header"):
+            with self.subTest(name=name):
+                target = getattr(second, name)
+                original = target.read_bytes()
+
+                def mutate(_candidate, _run):
+                    target.write_bytes(b"fixture mutated a later product")
+                    return {}
+
+                with self.assertRaisesRegex(ValueError, "SDK product inputs changed"):
+                    windows_delivery.accept_x64_batch(
+                        self.root,
+                        [replace(first.acceptance, sdk_fixture=mutate), second.acceptance],
+                    )
+                self.windows["_built_artifact"].assert_called_once()
+                self.assertEqual(opened, ["PE", "Cargo"])
+                self.assertEqual(closed, ["Cargo", "PE"])
+                self.assertFalse(self.evidence.exists())
+                self.assertFalse(self.compile_c.call_args.kwargs["cwd"].exists())
+                self.assertFalse(second.built.exists())
+                target.write_bytes(original)
+                shutil.rmtree(first.built)
+                self.windows["_built_artifact"].reset_mock()
+                opened.clear()
+                closed.clear()
+
+    def test_batch_checks_each_product_minimum_windows_build_before_setup(self):
+        acceptances = [
+            windows_delivery.X64Acceptance(product="recognition", c_fixture=self.c_fixture.name),
+            windows_delivery.X64Acceptance(
+                product="rendering", c_fixture=self.c_fixture.name, minimum_windows_build=26100
+            ),
+        ]
+        with (
+            patch.object(windows_delivery.sys, "platform", "win32"),
+            patch.object(
+                windows_delivery.sys,
+                "getwindowsversion",
+                create=True,
+                return_value=SimpleNamespace(build=22621),
+            ),
+            self.assertRaisesRegex(ValueError, "Windows build 26100"),
+        ):
+            windows_delivery.accept_x64_batch(self.root, acceptances)
+        self.windows["native_msvc_environment"].assert_not_called()
 
     def test_build_only_skips_the_runtime_gate_and_evidence(self):
         del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]
