@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -250,13 +251,22 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.public_header = ffi / "include" / "windows" / "fixture.h"
         self.public_header.parent.mkdir(parents=True)
         self.public_header.write_bytes(b"accepted nested header")
+        versions = {"fixture_abi_version": 1}
         self.native_receipt = {
+            "schema": 2,
+            "target": windows_delivery.TARGET,
+            "compiler": "rustc 1.99.1 fixture",
+            "toolInputs": {},
             "toolchain": {
                 "backend": "msvc",
                 "host": "aarch64-pc-windows-msvc",
                 "target": windows_delivery.TARGET,
             },
             "exports": ["fixture_abi_version"],
+            "inspection": {"exports": ["fixture_abi_version"]},
+            "abiProbeArchitecture": "x64",
+            "abiVersions": versions,
+            "dependencies": {},
             "outputs": artifacts.hashes((self.dll, self.imports), self.built),
             "inputs": artifacts.hashes([self.public_header], self.root),
         }
@@ -265,14 +275,19 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.windows = stack.enter_context(
             patch.multiple(
                 windows_delivery.windows,
-                verify_artifact=DEFAULT,
                 native_msvc_environment=DEFAULT,
                 host_architecture=DEFAULT,
                 _built_artifact=DEFAULT,
                 require_pe_machine=DEFAULT,
+                tool_inputs=DEFAULT,
+                verify_units=DEFAULT,
             )
         )
-        self.windows["verify_artifact"].return_value = self.built, self.native_receipt
+        verify_artifact = windows_delivery.windows._verify_artifact
+        self.verify_artifact = stack.enter_context(
+            patch.object(windows_delivery.windows, "_verify_artifact", wraps=verify_artifact)
+        )
+        self.windows["tool_inputs"].return_value = {}
         self.windows["native_msvc_environment"].return_value = self.env, self.tools
         self.windows["host_architecture"].return_value = "arm64"
         self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: nullcontext(
@@ -280,9 +295,14 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
         self.native = SimpleNamespace(
             library="fixture",
+            compiler="1.99.1",
+            package="fixture-ffi",
             ffi=ffi,
             root=self.root,
             abi_headers=lambda *, windows: [self.public_header],
+            abi_versions=lambda *, windows: versions,
+            build_sources=lambda: self.native_receipt["inputs"],
+            dependency_provenance=lambda *_args, **_options: {},
         )
         self.product = stack.enter_context(
             patch.object(windows_delivery, "ffi_product", return_value=self.native)
@@ -413,7 +433,13 @@ class WindowsAcceptanceTests(unittest.TestCase):
         indices = []
         for product in ("recognition", "rendering"):
             with self.subTest(product=product):
-                self.windows["verify_artifact"].reset_mock()
+                self.verify_artifact.reset_mock()
+                output_root = self.output / "windows" / product
+                built = output_root / windows_delivery.RID
+                shutil.copytree(self.built, built)
+                self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: nullcontext(
+                    (built, sentinel.receipt_tool)
+                )
                 receipt_name = f"fixture-{product}-windows.json"
                 self.accept(
                     product=product,
@@ -429,7 +455,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 self.assertIsInstance(index, RegistryArchiveIndex)
                 indices.append(index)
                 options = {
-                    "output_root": self.root / ".native-build/windows" / product,
+                    "output_root": output_root,
                     "source_inputs": source_inputs,
                     "archive_index": index,
                 }
@@ -447,7 +473,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                     ),
                 )
                 self.assertEqual(
-                    self.windows["verify_artifact"].call_args_list,
+                    self.verify_artifact.call_args_list,
                     [
                         call(
                             self.native,
@@ -462,6 +488,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                             "x64",
                             environment=self.env,
                             receipt_tool=sentinel.receipt_tool,
+                            expected_receipt_sha256=artifacts.file_sha256(self.native_record),
                             **options,
                         ),
                     ],
@@ -475,7 +502,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]
         self.assertEqual(self.accept(c_fixture=None, build_only=True), "arm64")
         self.windows["_built_artifact"].assert_called_once()
-        self.windows["verify_artifact"].assert_not_called()
+        self.verify_artifact.assert_not_called()
         self.compile_c.assert_not_called()
         self.command.assert_called_once()
         self.assertFalse(self.evidence.exists())
@@ -638,6 +665,19 @@ class WindowsAcceptanceTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Windows native build changed"):
             self.accept(sdk_fixture=change_receipt)
+        self.assertFalse(self.evidence.exists())
+
+    def test_rejects_raw_receipt_mutation_during_final_cargo_verification(self):
+        verify_units = self.windows["verify_units"]
+
+        def change_receipt(*_args, **_options):
+            if verify_units.call_count == 2:
+                with self.native_record.open("ab") as output:
+                    output.write(b"\n")
+
+        verify_units.side_effect = change_receipt
+        with self.assertRaisesRegex(ValueError, "Windows native build changed"):
+            self.accept(receipt_name="fixture-windows.json")
         self.assertFalse(self.evidence.exists())
 
     def test_rechecks_source_and_c_input_after_sdk_fixture(self):

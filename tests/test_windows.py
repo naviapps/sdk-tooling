@@ -755,7 +755,7 @@ class WindowsPublicationTests(unittest.TestCase):
             patch.object(windows_delivery, "support_inputs", return_value={}),
             patch.object(windows_delivery, "ffi_product", return_value=builder),
             patch.object(windows_delivery.c_headers, "prepare_generated"),
-            patch.object(windows_delivery, "run_c_fixtures"),
+            patch.object(windows_delivery, "_run_c_fixtures"),
         ):
             self.assertEqual(accept(), "arm64")
             executable = events[0][0]

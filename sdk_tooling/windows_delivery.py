@@ -118,7 +118,7 @@ def _stage_c_headers(native, built, candidate, inputs):
     return staged
 
 
-def run_c_fixtures(
+def _run_c_fixtures(
     dll,
     fixtures,
     *,
@@ -130,12 +130,12 @@ def run_c_fixtures(
     flags=(),
     arguments=None,
 ):
-    """Run x64 C callers beside the receipted DLL, checking staged inputs before and after runs."""
+    """Check inputs before each x64 C caller. The caller checks the final result."""
     candidate = dll.parent
     import_library = dll.with_suffix(".dll.lib")
-    verify_inputs()
     separate_work = len(fixtures) > 1 or arguments is not None
     for index, fixture in enumerate(fixtures, start=1):
+        verify_inputs()
         work = candidate
         if separate_work:
             work = candidate / f"c-{index}"
@@ -156,7 +156,6 @@ def run_c_fixtures(
         windows.require_pe_machine(executable, "x64")
         argv = arguments(fixture, work) if arguments is not None else ()
         subprocess.run((executable, *argv), cwd=work, env=env, check=True)
-        verify_inputs()
 
 
 def accept_manifest(root, *, env):
@@ -306,7 +305,7 @@ def accept_x64(
             artifacts.build_lock(output_dir),
             temporary_workspace(output_dir, prefix="windows-x64-") as candidate,
         ):
-            verified, native_receipt = windows.verify_artifact(
+            verified, native_receipt, native_receipt_digest = windows._verify_artifact(
                 native,
                 "x64",
                 environment=env,
@@ -323,10 +322,9 @@ def accept_x64(
             outputs = native_receipt["outputs"]
             staged = {path.name: outputs[path.name] for path in (dll, import_library)}
             staged.update(_stage_c_headers(native, built, candidate, native_receipt["inputs"]))
-            native_receipt_digest = artifacts.file_sha256(built / "native-build.json")
             inventory = outputs | {"native-build.json": native_receipt_digest}
 
-            def verify_inputs():
+            def verify_source_and_staging():
                 if (
                     source_identity() != (source_commit, fingerprint)
                     or support_inputs(root) != support
@@ -341,10 +339,13 @@ def accept_x64(
                     != staged
                 ):
                     raise ValueError("Staged Windows files changed during acceptance")
+
+            def verify_inputs():
+                verify_source_and_staging()
                 if artifacts.hashes(artifacts.files(built), built) != inventory:
                     raise ValueError("The Windows native build changed during acceptance")
 
-            run_c_fixtures(
+            _run_c_fixtures(
                 dll,
                 fixture_inputs,
                 include_dir=include_dir,
@@ -357,16 +358,19 @@ def accept_x64(
             )
             extras = {}
             if sdk_fixture is not None:
-                extras = sdk_fixture(candidate, run)
                 verify_inputs()
-            # Comparing the verified receipt and its output hashes binds the result
-            # to the installed DLL inspected before the fixtures.
-            if windows.verify_artifact(
-                native, "x64", environment=env, receipt_tool=receipt_tool, **artifact_options
-            ) != (
-                built,
-                native_receipt,
-            ):
+                extras = sdk_fixture(candidate, run)
+            verify_source_and_staging()
+            # Bind the final inventory to the raw receipt verified before the fixtures.
+            final_build, _, _ = windows._verify_artifact(
+                native,
+                "x64",
+                environment=env,
+                receipt_tool=receipt_tool,
+                expected_receipt_sha256=native_receipt_digest,
+                **artifact_options,
+            )
+            if final_build != built:
                 raise ValueError("The Windows native build changed during acceptance")
 
             if receipt_name is not None:

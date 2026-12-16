@@ -1,5 +1,6 @@
 """Native Windows compiler environment and DLL contract verification; no VM effects."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -215,13 +216,10 @@ def verify_artifact(
     Reusing an archive index still verifies the current registry and source bytes.
     This never executes a DLL or claims runtime acceptance.
     """
-    destination, _ = _output(builder, architecture, output_root)
-    receipt = json.loads((destination / "native-build.json").read_text())
-    _verify_receipt(
+    destination, receipt, _ = _verify_artifact(
         builder,
-        destination,
         architecture,
-        receipt,
+        output_root=output_root,
         receipt_tool=receipt_tool,
         source_inputs=source_inputs,
         inspect=inspect,
@@ -229,6 +227,26 @@ def verify_artifact(
         archive_index=archive_index,
     )
     return destination, receipt
+
+
+def _verify_artifact(
+    builder, architecture, *, output_root, expected_receipt_sha256=None, **receipt_options
+):
+    destination, _ = _output(builder, architecture, output_root)
+    receipt_bytes = (destination / "native-build.json").read_bytes()
+    receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
+    if expected_receipt_sha256 is not None and receipt_sha256 != expected_receipt_sha256:
+        raise ValueError("The Windows native build changed during acceptance")
+    receipt = json.loads(receipt_bytes.decode("utf-8"))
+    _verify_receipt(
+        builder,
+        destination,
+        architecture,
+        receipt,
+        expected_receipt_sha256=expected_receipt_sha256,
+        **receipt_options,
+    )
+    return destination, receipt, receipt_sha256
 
 
 def _verify_receipt(
@@ -243,6 +261,7 @@ def _verify_receipt(
     environment=None,
     archive_index=None,
     registry_inputs=None,
+    expected_receipt_sha256=None,
 ):
     target = MSVC_TARGETS[architecture]
     receipt_path = destination / "native-build.json"
@@ -269,9 +288,20 @@ def _verify_receipt(
             builder.library,
             receipt_tool=tool,
         )
-    outputs = hashes([p for p in files(destination) if p != receipt_path], destination)
-    if receipt.get("outputs") != outputs:
-        raise ValueError("Windows native artifact differs from its receipt")
+    paths = files(destination)
+    if expected_receipt_sha256 is None:
+        paths = [path for path in paths if path != receipt_path]
+    outputs = hashes(paths, destination)
+    receipt_matches = (
+        expected_receipt_sha256 is None
+        or outputs.pop(receipt_path.name, None) == expected_receipt_sha256
+    )
+    if not receipt_matches or receipt.get("outputs") != outputs:
+        raise ValueError(
+            "Windows native artifact differs from its receipt"
+            if expected_receipt_sha256 is None
+            else "The Windows native build changed during acceptance"
+        )
     versions = receipt.get("abiVersions")
     if (
         not isinstance(versions, dict)
