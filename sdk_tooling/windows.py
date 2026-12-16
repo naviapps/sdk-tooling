@@ -242,6 +242,7 @@ def _verify_receipt(
     inspect=None,
     environment=None,
     archive_index=None,
+    registry_inputs=None,
 ):
     target = MSVC_TARGETS[architecture]
     receipt_path = destination / "native-build.json"
@@ -283,6 +284,8 @@ def _verify_receipt(
         raise ValueError("Windows native inspection differs from its receipt")
     if environment is not None:
         options = {"archive_index": archive_index} if archive_index is not None else {}
+        if registry_inputs is not None:
+            options["registry_inputs"] = registry_inputs
         if receipt.get("dependencies") != builder.dependency_provenance(
             environment, targets=[target], **options
         ):
@@ -588,7 +591,6 @@ def _built_artifact(
                 receipt_bytes = receipt_path.read_bytes()
                 if json.loads(receipt_bytes) != receipt:
                     raise ValueError("Staged Windows native receipt changed")
-                registry_inputs.reverify()
 
                 def verify_publication():
                     installed_receipt = destination / receipt_path.name
@@ -603,8 +605,10 @@ def _built_artifact(
                         receipt_tool=receipt_tool,
                         source_inputs=inputs_for,
                         environment=env,
-                        archive_index=archive_index,
+                        registry_inputs=registry_inputs,
                     )
+                    # Cover both dependency and notice inputs after checking the installed graph.
+                    registry_inputs.reverify()
                     if (
                         tuple(_native_file_identity(destination / p.name) for p in images)
                         != identities

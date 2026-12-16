@@ -909,7 +909,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 )
                 self.assertIs(built.kwargs["archive_index"], index)
                 self.assertIsNotNone(staged.kwargs["registry_inputs"])
-                self.assertIs(installed.kwargs["archive_index"], index)
+                self.assertIs(installed.kwargs["registry_inputs"], staged.kwargs["registry_inputs"])
                 self.assertEqual(
                     (result / "ThirdParty/notice.txt").read_bytes(), b"original\r\nnotice"
                 )
@@ -981,10 +981,17 @@ class WindowsPublicationTests(unittest.TestCase):
             for changed, diagnostic in (
                 ("fixture.dll", "changed identity"),
                 ("native-build.json", "receipt changed"),
+                ("registry", "Registry source differs"),
             ):
 
                 def publish_changed(stage, destination, verify):
                     def verify_changed():
+                        if changed == "registry":
+                            with patch.object(
+                                RegistryInputs, "reverify", side_effect=ValueError(diagnostic)
+                            ):
+                                verify()
+                            return
                         path = destination / changed
                         if changed == "native-build.json":
                             with path.open("ab") as receipt:
