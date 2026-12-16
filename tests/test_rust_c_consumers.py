@@ -1068,12 +1068,17 @@ class InstalledConsumersTests(unittest.TestCase):
         }
         (root / c_receipt).write_text(json.dumps(receipt), encoding="utf-8")
 
+    @staticmethod
+    def verify_c_receipt(record, *, capture_outputs, **_):
+        if capture_outputs() != record["outputs"]:
+            raise ValueError("Native artifact differs from its receipt")
+
     def c_product(self, root, c_receipt=C_RECEIPT):
         product = SimpleNamespace(
             artifact=root / FRAMEWORK.parent.parent,
             module=FRAMEWORK.stem,
             receipt=root / c_receipt,
-            _verify_receipt=Mock(),
+            _verify_receipt=Mock(side_effect=self.verify_c_receipt),
             _input_snapshot=Mock(
                 side_effect=lambda *, receipt: (hashes(files(root / "ThirdParty"), root), [])
             ),
@@ -1085,9 +1090,10 @@ class InstalledConsumersTests(unittest.TestCase):
         return product, prepare
 
     def stage_c(self, root, name):
-        return c_framework._stage_c(
-            root, self.directory(name), FRAMEWORK, json.loads((root / C_RECEIPT).read_bytes())
-        )
+        self.c_product(root)
+        return c_framework._stage_generated_c(
+            root, self.directory(name), FRAMEWORK, root / C_RECEIPT, Mock()
+        )[:3]
 
     @staticmethod
     def depfile(client, *headers):
@@ -1105,6 +1111,12 @@ class InstalledConsumersTests(unittest.TestCase):
         self.commit(root)
         task = self.directory("consumer's work #1 $HOME")
         calls = []
+        hashed_binaries = []
+
+        def inventory(paths, base):
+            paths = list(paths)
+            hashed_binaries.extend(path for path in paths if path.name == FRAMEWORK.stem)
+            return hashes(paths, base)
 
         def fake_clang(command, *, cwd, env):
             calls.append(command)
@@ -1122,11 +1134,15 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.assertEqual(list(Path(command[1]).iterdir()), [])
             return SimpleNamespace(stdout="fixture passed")
 
-        with patch.dict(
-            os.environ, {"GITHUB_TOKEN": "fixture", "CPATH": str(root), "RUSTFLAGS": "fixture"}
+        with (
+            patch.dict(
+                os.environ, {"GITHUB_TOKEN": "fixture", "CPATH": str(root), "RUSTFLAGS": "fixture"}
+            ),
+            patch.object(c_framework, "hashes", side_effect=inventory),
         ):
             evidence = c_framework._run_c(root, task, FRAMEWORK, HEADER, None, fake_clang)
         self.assertEqual(len(calls), 2)
+        self.assertEqual(hashed_binaries, [task / "install" / FRAMEWORK.name / FRAMEWORK.stem] * 2)
         self.assertIn("ThirdParty/upstream/NOTICE", evidence["installedFiles"])
         self.assertEqual(evidence["runtimeOutput"], "fixture passed")
 
@@ -1173,10 +1189,14 @@ class InstalledConsumersTests(unittest.TestCase):
             [call(root, "--literal-pathspecs", "ls-files", "-z", "--", fixture)] * 2,
         )
         first_verification, second_verification = product._verify_receipt.call_args_list
-        self.assertEqual(first_verification, second_verification)
-        self.assertEqual(first_verification.args, (json.loads((root / receipt).read_bytes()),))
-        self.assertTrue(first_verification.kwargs["inspect_native"])
-        self.assertTrue(callable(first_verification.kwargs["receipt_session"]))
+        for verification in (first_verification, second_verification):
+            self.assertEqual(verification.args, (json.loads((root / receipt).read_bytes()),))
+            self.assertTrue(verification.kwargs["inspect_native"])
+            self.assertTrue(callable(verification.kwargs["capture_outputs"]))
+        self.assertIs(
+            first_verification.kwargs["receipt_session"],
+            second_verification.kwargs["receipt_session"],
+        )
         headers = set()
         for destination in (report, second_report):
             evidence = json.loads(destination.read_bytes())
@@ -1241,7 +1261,7 @@ class InstalledConsumersTests(unittest.TestCase):
     def test_c_uses_only_the_declared_and_verified_generated_framework(self):
         root = self.c_sdk(self.repository())
         product, prepare = self.c_product(root)
-        product._verify_receipt.side_effect = [ValueError("stale native inputs"), None]
+        product._verify_receipt.side_effect = ValueError("stale native inputs")
         self.commit(root)
         task = self.directory("generated consumer")
 
@@ -1253,6 +1273,7 @@ class InstalledConsumersTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale native inputs"):
             c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
         self.assertFalse((task / "install").exists())
+        product._verify_receipt.side_effect = self.verify_c_receipt
         evidence = c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
         prepare.assert_called_with(root, product="fixture", verify=True)
         self.assertEqual(product._verify_receipt.call_count, 2)
@@ -1339,7 +1360,7 @@ class InstalledConsumersTests(unittest.TestCase):
             self.stage_c(root, "stale-work")
         binary.write_bytes(b"accepted native bytes")
         (root / FRAMEWORK / "unrecorded").write_text("unrecorded", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "accepted output inventory"):
+        with self.assertRaisesRegex(ValueError, "differs from its receipt"):
             self.stage_c(root, "extra-work")
 
     def test_c_checks_outputs_outside_the_selected_framework(self):
@@ -1352,8 +1373,12 @@ class InstalledConsumersTests(unittest.TestCase):
         receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
         self.stage_c(root, "verified")
         path.write_bytes(b"changed XCFramework inventory")
-        with self.assertRaisesRegex(ValueError, "differ from their receipt"):
+        with self.assertRaisesRegex(ValueError, "differs from its receipt"):
             self.stage_c(root, "stale")
+        path.write_bytes(b"retained XCFramework inventory")
+        path.with_name("unrecorded").write_bytes(b"extra outside the selected framework")
+        with self.assertRaisesRegex(ValueError, "differs from its receipt"):
+            self.stage_c(root, "extra")
 
     def test_c_rejects_aliased_paths_in_the_receipt(self):
         root = self.c_sdk()
@@ -1362,7 +1387,7 @@ class InstalledConsumersTests(unittest.TestCase):
         library = (FRAMEWORK / "CFixture").as_posix()
         receipt["outputs"][library.replace("/", "//", 1)] = receipt["outputs"].pop(library)
         receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "canonical output paths"):
+        with self.assertRaisesRegex(ValueError, "differs from its receipt"):
             self.stage_c(root, "aliased")
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")
@@ -1401,7 +1426,7 @@ class InstalledConsumersTests(unittest.TestCase):
         )
         (framework / "escape").symlink_to(root / "ThirdParty/upstream/NOTICE")
         self.receipt(root)
-        with self.assertRaisesRegex(ValueError, "symlink escapes"):
+        with self.assertRaisesRegex(ValueError, "link escapes"):
             self.stage_c(root, "escaped")
 
     def test_default_gate_does_not_invoke_mac_framework_on_windows(self):

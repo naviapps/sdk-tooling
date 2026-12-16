@@ -331,7 +331,9 @@ class NativeInputsTests(unittest.TestCase):
     def test_installed_c_accepts_the_same_manifest_inputs_as_the_producer(self):
         self.builder = xcframework.xcframework(self.root)
         self.accept([])
-        self.stage_installed_c()
+        with patch.object(macos_framework, "framework_inventory") as inventory:
+            self.stage_installed_c()
+        inventory.assert_not_called()
         manifest = self.write(
             "sdk-tooling.toml", "[checks]\ncommands = []\n" + NATIVE_SPECIFICATION
         )
@@ -347,9 +349,11 @@ class NativeInputsTests(unittest.TestCase):
         self.builder = xcframework.xcframework(self.root)
         outer = self.write(self.builder.artifact / "Info.plist", "retained XCFramework inventory")
         accepted = self.accept([])
+        inner = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework/CFixture"
         for path, changed, message in (
             (self.production[0], b"late source edit", "input bytes differ"),
-            (outer, b"late inventory edit", "output bytes differ"),
+            (outer, b"late inventory edit", "framework changed while staging"),
+            (inner, b"late framework edit", "framework changed while staging"),
             (
                 self.builder.receipt,
                 json.dumps(accepted | {"compiler": "rustc 1.99.1 replaced"}).encode(),
@@ -367,6 +371,37 @@ class NativeInputsTests(unittest.TestCase):
                         self.stage_installed_c(change_during_probe=change)
                 finally:
                     path.write_bytes(original)
+
+    def test_installed_c_rejects_replaced_files_even_when_their_bytes_match(self):
+        self.builder = xcframework.xcframework(self.root)
+        outer = self.write(self.builder.artifact / "Info.plist", "retained XCFramework inventory")
+        self.accept([])
+        replacement = self.write("replacement", outer.read_text())
+
+        with self.assertRaisesRegex(ValueError, "framework changed while staging"):
+            self.stage_installed_c(
+                change_during_probe=lambda *_a, **_kw: replacement.replace(outer)
+            )
+
+    def test_installed_c_checks_copied_bytes_before_running_the_native_probe(self):
+        self.builder = xcframework.xcframework(self.root)
+        self.accept([])
+        framework = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework"
+        copytree = c_framework.shutil.copytree
+
+        def change_copy(source, destination, *args, **options):
+            result = copytree(source, destination, *args, **options)
+            if source == framework:
+                (destination / "CFixture").write_bytes(b"changed staged copy")
+            return result
+
+        probe = Mock()
+        with (
+            patch.object(c_framework.shutil, "copytree", side_effect=change_copy),
+            self.assertRaisesRegex(ValueError, "Native artifact differs from its receipt"),
+        ):
+            self.stage_installed_c(change_during_probe=probe)
+        probe.assert_not_called()
 
     def test_framework_verifier_passes_the_receipted_native_contract_once(self):
         receipt = self.accept([])

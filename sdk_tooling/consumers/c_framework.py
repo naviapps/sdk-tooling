@@ -4,6 +4,7 @@ import json
 import plistlib
 import re
 import shutil
+import stat
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from ..c_headers import prepare_generated
 from ..rust_tools import C_HEADER_SOURCE
 from ..xcframework import (
     MACHO_INSPECTOR,
+    _framework_placement,
     framework_inspector,
     framework_receipt_sessions,
     xcframeworks,
@@ -59,49 +61,18 @@ def _stage_c(root, work, framework, record):
     minimum_macos = configuration.get("minimumMacOS") if isinstance(configuration, dict) else None
     if not isinstance(minimum_macos, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", minimum_macos):
         raise ValueError("The native receipt must declare a minimum macOS version")
-    source_framework = root / framework
-    if source_framework.resolve(strict=True) != root.resolve() / framework:
-        raise ValueError("The selected C framework must stay inside its declared SDK path")
-    framework_outputs, other_outputs = {}, {}
-    for name, digest in record["outputs"].items():
-        path = _relative(name)
-        if path.as_posix() != name:
-            raise ValueError("The native receipt must use canonical output paths")
-        if path.is_relative_to(framework):
-            installed_name = Path(framework.name) / path.relative_to(framework)
-            framework_outputs[installed_name.as_posix()] = digest
-        else:
-            other_outputs[name] = digest
-    if (
-        not framework_outputs
-        or hashes([root / name for name in other_outputs], root) != other_outputs
-    ):
-        raise ValueError("The accepted native output bytes differ from their receipt")
     install = work / "install"
     install.mkdir()
-    shutil.copytree(source_framework, install / framework.name, symlinks=True)
-    third_party = root / "ThirdParty"
-    if third_party.exists() or third_party.is_symlink():
-        shutil.copytree(third_party, install / third_party.name, symlinks=True)
-    if (root / "LICENSE").is_file():
-        shutil.copy2(root / "LICENSE", install / "LICENSE", follow_symlinks=False)
-    if escaping_symlink(install) is not None:
-        raise ValueError("An installed C payload symlink escapes its copied tree")
-    installed = hashes(files(install), install)
-    if {
-        name: digest
-        for name, digest in installed.items()
-        if Path(name).is_relative_to(framework.name)
-    } != framework_outputs:
-        raise ValueError(
-            "The copied framework differs from the accepted output inventory in its receipt"
-        )
-    info = plistlib.loads((install / framework.name / "Resources/Info.plist").read_bytes())
+    copied = install / framework.name
+    shutil.copytree(root / framework, copied, symlinks=True)
+    placement = _framework_placement(copied)
+    installed = hashes(files(copied), install)
+    info = plistlib.loads((copied / "Resources/Info.plist").read_bytes())
     if info.get("MinimumOSVersion") != minimum_macos:
         raise ValueError(
             "The copied framework and its receipt declare different minimum macOS versions"
         )
-    return install, installed, minimum_macos
+    return install, installed, minimum_macos, placement
 
 
 def _stage_generated_c(root, work, framework, receipt, inspector, receipt_session=None):
@@ -117,11 +88,44 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
             prepare_generated(root, product=name, verify=True)
             raw = receipt.read_bytes()
             record = json.loads(raw.decode("utf-8"))
+            placement = _framework_placement(product.artifact)
+            staged = None
+
+            def require_unchanged_framework():
+                if _framework_placement(product.artifact) != placement:
+                    raise ValueError("The native framework changed while staging the C consumer")
+
+            def capture_outputs():
+                nonlocal staged
+                staged = _stage_c(root, work, framework, record)
+                _, installed, _, _ = staged
+                # Verify the copied framework bytes and the rest of the producer inventory
+                # together, before the native probe loads the original library.
+                members = {
+                    product.artifact.parent / relative
+                    for relative, (_, _, mode, _) in placement.items()
+                    if not stat.S_ISDIR(mode)
+                }
+                copied = {
+                    (framework.parent / relative).as_posix(): digest
+                    for relative, digest in installed.items()
+                }
+                if copied.keys() != {
+                    path.relative_to(root).as_posix()
+                    for path in members
+                    if path.is_relative_to(bundle)
+                }:
+                    raise ValueError("The copied framework differs from the source inventory")
+                other = hashes((path for path in members if not path.is_relative_to(bundle)), root)
+                require_unchanged_framework()
+                return copied | other
+
             product._verify_receipt(
                 record,
                 inspect_native=True,
                 inspector=inspector,
                 receipt_session=receipt_session,
+                capture_outputs=capture_outputs,
             )
             # Native inspection runs an ABI probe. Recheck producer inputs afterward.
             if (
@@ -129,7 +133,23 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
                 record.get("buildScriptInputDirectories"),
             ) != product._input_snapshot(receipt=record):
                 raise ValueError("The accepted native input bytes differ from their receipt")
-            staged = _stage_c(root, work, framework, record)
+            install, installed, minimum_macos, installed_placement = staged
+            notices = []
+            third_party = root / "ThirdParty"
+            if third_party.exists() or third_party.is_symlink():
+                installed_notices = install / third_party.name
+                shutil.copytree(third_party, installed_notices, symlinks=True)
+                notices.extend(files(installed_notices))
+            if (root / "LICENSE").is_file():
+                license_path = install / "LICENSE"
+                shutil.copy2(root / "LICENSE", license_path, follow_symlinks=False)
+                notices.append(license_path)
+            if escaping_symlink(install) is not None:
+                raise ValueError("An installed C payload symlink escapes its copied tree")
+            installed.update(hashes(notices, install))
+            require_unchanged_framework()
+            if _framework_placement(install / framework.name) != installed_placement:
+                raise ValueError("The installed C payload changed before compilation")
             if (
                 receipt.resolve(strict=True) != receipt
                 or not receipt.is_file()
@@ -137,7 +157,9 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
             ):
                 raise ValueError("The C receipt changed while staging the installed framework")
             return (
-                *staged,
+                install,
+                installed,
+                minimum_macos,
                 record["toolInputs"][MACHO_INSPECTOR.as_posix()],
                 record["toolInputs"][C_HEADER_SOURCE.as_posix()],
             )
