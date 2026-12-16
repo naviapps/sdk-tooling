@@ -95,7 +95,7 @@ class NativeInputsTests(unittest.TestCase):
     def write(self, relative, value):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(value)
+        path.write_text(value, newline="\n")
         return path
 
     def package(self, relative, script=None):

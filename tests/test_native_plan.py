@@ -31,6 +31,7 @@ class NativePlanTests(unittest.TestCase):
             (ffi / "module.modulemap").write_text(
                 f'framework module C{name} {{\n  umbrella header "{name}.h"\n  export *\n}}\n',
                 encoding="utf-8",
+                newline="\n",
             )
 
     def write_specs(self, receipt):
@@ -209,8 +210,9 @@ receipt = "{receipt}"
             original.replace("Cbeta", "CNew"),
             original.replace('"beta.h"', '"old.h"'),
             original.replace("  export *", '  header "extra.h"\n  export *'),
+            original.replace("\n", "\r\n"),
         ):
             with self.subTest(stale=stale):
-                module_map.write_text(stale)
+                module_map.write_text(stale, newline="\n")
                 with self.assertRaisesRegex(ValueError, "generated XCFramework module map differs"):
                     xcframework(self.root, "beta").inputs([], build_script_roots=[])
