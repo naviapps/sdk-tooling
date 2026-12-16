@@ -30,6 +30,7 @@ class MacOSSourceCheckout:
         if not isinstance(compiler, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", compiler):
             raise ValueError(f"Pin the exact Rust release in {toolchain}")
 
+        self.tooling_revision = revision
         self._compiler = compiler
         self._path = environment.get("PATH", os.defpath)
         self._offline = environment.get("CARGO_NET_OFFLINE", "").lower() == "true"
@@ -101,6 +102,15 @@ class MacOSSourceCheckout:
         if not self._select_compiler(check=check):
             return False
         return self._run(*_PRODUCER, "--verify", check=check).returncode == 0
+
+    def selected_environment(self):
+        """Inspect the installed producer toolchain without changing preparation state."""
+        environment = self._environment.copy()
+        try:
+            if self._select_compiler(check=False):
+                return self._environment.copy()
+        finally:
+            self._environment = environment
 
     def ensure(self, *, available):
         """Verify or build in one offline invocation; skip online setup for verified outputs."""

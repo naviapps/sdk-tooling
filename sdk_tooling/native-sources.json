@@ -4,6 +4,8 @@
   "cargo-build": "sdk_tooling/cargo_build.py",
   "cargo-build-receipt": "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
   "git-sources": "sdk_tooling/git_sources.py",
+  "macos-cache": "sdk_tooling/macos_cache.py",
+  "macos-cache-key": "sdk_tooling/macos_cache_key.py",
   "macos-framework": "sdk_tooling/macos_framework.py",
   "macos-inspector": "crates/macos-inspector/src/lib.rs",
   "macos-source": "sdk_tooling/macos_source.py",

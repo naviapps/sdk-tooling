@@ -83,6 +83,16 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
         self.checkout().ensure(available=True)
         self.assertEqual(self.commands, [SELECT, (*PRODUCER, "--verify")])
 
+    def test_key_probe_does_not_change_preparation_state(self):
+        checkout = self.checkout()
+        environment = checkout.selected_environment()
+        self.assertEqual(
+            environment["PATH"], os.pathsep.join((str(self.compiler.parent), "/tools"))
+        )
+        checkout.prepare()
+        self.assertEqual(self.commands, [SELECT, LIST_TARGETS, *ONLINE_PREPARE])
+        self.assertEqual(self.command_environment[LIST_TARGETS]["PATH"], "/tools")
+
     def test_producer_failure_is_only_tolerated_when_requested(self):
         checkout = self.checkout()
         verify = (*PRODUCER, "--verify")

@@ -1,0 +1,146 @@
+"""Check that cache keys describe the selected producer and reject custom builds."""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sdk_tooling.macos_cache_key import build_key
+
+
+@unittest.skipUnless(os.name == "posix", "macOS producer uses POSIX executables and paths")
+class MacOSCacheKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.revision = "1" * 40
+        self.sysroot = self.workspace / "toolchain"
+        self.bin = self.sysroot / "bin"
+        self.bin.mkdir(parents=True)
+        for name in (
+            "mise",
+            "git",
+            "sh",
+            "python",
+            "python3",
+            "uvx",
+            "rustc",
+            "cargo",
+            "cbindgen",
+            "cc",
+            "xcrun",
+            "codesign",
+            "clang",
+            "ld",
+            "lipo",
+            "strip",
+        ):
+            tool = self.bin / name
+            tool.touch(mode=0o700)
+        for target in ("aarch64-apple-darwin", "x86_64-apple-darwin"):
+            library = self.sysroot / "lib/rustlib" / target / "lib"
+            library.mkdir(parents=True)
+            (library / "libstd.rlib").touch()
+        self.environment = {
+            "HOME": str(self.workspace),
+            "PATH": str(self.bin),
+            "RUSTUP_TOOLCHAIN": "1.100.0",
+        }
+        self.committed = '[tasks.sdk-tooling]\nrun = "uvx sdk-tooling"'
+        self.effective = {}
+        self.task = {}
+        self.tooling_inputs = {"macos-source": "fixture"}
+        self.producer = SimpleNamespace(
+            tooling_revision="2" * 40, selected_environment=lambda: self.environment.copy()
+        )
+        self.set_checkout(self.workspace / "app/desktop-applications")
+        self.enterContext(patch("sdk_tooling.macos_cache_key.subprocess.check_output", self.probe))
+        lexists = os.path.lexists
+        self.enterContext(
+            patch(
+                "sdk_tooling.macos_cache_key.os.path.lexists",
+                side_effect=lambda path: (
+                    Path(path).is_relative_to(self.workspace) and lexists(path)
+                ),
+            )
+        )
+
+    def set_checkout(self, root):
+        root.mkdir(parents=True)
+        (root / "mise.toml").write_text(self.committed)
+        self.producer.root = root
+
+    def probe(self, command, *, cwd, **_kwargs):
+        arguments = command[1:]
+        if command[0] == "git":
+            return self.committed
+        if arguments == ("tasks", "info", "sdk-tooling", "--json"):
+            path = str(cwd / "mise.toml")
+            return json.dumps(
+                {
+                    "source": path,
+                    "config_sources": [path],
+                    "dir": str(cwd),
+                    "run": ["uvx sdk-tooling"],
+                    "cache": {"enabled": False},
+                }
+                | self.task
+            )
+        if arguments == ("settings", "get", "unix_default_inline_shell_args"):
+            return "sh -o errexit -c"
+        if arguments == ("env", "--json"):
+            return json.dumps(self.effective)
+        if arguments == ("--print", "sysroot"):
+            return str(self.sysroot)
+        if arguments[:1] == ("--find",):
+            return str(self.bin / arguments[1])
+        return "native tool version"
+
+    def key(self):
+        return build_key(self.producer, self.revision, self.tooling_inputs)
+
+    def test_matches_other_checkouts_with_the_same_effective_tools(self):
+        key = self.key()
+        self.assertIsNotNone(key)
+        self.set_checkout(self.workspace / "actions/.deps/desktop-applications")
+        self.environment["MISE_TRUSTED_CONFIG_PATHS"] = str(self.producer.root / "mise.toml")
+        self.assertEqual(self.key(), key)
+
+    def test_compiler_and_rust_target_changes_invalidate_keys(self):
+        key = self.key()
+        self.assertIsNotNone(key)
+        (self.bin / "rustc").write_text("changed compiler")
+        compiler_key = self.key()
+        self.assertIsNotNone(compiler_key)
+        self.assertNotEqual(compiler_key, key)
+        (self.sysroot / "lib/rustlib/x86_64-apple-darwin/lib/libstd.rlib").write_text("new runtime")
+        self.assertNotEqual(self.key(), compiler_key)
+
+    def test_custom_compiler_inputs_and_cargo_configuration_bypass_cache(self):
+        self.assertIsNotNone(self.key())
+        for environment, name in (
+            (self.environment, "RUSTC_WRAPPER"),
+            (self.effective, "CARGO_ENCODED_RUSTFLAGS"),
+            (self.effective, "SDKROOT"),
+            (self.effective, "SOURCE_DATE_EPOCH"),
+        ):
+            with self.subTest(name=name), patch.dict(environment, {name: "override"}):
+                self.assertIsNone(self.key())
+        cargo_config = self.producer.root.parent / ".cargo"
+        cargo_config.mkdir()
+        (cargo_config / "config.toml").touch()
+        self.assertIsNone(self.key())
+
+    def test_task_overrides_and_tooling_revision_changes_invalidate_cache(self):
+        key = self.key()
+        self.assertIsNotNone(key)
+        self.producer.tooling_revision = "3" * 40
+        self.assertNotEqual(self.key(), key)
+        with patch.dict(self.task, {"source": str(self.workspace / "mise.toml")}):
+            self.assertIsNone(self.key())
+        with patch.dict(self.task, {"tools": {"python": "extra"}}):
+            self.assertIsNone(self.key())
+        (self.producer.root / "mise.toml").write_text(self.committed + "\n# modified")
+        self.assertIsNone(self.key())
