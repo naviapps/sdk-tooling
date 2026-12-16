@@ -98,6 +98,13 @@ class MacOSFrameworkCacheTests(unittest.TestCase):
             self.publish()
         self.assertEqual((old / "Artifacts" / RECEIPT).read_text(), RECEIPT)
 
+    def test_parent_path_alias_does_not_prevent_reuse(self):
+        self.publish()
+        parent_alias = self.root / "alias"
+        parent_alias.symlink_to(self.root, target_is_directory=True)
+        self.cache.directory = parent_alias / self.cache.directory.name
+        self.assertTrue(self.restore())
+
     def test_publication_failure_keeps_the_previous_snapshot(self):
         self.publish()
         move = os.replace

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 CACHE_DIRECTORY_ENV = "SDK_MACOS_FRAMEWORK_CACHE"
-KEY_ROLES = ("macos-cache", "macos-cache-key", "macos-framework", "macos-source", "manifest")
+KEY_ROLES = ("macos-cache-key", "macos-framework", "macos-source", "manifest")
 
 
 def private_directory(path, *, create=False):
@@ -58,11 +58,14 @@ class MacOSFrameworkCache:
     def _slot(self, package):
         if not self.directory.is_absolute() or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", package):
             raise ValueError("Expected an absolute cache path and simple SDK name")
-        private_directory(self.directory, create=True)
-        lock = self.directory / f".{package}-lock"
+        # macOS temporary paths can have an aliased parent (/tmp or /var).
+        # Resolve the parent without accepting a linked cache directory.
+        directory = self.directory.parent.resolve() / self.directory.name
+        private_directory(directory, create=True)
+        lock = directory / f".{package}-lock"
         private_directory(lock, create=True)
         with self.artifacts.build_lock(lock):
-            yield self.directory / package
+            yield directory / package
 
     def _copy(self, source, destination, products):
         private_directory(source)
