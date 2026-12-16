@@ -351,8 +351,9 @@ messages and returns the library paths in target order and the recorded Cargo
 units per target. Callers provide their own dependency provenance and remaps.
 Compile the verified `cargo-build-receipt` source with `StandaloneTool` from
 `rust-tools`, then pass `CargoBuildReceipt(tool.run)` from `cargo-build` as
-`receipt_tool`. The Rust helper owns compiled-unit admission and receipt
-validation for both native producers.
+`receipt_tool`. The Rust helper admits compiled units, emits the portable JSON
+records, and validates them for both native producers. The Python adapter reads
+Cargo's message stream and supplies the artifact and dependency evidence.
 
 Use the `c-abi` role to render cbindgen output and module declarations,
 read ABI version macros, and derive exported function names from uncommented C

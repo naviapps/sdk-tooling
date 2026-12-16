@@ -175,6 +175,30 @@ class CargoBuildTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "successful native build"):
             self.compile([self.artifact(self.library)], complete=False)
 
+    def test_rust_record_preserves_json_strings(self):
+        source = 'git+https://example.com/日本/"dependency"?branch=one\\two\tpath'
+        dependency = self.target_dir / TARGET / "release/deps/fixture.rlib"
+        self.graph.packages.append(
+            {
+                "id": "dependency",
+                "manifest_path": self.manifest,
+                "name": "dependency",
+                "version": "1.0.0",
+                "source": source,
+            }
+        )
+        external, selected = self.compile(
+            [
+                self.artifact(self.library),
+                self.artifact(dependency, package_id="dependency", kind="lib"),
+            ]
+        )
+        self.assertEqual(external["source"], source)
+        self.assertEqual(selected, FIXTURE_UNIT)
+        self.assertEqual(
+            tuple(selected), (*FIXTURE_PACKAGE, "targetName", "compilation", "kind", "features")
+        )
+
     def test_darwin_slices_use_target_order_and_the_supplied_cargo_environment(self):
         targets = ("x86_64-apple-darwin", "aarch64-apple-darwin")
         paths = [self.target_dir / target / "release/libfixture.dylib" for target in targets]

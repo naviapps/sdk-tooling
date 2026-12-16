@@ -2,7 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    fmt::Write as _,
+    fs,
     io::{self, Read, Write},
     path::Path,
     process::ExitCode,
@@ -86,25 +88,24 @@ impl<'a> Unit<'a> {
         })
     }
 
-    fn write(&self, output: &mut String) {
-        for field in [
-            self.package.name,
-            self.package.version,
-            self.package.source,
-            self.target_name,
-            self.compilation,
+    fn write_json(&self, output: &mut String) {
+        output.push('{');
+        for (name, field) in [
+            ("name", self.package.name),
+            ("version", self.package.version),
+            ("source", self.package.source),
+            ("targetName", self.target_name),
+            ("compilation", self.compilation),
         ] {
-            output.push('\0');
-            output.push_str(field);
+            write!(output, "\"{name}\":").expect("writing to String");
+            json_string(output, field);
+            output.push(',');
         }
-        for collection in [&self.kind, &self.features] {
-            output.push('\0');
-            output.push_str(&collection.len().to_string());
-            for value in collection {
-                output.push('\0');
-                output.push_str(value);
-            }
-        }
+        output.push_str("\"kind\":");
+        json_array(output, &self.kind);
+        output.push_str(",\"features\":");
+        json_array(output, &self.features);
+        output.push('}');
     }
 
     fn is_library(&self, package: &str, library: &str) -> bool {
@@ -124,6 +125,32 @@ impl<'a> Unit<'a> {
             && words(&self.kind)
             && words(&self.features)
     }
+}
+
+fn json_string(output: &mut String, value: &str) {
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\0'..='\u{1f}' => {
+                write!(output, "\\u{:04x}", u32::from(character)).expect("writing to String")
+            }
+            _ => output.push(character),
+        }
+    }
+    output.push('"');
+}
+
+fn json_array(output: &mut String, values: &[&str]) {
+    output.push('[');
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            output.push(',');
+        }
+        json_string(output, value);
+    }
+    output.push(']');
 }
 
 fn word(value: &str) -> bool {
@@ -151,8 +178,7 @@ fn record(fields: &mut Fields<'_>) -> Check<String> {
 
     let mut units = BTreeSet::new();
     let mut linked = false;
-    for _ in 0..fields.count()? {
-        let id = fields.next()?;
+    while let Some(id) = fields.0.next() {
         let manifest = fields.next()?;
         let &(expected_manifest, package) = packages.get(id).ok_or(INVALID_GRAPH)?;
         if manifest != expected_manifest {
@@ -201,10 +227,14 @@ fn record(fields: &mut Fields<'_>) -> Check<String> {
     if !linked {
         return Err(MISSING_LIBRARY);
     }
-    let mut output = units.len().to_string();
-    for unit in units {
-        unit.write(&mut output);
+    let mut output = String::from("[");
+    for (index, unit) in units.into_iter().enumerate() {
+        if index != 0 {
+            output.push(',');
+        }
+        unit.write_json(&mut output);
     }
+    output.push(']');
     Ok(output)
 }
 

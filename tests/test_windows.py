@@ -30,7 +30,7 @@ from sdk_tooling.windows import (
     tool_inputs,
     verify_artifact,
 )
-from tests.cargo_build_fixtures import FIXTURE_PACKAGE, FIXTURE_UNIT, fixture_dependencies
+from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
 from tests.filesystem_fixtures import write_pe
 
 FIXTURE_COMPILER_REVISION = "a" * 40
@@ -718,22 +718,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0)
             executable, operation = command
             events.append((executable, operation))
-            output = (
-                b"\0".join(
-                    value.encode()
-                    for value in [
-                        "1",
-                        *FIXTURE_PACKAGE.values(),
-                        "fixture",
-                        "target",
-                        "1",
-                        "cdylib",
-                        "0",
-                    ]
-                )
-                if operation == "record"
-                else b""
-            )
+            output = json.dumps([FIXTURE_UNIT]).encode() if operation == "record" else b""
             return subprocess.CompletedProcess(command, 0, output, b"")
 
         def tamper(_candidate, _run):

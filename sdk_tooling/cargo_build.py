@@ -3,7 +3,6 @@
 import json
 import subprocess
 import sys
-from itertools import islice
 from pathlib import Path
 
 
@@ -26,14 +25,6 @@ def _vector(values):
     if not isinstance(values, (list, tuple)):
         raise TypeError("Expected a list of Cargo build evidence fields")
     return [str(len(values)), *values]
-
-
-def _read_vector(fields):
-    count = int(next(fields))
-    values = list(islice(fields, count))
-    if len(values) != count:
-        raise ValueError("Incomplete compiled unit fields")
-    return values
 
 
 class CargoBuildReceipt:
@@ -63,45 +54,28 @@ class CargoBuildReceipt:
         return result.stdout
 
     def record(self, package, target, target_directory, library, packages, artifacts):
-        dependencies = [[item["id"], item["manifest_path"], *_package(item)] for item in packages]
-        rows = [
-            [
-                artifact["package_id"],
-                artifact["manifest_path"],
-                artifact["target"]["name"],
-                *_vector(artifact["target"]["kind"]),
-                *_vector(artifact["target"]["crate_types"]),
-                *_vector(artifact["filenames"]),
-                *_vector(artifact["features"]),
-            ]
-            for artifact in artifacts
-        ]
-        output = self._request(
-            "record",
-            [
-                package,
-                target,
-                str(target_directory),
-                str(library),
-                str(len(dependencies)),
-                *(field for row in dependencies for field in row),
-                str(len(rows)),
-                *(field for row in rows for field in row),
-            ],
-        )
+        dependencies = list(packages)
+        fields = [package, target, str(target_directory), str(library), str(len(dependencies))]
+        for item in dependencies:
+            fields.extend((item["id"], item["manifest_path"], *_package(item)))
+        for artifact in artifacts:
+            cargo_target = artifact["target"]
+            fields.extend((artifact["package_id"], artifact["manifest_path"], cargo_target["name"]))
+            for values in (
+                cargo_target["kind"],
+                cargo_target["crate_types"],
+                artifact["filenames"],
+                artifact["features"],
+            ):
+                fields.extend(_vector(values))
+        output = self._request("record", fields)
         try:
-            fields = iter(output.decode("utf-8").split("\0"))
-            units = []
-            for _ in range(int(next(fields))):
-                unit = {field: next(fields) for field in _UNIT_FIELDS}
-                unit["kind"] = _read_vector(fields)
-                unit["features"] = _read_vector(fields)
-                units.append(unit)
-            if next(fields, None) is not None:
-                raise ValueError("Trailing compiled unit fields")
-        except (ValueError, StopIteration):
-            raise ValueError("Unexpected response from the Cargo build receipt verifier") from None
-        return units
+            units = json.loads(output)
+            if isinstance(units, list) and units:
+                return units
+        except ValueError:
+            pass
+        raise ValueError("Unexpected response from the Cargo build receipt verifier")
 
     def verify(self, build, dependencies, targets, package, library):
         if not isinstance(build, dict):
