@@ -144,11 +144,21 @@ impl<R: Read + Seek> Image<R> {
         let length = available.min(buffer.len() as u64) as usize;
         let bytes = &mut buffer[..length];
         self.reader.seek(SeekFrom::Start(offset))?;
-        read_metadata(&mut self.reader, bytes)?;
-        let end = bytes
-            .iter()
-            .position(|&byte| byte == 0)
-            .ok_or("Unterminated PE name")?;
+        // Most imports and exports are short. Only read the rest of the checked
+        // range when the terminator is outside the first block.
+        let (head, tail) = bytes.split_at_mut(length.min(64));
+        read_metadata(&mut self.reader, head)?;
+        let end = match head.iter().position(|&byte| byte == 0) {
+            Some(end) => end,
+            None => {
+                read_metadata(&mut self.reader, tail)?;
+                head.len()
+                    + tail
+                        .iter()
+                        .position(|&byte| byte == 0)
+                        .ok_or("Unterminated PE name")?
+            }
+        };
         let name = &bytes[..end];
         if !name.is_ascii() {
             return Err("PE name must be ASCII".into());
@@ -489,6 +499,28 @@ mod tests {
             image.name(0x1000, &mut [0; 4096]).unwrap_err().to_string(),
             "Unterminated PE name"
         );
+    }
+
+    #[test]
+    fn short_names_read_only_the_first_block_and_long_names_can_use_the_rest() {
+        let mut bytes = [b'a'; 4096];
+        bytes[9] = 0;
+        let mut image = Image {
+            reader: io::Cursor::new(bytes),
+            length: bytes.len() as u64,
+            sections: vec![Section {
+                virtual_address: 0x1000,
+                raw_offset: 0,
+                raw_size: bytes.len() as u64,
+            }],
+        };
+        let mut buffer = [0; 4096];
+        assert_eq!(image.name(0x1000, &mut buffer).unwrap(), "aaaaaaaaa");
+        assert_eq!(image.reader.position(), 64);
+
+        image.reader.get_mut()[9] = b'a';
+        image.reader.get_mut()[4095] = 0;
+        assert_eq!(image.name(0x1000, &mut buffer).unwrap().len(), 4095);
     }
 
     #[test]
