@@ -1284,23 +1284,31 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.cli(root, ["--language", "c"], **arguments)
         product._verify_receipt.assert_not_called()
 
-    def test_c_rejects_a_producer_header_before_runtime(self):
+    def test_c_rejects_invalid_header_evidence_before_runtime(self):
         root = self.c_sdk(self.repository())
         self.c_product(root)
         self.commit(root)
-        task = self.directory("c-work")
-
-        def fake_clang(command, *, cwd, env):
-            self.assertIn("clang", command)
-            self.depfile(
-                cwd,
-                task / "install" / FRAMEWORK.name / "Headers" / HEADER,
-                root / FRAMEWORK / "Headers" / HEADER,
+        for index, (paths, error, diagnostic) in enumerate(
+            (
+                ((), ValueError, "installed SDK header"),
+                ((root / FRAMEWORK / "Headers" / HEADER,), ValueError, "installed SDK header"),
+                ((self.work / "unavailable.h",), OSError, "unavailable.h"),
             )
-            return SimpleNamespace(stdout="")
+        ):
+            task = self.directory(f"c-work-{index}")
 
-        with self.assertRaisesRegex(ValueError, "installed SDK header"):
-            c_framework._run_c(root, task, FRAMEWORK, HEADER, None, fake_clang)
+            def fake_clang(command, *, cwd, env):
+                self.assertIn("clang", command)
+                header = task / "install" / FRAMEWORK.name / "Headers" / HEADER
+                headers = (header, *paths) if paths else ()
+                self.depfile(cwd, *headers)
+                return SimpleNamespace(stdout="")
+
+            with (
+                self.subTest(paths=paths),
+                self.assertRaisesRegex(error, diagnostic),
+            ):
+                c_framework._run_c(root, task, FRAMEWORK, HEADER, None, fake_clang)
 
     def test_c_rejects_changes_to_installed_payload_during_execution(self):
         root = self.c_sdk(self.repository())

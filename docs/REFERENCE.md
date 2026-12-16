@@ -953,9 +953,10 @@ triples and adds the execution mode after the fixture passes.
 Prepare the SDK's declared XCFramework before running the macOS C gate. The gate
 verifies the selected product's generated receipt and declarations, then copies
 the framework and notices. It checks the copied framework against the verified
-receipt and compiles at the minimum macOS version recorded in both. The Clang
-dependency trace must contain the copied header and exclude producer checkout
-paths. The installed payload must stay intact through compilation and execution.
+receipt and compiles at the minimum macOS version recorded in both. The Rust
+inspector resolves the Clang dependency trace, requires the copied header and
+rejects unavailable dependencies or paths within the producer checkout. The
+installed payload must stay intact through compilation and execution.
 SDKs can select a tracked C source with `c_fixture` and the selected product's
 generated JSON receipt under `Artifacts` with `c_receipt`. These paths are
 relative to the SDK.

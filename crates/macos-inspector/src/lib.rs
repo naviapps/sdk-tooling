@@ -653,10 +653,34 @@ fn write_production_sources(
     Ok(())
 }
 
-fn write_clang_sources(target: &str) -> Result<(), SourceError> {
+fn verify_clang_sources(
+    target: &str,
+    client: &Path,
+    checkout: &Path,
+    header: &Path,
+) -> Result<(), SourceError> {
+    const INVALID_HEADER: SourceError = SourceError::Invalid(
+        "The C compiler must consume only the installed SDK header, not SDK sources",
+    );
     let text = io::read_to_string(io::stdin())?;
     let sources = clang_dependencies(&text, target).map_err(SourceError::Invalid)?;
-    io::stdout().write_all(sources.join("\n").as_bytes())?;
+    let checkout = checkout.canonicalize()?;
+    let required = header.canonicalize()?;
+    let mut found = false;
+    for source in sources {
+        let path = client.join(source);
+        let resolved = path.canonicalize().map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        })?;
+        if resolved.starts_with(&checkout) {
+            return Err(INVALID_HEADER);
+        }
+        found |= resolved == required;
+    }
+    if !found {
+        return Err(INVALID_HEADER);
+    }
+    io::stdout().write_all(required.as_os_str().as_encoded_bytes())?;
     Ok(())
 }
 
@@ -664,8 +688,13 @@ fn write_clang_sources(target: &str) -> Result<(), SourceError> {
 pub fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let dependencies = match arguments.as_slice() {
-        [mode, target] if mode == "--clang-dep-info" => {
-            write_clang_sources(target.to_str().unwrap_or_default())
+        [mode, target, client, checkout, header] if mode == "--verify-clang-dependencies" => {
+            verify_clang_sources(
+                target.to_str().unwrap_or_default(),
+                Path::new(client),
+                Path::new(checkout),
+                Path::new(header),
+            )
         }
         [mode, root, target, required, rules @ ..] if mode == "--production-sources" => {
             write_production_sources(

@@ -199,16 +199,13 @@ def _run_c(
             runner=compile_and_record,
         )
         dependency_text = dependencies.read_text(encoding="utf-8")
-        paths = {
-            (client / path).resolve()
-            for path in inspector.clang_dependency_sources(
-                dependency_text, _C_DEPENDENCY_TARGET, expected_sha256=inspector_sha256
-            )
-        }
-    resolved = (install / framework.name / "Headers" / header).resolve(strict=True)
-    if resolved not in paths or any(path.is_relative_to(root) for path in paths):
-        raise ValueError(
-            "The C compiler must consume only the installed SDK header, not SDK sources"
+        resolved = inspector.verify_clang_dependencies(
+            dependency_text,
+            _C_DEPENDENCY_TARGET,
+            client=client,
+            checkout=root,
+            header=install / framework.name / "Headers" / header,
+            expected_sha256=inspector_sha256,
         )
     arguments = c_arguments(client, owned) if c_arguments is not None else (owned,)
     runtime = run([str(binary), *map(str, arguments)], cwd=client, env=env)

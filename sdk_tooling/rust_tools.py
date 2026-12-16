@@ -170,12 +170,20 @@ class _MacOSInspector:
         )
         return [root / os.fsdecode(path) for path in output.split(b"\0")]
 
-    def clang_dependency_sources(self, text, target, *, expected_sha256):
+    def verify_clang_dependencies(self, text, target, *, client, checkout, header, expected_sha256):
         output = self._read_dependencies(
-            "--clang-dep-info", target, expected_sha256=expected_sha256, input_bytes=text.encode()
+            "--verify-clang-dependencies",
+            target,
+            client,
+            checkout,
+            header,
+            expected_sha256=expected_sha256,
+            input_bytes=text.encode(),
         )
-        if output:
-            yield from map(Path, output.decode().split("\n"))
+        resolved = Path(os.fsdecode(output))
+        if not resolved.is_absolute():
+            raise ValueError("Unexpected response from the Clang dependency verifier")
+        return resolved
 
     def _read_dependencies(self, *arguments, expected_sha256, input_bytes=None):
         if self._source_sha256 != expected_sha256:
