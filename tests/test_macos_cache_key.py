@@ -108,6 +108,22 @@ class MacOSCacheKeyTests(unittest.TestCase):
         self.environment["MISE_TRUSTED_CONFIG_PATHS"] = str(self.producer.root / "mise.toml")
         self.assertEqual(self.key(), key)
 
+    def test_path_order_changes_the_key_only_when_command_lookup_changes(self):
+        first = self.workspace / "first"
+        second = self.workspace / "second"
+        for directory, name in ((first, "tool-a"), (second, "tool-b")):
+            directory.mkdir()
+            (directory / name).touch(mode=0o700)
+        self.effective["PATH"] = os.pathsep.join(map(str, (self.bin, first, second)))
+        self.assertIsNotNone(before := self.key())
+        self.effective["PATH"] = os.pathsep.join(map(str, (self.bin, second, first)))
+        self.assertEqual(self.key(), before)
+        (second / "tool-a").touch(mode=0o700)
+        reversed_key = self.key()
+        self.effective["PATH"] = os.pathsep.join(map(str, (self.bin, first, second)))
+        self.assertIsNotNone(reversed_key)
+        self.assertNotEqual(self.key(), reversed_key)
+
     def test_compiler_and_rust_target_changes_invalidate_keys(self):
         key = self.key()
         self.assertIsNotNone(key)

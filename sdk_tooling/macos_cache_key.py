@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import tomllib
+import unicodedata
 from pathlib import Path
 
 _BUILD_ENV_DEFAULTS = {
@@ -114,6 +115,26 @@ def _path_tool(name, environment):
     if path is None or not Path(path).is_absolute():
         raise ValueError("Expected a native tool on the absolute producer path")
     return path
+
+
+def _path_lookup(path):
+    # Preserve lookup order for every executable. Disjoint directories can
+    # move in PATH without changing which commands a build can select.
+    directories = dict.fromkeys(path.split(os.pathsep))
+    commands = {}
+    for directory in directories:
+        try:
+            with os.scandir(directory) as entries:
+                names = {
+                    unicodedata.normalize("NFC", entry.name).casefold()
+                    for entry in entries
+                    if os.access(entry.path, os.X_OK) and entry.is_file()
+                }
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for name in names:
+            commands.setdefault(name, []).append(directory)
+    return sorted(directories), commands
 
 
 def _configured(cwd, cargo_home, config_home, config_directories):
@@ -245,7 +266,7 @@ def build_key(producer, revision, tooling_inputs):
 
         xcrun = tools["xcrun"]
         inputs = {
-            "schema": 1,
+            "schema": 2,
             "revision": revision,
             "producer": producer.tooling_revision,
             "tooling": tooling_inputs,
@@ -274,7 +295,7 @@ def build_key(producer, revision, tooling_inputs):
             "rust_runtime": _rust_runtime(Path(effective_probe(rustc, "--print", "sysroot"))),
             "home": str(home.resolve(strict=True)),
             "homes": {name: str(path.resolve()) for name, path in homes.items()},
-            "path": effective["PATH"],
+            "path": _path_lookup(effective["PATH"]),
             "environment": {
                 name: effective.get(name)
                 for name in (
