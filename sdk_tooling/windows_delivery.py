@@ -289,7 +289,7 @@ def accept_x64(
         inspect=inspect,
         stage_extra=stage_extra,
         **artifact_options,
-    ) as (built, receipt_tool):
+    ) as (built, receipt_tool, verified_contract):
         if build_only:
             if support_inputs(root) != support:
                 raise ValueError("SDK inputs changed during the Windows build")
@@ -310,7 +310,7 @@ def accept_x64(
                 "x64",
                 environment=env,
                 receipt_tool=receipt_tool,
-                inspect=inspect,
+                verified_contract=verified_contract,
                 **artifact_options,
             )
             toolchain = {"backend": "msvc", "host": windows.MSVC_TARGETS[host], "target": TARGET}
@@ -368,6 +368,7 @@ def accept_x64(
                 environment=env,
                 receipt_tool=receipt_tool,
                 expected_receipt_sha256=native_receipt_digest,
+                verified_contract=verified_contract,
                 **artifact_options,
             )
             if final_build != built:

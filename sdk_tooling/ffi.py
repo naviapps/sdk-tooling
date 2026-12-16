@@ -8,7 +8,7 @@ import tomllib
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
-from . import c_abi, rust_tools
+from . import rust_tools
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
@@ -129,18 +129,8 @@ class FfiProduct:
             return self.headers
         return sorted((self.ffi / "include").rglob("*.h"))
 
-    def abi_versions(self, *, windows=False):
-        """Read the public header's expected version for each ABI entry point."""
-        header = b"\n".join(path.read_bytes() for path in self.abi_headers(windows=windows))
-        portable = self.symbol_prefix + "abi_version"
-        windows_getter = self.symbol_prefix + "windows_abi_version"
-        getters = [portable]
-        if windows and windows_getter in c_abi.function_names(header, self.symbol_prefix):
-            getters.append(windows_getter)
-        return {getter: c_abi.abi_version(header, getter.upper()) for getter in getters}
-
     def compile_abi_probe(
-        self, output, *, compiler, libraries, env, windows=False, flags=(), abi_versions=None
+        self, output, *, compiler, libraries, env, abi_versions, windows=False, flags=()
     ):
         """Link a C caller against the named artifact and compile its ABI assertions."""
         include = self.ffi / "include"
@@ -151,8 +141,6 @@ class FfiProduct:
                 raise ValueError("Invalid public ABI header name")
             lines.append(f'#include "{name}"')
         lines += ["", "int main(void) {"]
-        if abi_versions is None:
-            abi_versions = self.abi_versions(windows=windows)
         for index, (getter, expected) in enumerate(abi_versions.items()):
             macro = getter.upper()
             # The one legacy consumer supplies its independently pinned value and a

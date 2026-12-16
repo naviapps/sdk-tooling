@@ -14,6 +14,7 @@ from sdk_tooling.__main__ import main
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
 from sdk_tooling.runtime_notices import RustCompiler
+from sdk_tooling.rust_tools import C_HEADER_SOURCE
 from sdk_tooling.xcframework import MACHO_INSPECTOR, XcframeworkBuilder
 from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
 from tests.filesystem_fixtures import symlink_or_skip
@@ -109,11 +110,12 @@ class NativeInputsTests(unittest.TestCase):
 
     @staticmethod
     def framework_inspection():
+        def header_contract(_, *, symbol_prefix, **_options):
+            return ["_" + symbol_prefix + "abi_version"], 1
+
         inspector = Mock()
-        inspector.inspect_c_header.side_effect = lambda _, *, symbol_prefix, **options: (
-            ["_" + symbol_prefix + "abi_version"],
-            1,
-        )
+        inspector.inspect_c_header.side_effect = header_contract
+        inspector.read_c_header.side_effect = header_contract
         return inspector
 
     @staticmethod
@@ -266,12 +268,13 @@ class NativeInputsTests(unittest.TestCase):
                 verify_sources(accepted)
 
     def verify_without_tools(self, builder=None):
+        inspect = self.framework_inspection()
         with (
             patch("sdk_tooling.ffi.CargoDependencies") as cargo,
             patch.object(subprocess, "run") as subprocess_run,
             patch.object(xcframework, "framework_inspector") as inspector,
         ):
-            (builder or self.builder).verify(inspect_native=False)
+            (builder or self.builder).verify(inspect_native=False, inspector=inspect)
         cargo.assert_not_called()
         self.runtime_notices.assert_not_called()
         subprocess_run.assert_not_called()
@@ -402,6 +405,7 @@ class NativeInputsTests(unittest.TestCase):
             symbol_prefix="fixture_",
             abi_macro="FIXTURE_ABI_VERSION",
             expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
+            expected_header_sha256=receipt["toolInputs"][C_HEADER_SOURCE.as_posix()],
         )
         signature.assert_called_once_with(framework, env=env)
         probe.assert_called_once_with(
@@ -414,6 +418,7 @@ class NativeInputsTests(unittest.TestCase):
     def test_framework_inspector_rejects_source_outside_the_build_receipt(self):
         library = self.root / "CFixture"
         env = {"RUSTC": "pinned-rustc"}
+        tool_inputs = self.builder.tool_inputs()
         policy = {
             "minimum_macos": "26.0",
             "install_name": "@rpath/CFixture.framework/Versions/A/CFixture",
@@ -435,7 +440,8 @@ class NativeInputsTests(unittest.TestCase):
                     root=self.root,
                     target_directory="target",
                     required="fixture.c",
-                    expected_sha256="0" * 64,
+                    expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
+                    expected_header_sha256="0" * 64,
                 )
             run.assert_not_called()
 
@@ -489,16 +495,23 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(info["CFBundleIdentifier"], "org.example.fixture")
         self.assertEqual(info["MinimumOSVersion"], "26.0")
         macos_framework.verify_signature(framework)
-        inspector_source = Path(xcframework.__file__).resolve().parents[1] / MACHO_INSPECTOR
+        tooling = Path(xcframework.__file__).resolve().parents[1]
         binary = (framework / "CFixture").resolve()
         rule = self.write("fixture.d", "fixture: fixture.c\n")
-        tool_digest = self.builder.tool_inputs()[MACHO_INSPECTOR.as_posix()]
+        tool_inputs = self.builder.tool_inputs()
+        digests = {
+            "expected_sha256": tool_inputs[MACHO_INSPECTOR.as_posix()],
+            "expected_header_sha256": tool_inputs[C_HEADER_SOURCE.as_posix()],
+        }
         policy = {"minimum_macos": "26.0", "install_name": install_name}
         with (
             patch.object(
                 rust_tools, "compile_arguments", wraps=rust_tools.compile_arguments
             ) as compile,
-            rust_tools.macho_inspector(inspector_source.read_bytes()) as inspect,
+            rust_tools.macho_inspector(
+                (tooling / MACHO_INSPECTOR).read_bytes(),
+                (tooling / C_HEADER_SOURCE).read_bytes(),
+            ) as inspect,
         ):
             self.assertEqual(
                 inspect.production_sources(
@@ -506,7 +519,7 @@ class NativeInputsTests(unittest.TestCase):
                     root=self.root,
                     target_directory="target",
                     required="fixture.c",
-                    expected_sha256=tool_digest,
+                    **digests,
                 ),
                 [self.root / "fixture.c"],
             )
@@ -517,7 +530,7 @@ class NativeInputsTests(unittest.TestCase):
                 "header": b"#define FIXTURE_ABI_VERSION 1u\n" + header,
                 "abi_macro": "FIXTURE_ABI_VERSION",
                 "symbol_prefix": "fixture_",
-                "expected_sha256": tool_digest,
+                **digests,
             }
             self.assertEqual(
                 inspect.inspect_c_header(binary, **policy, **operands),
@@ -669,10 +682,20 @@ class NativeInputsTests(unittest.TestCase):
         cargo_receipt.parent.mkdir(parents=True)
         cargo_receipt.write_text("Cargo build receipt verifier", encoding="utf-8")
         expected_shared.add(ffi.CARGO_BUILD_RECEIPT.as_posix())
+        header_source = tooling / C_HEADER_SOURCE
+        header_source.write_text("C header parser", encoding="utf-8")
+        expected_shared.add(C_HEADER_SOURCE.as_posix())
         product = ffi.FfiProduct(self.root, symbol_prefix="fixture_")
         destination = self.root / ".native-build/windows/win-x64"
         destination.mkdir(parents=True)
         (destination / "fixture.dll").write_bytes(b"fixture DLL")
+        contract = windows.PEContract(
+            {"machine": "0x8664", "exports": ["fixture_abi_version"], "imports": []},
+            {"fixture_abi_version": 1},
+        )
+
+        def verify_windows():
+            return windows.verify_artifact(product, "x64", inspect=lambda _: contract)[0]
 
         with (
             patch.object(ffi, "__file__", str(package / "ffi.py")),
@@ -709,44 +732,51 @@ class NativeInputsTests(unittest.TestCase):
                         outputs=hashes([destination / "fixture.dll"], destination),
                         dependencies=fixture_dependencies("x86_64-pc-windows-msvc"),
                         cargoBuild={"x86_64-pc-windows-msvc": [FIXTURE_UNIT]},
-                        abiVersions={"fixture_abi_version": 1},
+                        abiVersions=contract.abi_versions,
                         abiProbeArchitecture="x64",
+                        inspection=contract.inspection,
+                        exports=contract.inspection["exports"],
                     )
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
+            self.assertEqual(verify_windows(), destination)
             (package / "xcframework.py").write_text("new framework tool", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
-            self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
+            self.assertEqual(verify_windows(), destination)
             mac_inputs = self.builder.tool_inputs()
             (package / "macos_framework.py").write_text("new framework helper", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
-            self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
+            self.assertEqual(verify_windows(), destination)
             mac_inputs = self.builder.tool_inputs()
             mac_inspector.write_text("new Mach-O inspector", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
-            self.assertEqual(windows.verify_artifact(product, "x64")[0], destination)
+            self.assertEqual(verify_windows(), destination)
             mac_inspector.write_text("Mach-O inspector", encoding="utf-8")
             inspector.write_text("new PE inspector", encoding="utf-8")
             self.assertEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
-                windows.verify_artifact(product, "x64")
+                verify_windows()
             inspector.write_text("inspector", encoding="utf-8")
+            header_source.write_text("new C header parser", encoding="utf-8")
+            self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
+            with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                verify_windows()
+            header_source.write_text("C header parser", encoding="utf-8")
             (package / "rust_tools.py").write_text("new Rust compiler setup", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
-                windows.verify_artifact(product, "x64")
+                verify_windows()
             (package / "rust_tools.py").write_text("rust_tools.py", encoding="utf-8")
             (package / "workspaces.py").write_text("new cleanup tool", encoding="utf-8")
             self.assertEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
-                windows.verify_artifact(product, "x64")
+                verify_windows()
             (package / "workspaces.py").write_text("workspaces.py", encoding="utf-8")
             cargo_receipt.write_text("new Cargo build receipt verifier", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
-                windows.verify_artifact(product, "x64")
+                verify_windows()
             cargo_receipt.write_text("Cargo build receipt verifier", encoding="utf-8")
             for name in (
                 "c_abi.py",
@@ -759,12 +789,12 @@ class NativeInputsTests(unittest.TestCase):
                 (package / name).write_text("new shared helper", encoding="utf-8")
                 self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):
-                    windows.verify_artifact(product, "x64")
+                    verify_windows()
                 (package / name).write_text(name, encoding="utf-8")
             snapshot.write_bytes(b"new bundled notice provenance")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
-                windows.verify_artifact(product, "x64")
+                verify_windows()
 
     @unittest.skipUnless(sys.platform == "darwin", "Native framework producers require macOS")
     def test_production_sources_filter_the_real_parser_batch(self):
@@ -782,16 +812,20 @@ class NativeInputsTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             words = " ".join(str(source).replace(" ", r"\ ") for source in rule)
             path.write_text(f"output: {words}\n")
-        digest = self.builder.tool_inputs()[MACHO_INSPECTOR.as_posix()]
+        tool_inputs = self.builder.tool_inputs()
+        digests = {
+            "expected_sha256": tool_inputs[MACHO_INSPECTOR.as_posix()],
+            "expected_header_sha256": tool_inputs[C_HEADER_SOURCE.as_posix()],
+        }
         with xcframework.framework_inspector(cwd=self.root) as inspector:
             self.assertEqual(
-                self.builder._production_sources(inspector, expected_sha256=digest),
+                self.builder._production_sources(inspector, **digests),
                 sorted(self.production),
             )
             for path in rule_paths:
                 path.write_text(f"output: {second.relative_to(self.root)}\n")
             with self.assertRaisesRegex(ValueError, "omits the FFI"):
-                self.builder._production_sources(inspector, expected_sha256=digest)
+                self.builder._production_sources(inspector, **digests)
 
     def test_local_build_script_keeps_directory_inputs_conservative(self):
         self.write("crates/core/build.rs", "fn main() {}")
@@ -1259,7 +1293,7 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(self.builder.configuration["module"], "CFixture")
         self.assertEqual(self.builder.configuration["bundleIdentifier"], "org.example.fixture")
 
-    def test_commented_declarations_are_not_exports_or_abi_getters(self):
+    def test_header_inspector_ignores_commented_declarations(self):
         path = self.write(
             "crates/ffi/include/fixture.h",
             "#define FIXTURE_ABI_VERSION 4U\n"
@@ -1267,8 +1301,18 @@ class NativeInputsTests(unittest.TestCase):
             "// uint32_t fixture_windows_abi_version(void);\n"
             "/* uint32_t fixture_undelivered(void); */\n",
         )
-        self.assertEqual(windows.public_exports([path], "fixture_"), {"fixture_abi_version"})
-        self.assertEqual(self.builder.abi_versions(windows=True), {"fixture_abi_version": 4})
+        tool_inputs = self.builder.tool_inputs()
+        with xcframework.framework_inspector() as inspector:
+            self.assertEqual(
+                inspector.read_c_header(
+                    path.read_bytes(),
+                    symbol_prefix="fixture_",
+                    abi_macro="FIXTURE_ABI_VERSION",
+                    expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
+                    expected_header_sha256=tool_inputs[C_HEADER_SOURCE.as_posix()],
+                ),
+                (["_fixture_abi_version"], 4),
+            )
 
     def test_sdk_bundle_identifier_must_match_even_when_output_hashes_match(self):
         receipt = self.accept([])
@@ -1342,11 +1386,24 @@ class NativeInputsTests(unittest.TestCase):
             "crates/ffi/include/windows/fixture.h",
             "#define FIXTURE_WINDOWS_ABI_VERSION 3U\nuint32_t fixture_windows_abi_version(void);\n",
         )
-        self.assertEqual(self.builder.abi_versions(), {"fixture_abi_version": 1})
-        self.assertEqual(
-            self.builder.abi_versions(windows=True),
-            {"fixture_abi_version": 1, "fixture_windows_abi_version": 3},
-        )
+        output = self.root / "probe.exe"
+        versions = {"fixture_abi_version": 1, "fixture_windows_abi_version": 3}
+        with patch.object(ffi, "compile_c"):
+            self.builder.compile_abi_probe(
+                output,
+                compiler=["cl.exe"],
+                libraries=[],
+                env={},
+                abi_versions=versions,
+                windows=True,
+            )
+        probe = output.with_suffix(".c").read_text()
+        self.assertIn('#include "windows/fixture.h"', probe)
+        for getter, version in versions.items():
+            with self.subTest(getter=getter):
+                self.assertIn(f"_Static_assert({getter.upper()} == {version}u", probe)
+                self.assertIn(f"= &{getter};", probe)
+                self.assertIn(f"expected {version}, found ", probe)
 
     def test_verification_binds_the_abi_probe_to_the_receipted_binary(self):
         receipt = self.accept([])
@@ -1400,13 +1457,13 @@ class NativeInputsTests(unittest.TestCase):
             ],
             check=True,
         )
-        self.builder.probe_abi(library, os.environ)
+        self.builder.probe_abi(library, os.environ, abi_version=1)
         self.write(
             "crates/ffi/include/fixture.h",
             "#include <stdint.h>\n#define FIXTURE_ABI_VERSION 2U\nuint32_t fixture_abi_version(void);\n",
         )
         with self.assertRaisesRegex(ValueError, "Native ABI runtime probe failed"):
-            self.builder.probe_abi(library, os.environ)
+            self.builder.probe_abi(library, os.environ, abi_version=2)
 
     def test_macos_contract_uses_module_headers_without_windows_only_apis(self):
         before = self.builder.inputs()

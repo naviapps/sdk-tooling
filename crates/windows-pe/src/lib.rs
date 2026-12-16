@@ -4,11 +4,17 @@ use std::{
     collections::{BTreeSet, HashSet},
     env,
     error::Error,
+    ffi::OsStr,
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     process::ExitCode,
     str,
 };
+
+#[path = "../../c_header.rs"]
+mod c_header;
+
+use c_header::CHeader;
 
 type Parsed<T> = Result<T, &'static str>;
 type ReadResult<T> = Result<T, Box<dyn Error>>;
@@ -294,16 +300,36 @@ fn requires_external_crt(name: &str) -> bool {
         })
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
-    let (file, machine, static_crt) = match arguments.as_slice() {
-        [file, machine] => (file, machine, false),
-        [file, machine, flag] if flag == "--require-static-crt" => (file, machine, true),
-        _ => return Err("Usage: sdk-windows-pe FILE MACHINE_HEX [--require-static-crt]".into()),
-    };
-    let machine = machine.to_str().ok_or("Invalid PE machine")?;
-    let machine = u16::from_str_radix(machine.strip_prefix("0x").unwrap_or(machine), 16)
-        .map_err(|_| "Invalid PE machine")?;
+fn parse_machine(value: &OsStr) -> Parsed<u16> {
+    let value = value.to_str().ok_or("Invalid PE machine")?;
+    u16::from_str_radix(value.strip_prefix("0x").unwrap_or(value), 16)
+        .map_err(|_| "Invalid PE machine")
+}
+
+fn inspect_file(
+    file: &OsStr,
+    machine: u16,
+    expected: &[&str],
+    static_crt: bool,
+) -> ReadResult<BTreeSet<String>> {
+    let file = fs::File::open(file)?;
+    let before = file.metadata()?;
+    let imports = inspect(&file, before.len(), machine, expected)?;
+    let after = file.metadata()?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Err("DLL changed during PE inspection".into());
+    }
+    if static_crt && imports.iter().any(|name| requires_external_crt(name)) {
+        return Err("Native DLL requires a separately installed VC/UCRT runtime".into());
+    }
+    Ok(imports)
+}
+
+fn inspect_named_exports(
+    file: &OsStr,
+    machine: u16,
+    static_crt: bool,
+) -> ReadResult<BTreeSet<String>> {
     let mut symbols = Vec::new();
     io::stdin().read_to_end(&mut symbols)?;
     let symbols = str::from_utf8(&symbols)?;
@@ -318,20 +344,70 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     expected.sort_unstable();
 
-    let file = fs::File::open(file)?;
-    let before = file.metadata()?;
-    let imports = inspect(&file, before.len(), machine, &expected)?;
-    let after = file.metadata()?;
-    if before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err("DLL changed during PE inspection".into());
+    inspect_file(file, machine, &expected, static_crt)
+}
+
+fn inspect_c_header(
+    file: &OsStr,
+    machine: u16,
+    prefix: &OsStr,
+    static_crt: bool,
+    output: &mut impl Write,
+) -> ReadResult<BTreeSet<String>> {
+    let prefix = c_header::identifier(prefix).ok_or("A C identifier prefix is required")?;
+    let text = io::read_to_string(io::stdin())
+        .map_err(|error| format!("Cannot read C header: {error}"))?;
+    let header = CHeader::parse(&text, prefix);
+    let portable = format!("{prefix}abi_version");
+    if !header.functions.contains(portable.as_str()) {
+        return Err(format!("Declare the public C function {portable}").into());
     }
-    if static_crt && imports.iter().any(|name| requires_external_crt(name)) {
-        return Err("Native DLL requires a separately installed VC/UCRT runtime".into());
+    let portable_version = header.version(OsStr::new(&portable.to_ascii_uppercase()))?;
+    let windows = format!("{prefix}windows_abi_version");
+    let windows_version = if header.functions.contains(windows.as_str()) {
+        Some(header.version(OsStr::new(&windows.to_ascii_uppercase()))?)
+    } else {
+        None
+    };
+    let exports: Vec<_> = header.functions.into_iter().collect();
+    let imports = inspect_file(file, machine, &exports, static_crt)?;
+
+    // The version fields precede the exports, followed by an empty field and the imports.
+    write!(output, "{portable_version}\0")?;
+    if let Some(version) = windows_version {
+        write!(output, "{version}")?;
     }
+    output.write_all(b"\0")?;
+    for name in exports {
+        write!(output, "{name}\0")?;
+    }
+    output.write_all(b"\0")?;
+    Ok(imports)
+}
+
+fn run() -> ReadResult<()> {
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    let (arguments, static_crt) = match arguments.as_slice() {
+        [arguments @ .., flag] if flag == "--require-static-crt" => (arguments, true),
+        arguments => (arguments, false),
+    };
     let mut output = io::stdout().lock();
+    let imports = match arguments {
+        [mode, file, machine, prefix] if mode == "--inspect-c-header" => inspect_c_header(
+            file,
+            parse_machine(machine)?,
+            prefix,
+            static_crt,
+            &mut output,
+        )?,
+        [mode, ..] if mode == "--inspect-c-header" => {
+            return Err("Usage: sdk-windows-pe --inspect-c-header FILE MACHINE_HEX PREFIX [--require-static-crt]".into());
+        }
+        [file, machine] => inspect_named_exports(file, parse_machine(machine)?, static_crt)?,
+        _ => return Err("Usage: sdk-windows-pe FILE MACHINE_HEX [--require-static-crt]".into()),
+    };
     for name in imports {
-        output.write_all(name.as_bytes())?;
-        output.write_all(b"\0")?;
+        write!(output, "{name}\0")?;
     }
     output.flush()?;
     Ok(())

@@ -48,10 +48,10 @@ MACHO_INSPECTOR = Path("crates/macos-inspector/src/lib.rs")
 @contextmanager
 def framework_inspector(*, cwd=None, env=None):
     """Open the shared inspector for build inputs and staged frameworks."""
-    source = Path(__file__).resolve().parents[1] / MACHO_INSPECTOR
-    if not source.is_file() or source.resolve() != source:
-        raise ValueError("Expected ordinary Mach-O inspector source")
-    with rust_tools.macho_inspector(source.read_bytes(), cwd=cwd, env=env) as inspector:
+    root = Path(__file__).resolve().parents[1]
+    with rust_tools.macho_inspector(
+        root / MACHO_INSPECTOR, root / rust_tools.C_HEADER_SOURCE, cwd=cwd, env=env
+    ) as inspector:
         yield inspector
 
 
@@ -162,9 +162,9 @@ class XcframeworkBuilder(FfiProduct):
         root = Path(__file__).resolve().parents[1]
         return tool_input_hashes(
             Path(__file__), Path(rust_tools.__file__), Path(macos_framework.__file__)
-        ) | hashes([root / MACHO_INSPECTOR], root)
+        ) | hashes([root / MACHO_INSPECTOR, root / rust_tools.C_HEADER_SOURCE], root)
 
-    def _production_sources(self, inspector, *, expected_sha256):
+    def _production_sources(self, inspector, *, expected_sha256, expected_header_sha256):
         deps = [
             self.target_directory / target / "release" / ("lib" + self.library + ".d")
             for target in self.targets
@@ -175,6 +175,7 @@ class XcframeworkBuilder(FfiProduct):
             target_directory=self.target_directory,
             required=self.ffi.relative_to(self.root) / "src/lib.rs",
             expected_sha256=expected_sha256,
+            expected_header_sha256=expected_header_sha256,
         )
 
     def _input_roots(self, roots):
@@ -384,7 +385,14 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("Native ABI receipt differs from the public headers")
         if not inspect_native:
             if verified_abi is None:
-                verified_abi = self.abi_versions()[self._abi_getter]
+                with self._inspection_session(inspector, env) as inspect:
+                    _, verified_abi = inspect.read_c_header(
+                        b"\n".join(path.read_bytes() for path in self.headers),
+                        symbol_prefix=self.symbol_prefix,
+                        abi_macro=self._abi_getter.upper(),
+                        expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
+                        expected_header_sha256=tool_inputs[rust_tools.C_HEADER_SOURCE.as_posix()],
+                    )
             if abi_version != verified_abi:
                 raise ValueError("Native ABI receipt differs from the public headers")
         self._verify_framework(
@@ -435,6 +443,7 @@ class XcframeworkBuilder(FfiProduct):
             symbols, version = inspect.inspect_c_header(
                 binary,
                 expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
+                expected_header_sha256=receipt["toolInputs"][rust_tools.C_HEADER_SOURCE.as_posix()],
                 minimum_macos=self.minimum_macos,
                 install_name=self._install_name,
                 header=b"\n".join(path.read_bytes() for path in self.headers),
@@ -447,7 +456,7 @@ class XcframeworkBuilder(FfiProduct):
         self.probe_abi(library, env, expected_sha256=digest, abi_version=version)
         return symbols, version
 
-    def probe_abi(self, library, env, *, expected_sha256=None, abi_version=None):
+    def probe_abi(self, library, env, *, expected_sha256=None, abi_version):
         architecture = abi_probe_architecture()
         framework_directory = library.parent.parent
         probe_env = {name: value for name, value in env.items() if not name.startswith("DYLD_")}
@@ -459,7 +468,7 @@ class XcframeworkBuilder(FfiProduct):
                 compiler=["xcrun", "clang"],
                 libraries=[library],
                 env=probe_env,
-                abi_versions=None if abi_version is None else {self._abi_getter: abi_version},
+                abi_versions={self._abi_getter: abi_version},
                 flags=[
                     "-arch",
                     architecture,
@@ -556,7 +565,9 @@ class XcframeworkBuilder(FfiProduct):
             receipt_tool=receipt_tool,
         )
         production = self._production_sources(
-            inspector, expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()]
+            inspector,
+            expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
+            expected_header_sha256=tool_inputs[rust_tools.C_HEADER_SOURCE.as_posix()],
         )
         source_inputs, script_directories = self._input_snapshot(
             production, build_script_roots=script_roots

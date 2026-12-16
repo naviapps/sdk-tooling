@@ -10,6 +10,7 @@ from pathlib import Path
 from ..artifacts import build_lock, files, hashes
 from ..c_compiler import compile_c
 from ..c_headers import prepare_generated
+from ..rust_tools import C_HEADER_SOURCE
 from ..xcframework import (
     MACHO_INSPECTOR,
     framework_inspector,
@@ -135,7 +136,11 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
                 or receipt.read_bytes() != raw
             ):
                 raise ValueError("The C receipt changed while staging the installed framework")
-            return (*staged, record["toolInputs"][MACHO_INSPECTOR.as_posix()])
+            return (
+                *staged,
+                record["toolInputs"][MACHO_INSPECTOR.as_posix()],
+                record["toolInputs"][C_HEADER_SOURCE.as_posix()],
+            )
     raise ValueError("The C receipt must match a generated SDK product")
 
 
@@ -174,7 +179,7 @@ def _run_c(
     with scope as (tools_root, inspector, receipt_session):
         if tools_root != root:
             raise ValueError("Installed C tools belong to another SDK checkout")
-        install, installed, minimum_macos, inspector_sha256 = _stage_generated_c(
+        install, installed, minimum_macos, inspector_sha256, header_sha256 = _stage_generated_c(
             root, work, framework, receipt, inspector, receipt_session
         )
         env = _environment(work)
@@ -206,6 +211,7 @@ def _run_c(
             checkout=root,
             header=install / framework.name / "Headers" / header,
             expected_sha256=inspector_sha256,
+            expected_header_sha256=header_sha256,
         )
     arguments = c_arguments(client, owned) if c_arguments is not None else (owned,)
     runtime = run([str(binary), *map(str, arguments)], cwd=client, env=env)

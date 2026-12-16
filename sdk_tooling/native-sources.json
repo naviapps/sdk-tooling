@@ -1,6 +1,7 @@
 {
   "artifacts": "sdk_tooling/artifacts.py",
   "c-abi": "sdk_tooling/c_abi.py",
+  "c-header": "crates/c_header.rs",
   "cargo-build": "sdk_tooling/cargo_build.py",
   "cargo-build-receipt": "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
   "git-sources": "sdk_tooling/git_sources.py",

@@ -613,7 +613,10 @@ set `require_static_crt=True` or supply their own `allow_import` policy to
 Drivers that inspect several times during one product's acceptance can open
 `windows.pe_inspector` with the selected environment and target. It compiles the
 inspector on the first request and checks its source and executable bytes before
-and after every scan. Use `windows.inspect_pe` for a single inspection.
+and after every scan. Use `inspect_c_header` on that inspector to verify a DLL
+against its declared headers. It returns a `PEContract` containing the inspection
+and ABI versions. Use `windows.inspect_pe` when the caller already has explicit
+export names.
 
 Windows builds use a shared `FfiProduct` and `windows.build_library` for native
 MSVC compilation. Native selection verifies that the developer shell puts
@@ -628,12 +631,13 @@ supply source-policy fingerprints, portable PE/import inspection and extra packa
 layout. Shared code checks compiler pins, static CRT flags, source/dependency drift,
 owned output membership and transactional publication. It inspects the staged DLL
 after arranging the package and matches the DLL and import library to the build
-outputs before running the ABI probe. The PE inspection and ABI probe each run
-once per staged build. Publication verifies the same files and receipt. Receipts use
-`native-build.json` and record the backend. Windows runtime acceptance is a
-separate check. `verify_artifact` always rechecks retained bytes and
-source/tool policy; the caller supplies `inspect` for PE inspection and
-`environment` for dependency-source verification. It never executes Windows code.
+outputs before running the ABI probe. The PE inspector parses the C headers and
+supplies the version macros to the single runtime ABI probe. Publication and
+acceptance reuse that inspection when the files, headers and receipt still
+match. `native-build.json` records the backend. Windows runtime acceptance
+is a separate check. `verify_artifact` rechecks retained bytes, source/tool
+policy and DLL metadata. Pass `inspect` for SDK-specific import rules and
+`environment` for dependency-source verification.
 SDKs still own native input/rendering fixtures. See
 [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
 

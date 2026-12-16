@@ -8,11 +8,11 @@ import stat
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
-from functools import partial
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple
 
-from . import c_abi, rust_tools, windows_msvc, workspaces
+from . import rust_tools, windows_msvc, workspaces
 from .artifacts import (
     build_lock,
     copy_sha256,
@@ -29,6 +29,73 @@ from .registry_sources import RegistryArchiveIndex, RegistryInputs
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
 PE_INSPECTOR = Path("crates/windows-pe/src/lib.rs")
+
+
+class PEContract(NamedTuple):
+    inspection: dict
+    abi_versions: dict[str, int]
+
+
+class _PEInspector:
+    def __init__(self, tool, executable, target):
+        self._tool = tool
+        self._executable = executable
+        self._target = target
+
+    def _run(self, *args, input_bytes):
+        result = self._tool.run(*args, input_bytes=input_bytes)
+        if result.returncode == 2:
+            raise ValueError(result.stderr.decode().strip())
+        if result.returncode == 1 and result.stderr and not result.stdout:
+            raise OSError(result.stderr.decode().strip())
+        result.check_returncode()
+        return result.stdout.decode("ascii")
+
+    def _inspection(self, path, machine, exports, imports, allow_import):
+        if imports and not imports.endswith("\0"):
+            raise ValueError("Unexpected import list from the Windows PE inspector")
+        imports = imports.split("\0")[:-1]
+        for library in imports:
+            if allow_import is not None and not allow_import(library):
+                raise ValueError("Unexpected runtime dependency: " + library)
+        if self._target is not None:
+            print(f"Verified PE image {Path(path).name}.", flush=True)
+        return {"machine": hex(machine), "exports": exports, "imports": imports}
+
+    def __call__(self, path, machine, symbols, *, allow_import=None, require_static_crt=False):
+        names = sorted(symbols)
+        command, request = rust_tools.pe_inspection_request(
+            self._executable, path, machine, names, require_static_crt=require_static_crt
+        )
+        imports = self._run(*command[1:], input_bytes=request)
+        return self._inspection(path, machine, names, imports, allow_import)
+
+    def inspect_c_header(
+        self, path, machine, headers, symbol_prefix, *, allow_import=None, require_static_crt=False
+    ):
+        flags = ["--require-static-crt"] if require_static_crt else []
+        response = self._run(
+            "--inspect-c-header",
+            Path(path).absolute(),
+            f"{machine:x}",
+            symbol_prefix,
+            *flags,
+            input_bytes=b"\n".join(Path(header).read_bytes() for header in headers),
+        )
+        portable, _, rest = response.partition("\0")
+        windows, _, names = rest.partition("\0")
+        exports, separator, imports = names.partition("\0\0")
+        if not (
+            portable.isdecimal() and (not windows or windows.isdecimal()) and exports and separator
+        ):
+            raise ValueError("Unexpected C header contract from the Windows PE inspector")
+        versions = {symbol_prefix + "abi_version": int(portable)}
+        if windows:
+            versions[symbol_prefix + "windows_abi_version"] = int(windows)
+        return PEContract(
+            self._inspection(path, machine, exports.split("\0"), imports, allow_import),
+            versions,
+        )
 
 
 def require_pe_machine(path, architecture):
@@ -72,9 +139,9 @@ def supports_target(host, target):
 
 
 @contextmanager
-def pe_inspector(*, cwd=None, env=None, target=None, digest=None):
+def pe_inspector(*, cwd=None, env=None, target=None, digest=None, header_digest=None):
     """Compile the pinned PE inspector on demand for one acceptance transaction."""
-    source = Path(__file__).resolve().parents[1] / PE_INSPECTOR
+    root = Path(__file__).resolve().parents[1]
     rustc = env.get("RUSTC", "rustc") if env else "rustc"
     env = dict(os.environ if env is None else env)
     cwd = cwd or Path.cwd()
@@ -89,38 +156,22 @@ def pe_inspector(*, cwd=None, env=None, target=None, digest=None):
                 require_pe_machine(path, architecture)
                 print(f"Compiled PE inspector for {target}.", flush=True)
 
-        tool = rust_tools.StandaloneTool(
-            source,
+        tool, (source_sha256, header_sha256) = rust_tools.c_header_tool(
+            root / PE_INSPECTOR,
+            root / rust_tools.C_HEADER_SOURCE,
             executable,
             label="Windows PE inspector",
             cwd=cwd,
             env=env,
             rustc=rustc,
             target=target,
-            digest=digest,
             validate_executable=validate_executable,
         )
-
-        def inspect(path, machine, symbols, *, allow_import=None, require_static_crt=False):
-            named = sorted(symbols)
-            command, request = rust_tools.pe_inspection_request(
-                executable, path, machine, named, require_static_crt=require_static_crt
-            )
-            result = tool.run(*command[1:], input_bytes=request)
-            if result.returncode == 2:
-                raise ValueError(result.stderr.decode().strip())
-            if result.returncode == 1 and result.stderr and not result.stdout:
-                raise OSError(result.stderr.decode().strip())
-            result.check_returncode()
-            imports = result.stdout.decode("ascii").split("\0")[:-1]
-            for library in imports:
-                if allow_import is not None and not allow_import(library):
-                    raise ValueError("Unexpected runtime dependency: " + library)
-            if target is not None:
-                print(f"Verified PE image {Path(path).name}.", flush=True)
-            return {"machine": hex(machine), "exports": named, "imports": imports}
-
-        yield inspect
+        if (digest is not None and digest != source_sha256) or (
+            header_digest is not None and header_digest != header_sha256
+        ):
+            raise ValueError("The Windows PE inspector differs from its build input")
+        yield _PEInspector(tool, executable, target)
 
 
 def inspect_pe(
@@ -142,21 +193,14 @@ def inspect_pe(
         )
 
 
-def public_exports(headers, symbol_prefix):
-    """Read the declared C function names from the published headers."""
-    header = b"\n".join(Path(path).read_bytes() for path in headers)
-    expected = c_abi.function_names(header, symbol_prefix)
-    if not expected:
-        raise ValueError("The SDK's C header must declare public exports")
-    return expected
-
-
-def verify_library(library, headers, symbol_prefix, architecture="arm64", *, inspector=inspect_pe):
-    """Verify the native SDK's public ABI and static CRT from the DLL bytes."""
-    machine = MSVC_MACHINES[architecture]
-    expected = public_exports(headers, symbol_prefix)
-    inspector(Path(library), machine, expected, require_static_crt=True)
-    return expected
+def _inspect_library(builder, path, architecture, inspector):
+    return inspector.inspect_c_header(
+        path,
+        MSVC_MACHINES[architecture],
+        builder.abi_headers(windows=True),
+        builder.symbol_prefix,
+        require_static_crt=True,
+    )
 
 
 def tool_inputs():
@@ -167,7 +211,9 @@ def tool_inputs():
         source.with_name("rust_tools.py"),
         source.with_name("windows_msvc.py"),
     )
-    return tool_input_hashes(source, *support) | hashes([root / PE_INSPECTOR], root)
+    return tool_input_hashes(source, *support) | hashes(
+        [root / PE_INSPECTOR, root / rust_tools.C_HEADER_SOURCE], root
+    )
 
 
 def _output(builder, architecture, output_root):
@@ -262,6 +308,7 @@ def _verify_receipt(
     archive_index=None,
     registry_inputs=None,
     expected_receipt_sha256=None,
+    verified_contract=None,
 ):
     target = MSVC_TARGETS[architecture]
     receipt_path = destination / "native-build.json"
@@ -302,15 +349,30 @@ def _verify_receipt(
             if expected_receipt_sha256 is None
             else "The Windows native build changed during acceptance"
         )
+    if verified_contract is None:
+        library = destination / (builder.library + ".dll")
+        if inspect is not None:
+            verified_contract = inspect(library)
+        else:
+            with pe_inspector(
+                cwd=builder.root,
+                env=environment,
+                digest=tools[PE_INSPECTOR.as_posix()],
+                header_digest=tools[rust_tools.C_HEADER_SOURCE.as_posix()],
+            ) as scanner:
+                verified_contract = _inspect_library(builder, library, architecture, scanner)
     versions = receipt.get("abiVersions")
     if (
         not isinstance(versions, dict)
         or any(type(value) is not int for value in versions.values())
-        or versions != builder.abi_versions(windows=True)
+        or versions != verified_contract.abi_versions
         or receipt.get("abiProbeArchitecture") != architecture
     ):
         raise ValueError("Windows native ABI receipt differs from the public headers or target")
-    if inspect and receipt.get("inspection") != inspect(destination / (builder.library + ".dll")):
+    if (
+        receipt.get("inspection") != verified_contract.inspection
+        or receipt.get("exports") != verified_contract.inspection["exports"]
+    ):
         raise ValueError("Windows native inspection differs from its receipt")
     if environment is not None:
         options = {"archive_index": archive_index} if archive_index is not None else {}
@@ -334,7 +396,9 @@ def _native_file_identity(path):
     return info.st_dev, info.st_ino, info.st_mode
 
 
-def probe_abi(builder, library, import_library, tools, env, architecture, *, expected_sha256):
+def probe_abi(
+    builder, library, import_library, tools, env, architecture, *, expected_sha256, abi_versions
+):
     """Execute only version getters with the exact staged target DLL bytes."""
     with workspaces.temporary_workspace(library.parent.parent, prefix="abi-") as work:
         dll = stage_native(library, work / library.name, expected_sha256=expected_sha256[0])
@@ -348,6 +412,7 @@ def probe_abi(builder, library, import_library, tools, env, architecture, *, exp
             env=env,
             windows=True,
             flags=["/MT"],
+            abi_versions=abi_versions,
         )
         require_pe_machine(executable, architecture)
         if (file_sha256(dll), file_sha256(lib)) != expected_sha256:
@@ -392,7 +457,7 @@ def build_library(
         inspect=inspect,
         stage_extra=stage_extra,
         archive_index=archive_index,
-    ) as (destination, _):
+    ) as (destination, _, _):
         return destination
 
 
@@ -545,27 +610,17 @@ def _built_artifact(
                         with path.open("xb") as output:
                             output.write(content)
 
-                inspection = (
-                    inspect(staged_dll)
-                    if inspect
-                    else {
-                        "exports": sorted(
-                            verify_library(
-                                staged_dll,
-                                (builder.ffi / "include").rglob("*.h"),
-                                builder.symbol_prefix,
-                                architecture,
-                                inspector=partial(
-                                    inspect_pe,
-                                    cwd=builder.root,
-                                    env=env,
-                                    target=target,
-                                    digest=tools_before[PE_INSPECTOR.as_posix()],
-                                ),
-                            )
-                        )
-                    }
-                )
+                if inspect is not None:
+                    contract = inspect(staged_dll)
+                else:
+                    with pe_inspector(
+                        cwd=builder.root,
+                        env=env,
+                        target=target,
+                        digest=tools_before[PE_INSPECTOR.as_posix()],
+                        header_digest=tools_before[rust_tools.C_HEADER_SOURCE.as_posix()],
+                    ) as scanner:
+                        contract = _inspect_library(builder, staged_dll, architecture, scanner)
                 verify_staged_image_identities()
                 # The probe verifies the staged bytes while preparing its own copies.
                 probe_abi(
@@ -576,6 +631,7 @@ def _built_artifact(
                     env,
                     architecture,
                     expected_sha256=expected,
+                    abi_versions=contract.abi_versions,
                 )
                 runtime_after, compiler_after = builder.capture_runtime_notices(env)
                 if (
@@ -608,9 +664,9 @@ def _built_artifact(
                     cargoBuild={target: units},
                     toolInputs=tools_before,
                     outputs=outputs,
-                    inspection=inspection,
-                    exports=inspection["exports"],
-                    abiVersions=builder.abi_versions(windows=True),
+                    inspection=contract.inspection,
+                    exports=contract.inspection["exports"],
+                    abiVersions=contract.abi_versions,
                     abiProbeArchitecture=architecture,
                     toolchain=toolchain,
                     crt="static",
@@ -636,6 +692,7 @@ def _built_artifact(
                         source_inputs=inputs_for,
                         environment=env,
                         registry_inputs=registry_inputs,
+                        verified_contract=contract,
                     )
                     # Cover both dependency and notice inputs after checking the installed graph.
                     registry_inputs.reverify()
@@ -646,4 +703,4 @@ def _built_artifact(
                         raise ValueError("Installed Windows DLL or import library changed identity")
 
                 publish(stage, destination, verify_publication)
-        yield destination, receipt_tool
+        yield destination, receipt_tool, contract

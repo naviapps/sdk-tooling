@@ -13,30 +13,6 @@ from sdk_tooling.registry_sources import RegistryArchiveIndex
 from sdk_tooling.xcframework import xcframework
 
 
-class CAbiTests(unittest.TestCase):
-    def test_abi_version_requires_one_uint32_literal(self):
-        macro = "FIXTURE_ABI_VERSION"
-        header = b"\t# define\tFIXTURE_ABI_VERSION\t4294967295u\t\r\n"
-        self.assertEqual(c_abi.abi_version(header, macro), 0xFFFF_FFFF)
-        for invalid in (
-            b"#define FIXTURE_ABI_VERSION 4294967296\n",
-            b"#define FIXTURE_ABI_VERSION 0\n",
-            b'#define FIXTURE_ABI_VERSION 7 "string"\n',
-            header + b"#define FIXTURE_ABI_VERSION expression\n",
-            b"/*\n#define FIXTURE_ABI_VERSION 7\n*/\n",
-        ):
-            with self.subTest(header=invalid), self.assertRaisesRegex(ValueError, macro):
-                c_abi.abi_version(invalid, macro)
-
-    def test_export_requires_a_nonempty_suffix_and_ignores_literals(self):
-        header = (
-            b'#define URL "https://example.test/fixture_hidden()"\n'
-            b"void fixture_(void);\n"
-            b"void fixture_public(void);\n"
-        )
-        self.assertEqual(c_abi.function_names(header, "fixture_"), {"fixture_public"})
-
-
 class CHeaderTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory(prefix="C headers "))

@@ -28,6 +28,7 @@ include = ["/sdk_tooling", "/ci/run_sdk_tooling.py", "/.dprint.json", "/.swiftli
 [tool.hatch.build.targets.wheel]
 include = [
   "/sdk_tooling",
+  "/crates/c_header.rs",
   "/crates/*/src/main.rs",
   "/crates/*/src/lib.rs",
   "/crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
@@ -38,6 +39,7 @@ include = [
 ".swiftlint.yml" = "sdk_tooling/policies/swiftlint.yml"
 
 [tool.hatch.build.force-include]
+"crates/c_header.rs" = "crates/c_header.rs"
 "crates/cargo-consumer-identity/src/main.rs" = "crates/cargo-consumer-identity/src/main.rs"
 "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs" = "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs"
 "crates/macos-inspector/src/lib.rs" = "crates/macos-inspector/src/lib.rs"

@@ -115,6 +115,7 @@ def support_inputs(root=None):
         ),
         _TOOLING_ROOT / "crates/cargo-consumer-identity/src/main.rs",
         _TOOLING_ROOT / "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
+        _TOOLING_ROOT / "crates/c_header.rs",
         _TOOLING_ROOT / "crates/macos-inspector/src/lib.rs",
         _TOOLING_ROOT / "crates/windows-pe/src/lib.rs",
     ]

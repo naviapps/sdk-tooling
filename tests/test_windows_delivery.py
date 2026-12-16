@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, DEFAULT, call, patch, sentinel
 
-from sdk_tooling import artifacts, windows_delivery
+from sdk_tooling import artifacts, windows, windows_delivery
 from sdk_tooling.registry_sources import RegistryArchiveIndex
 
 
@@ -251,7 +251,9 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.public_header = ffi / "include" / "windows" / "fixture.h"
         self.public_header.parent.mkdir(parents=True)
         self.public_header.write_bytes(b"accepted nested header")
-        versions = {"fixture_abi_version": 1}
+        self.native_contract = windows.PEContract(
+            {"exports": ["fixture_abi_version"]}, {"fixture_abi_version": 1}
+        )
         self.native_receipt = {
             "schema": 2,
             "target": windows_delivery.TARGET,
@@ -265,7 +267,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             "exports": ["fixture_abi_version"],
             "inspection": {"exports": ["fixture_abi_version"]},
             "abiProbeArchitecture": "x64",
-            "abiVersions": versions,
+            "abiVersions": dict(self.native_contract.abi_versions),
             "dependencies": {},
             "outputs": artifacts.hashes((self.dll, self.imports), self.built),
             "inputs": artifacts.hashes([self.public_header], self.root),
@@ -291,7 +293,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.windows["native_msvc_environment"].return_value = self.env, self.tools
         self.windows["host_architecture"].return_value = "arm64"
         self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: nullcontext(
-            (self.built, sentinel.receipt_tool)
+            (self.built, sentinel.receipt_tool, self.native_contract)
         )
         self.native = SimpleNamespace(
             library="fixture",
@@ -300,7 +302,6 @@ class WindowsAcceptanceTests(unittest.TestCase):
             ffi=ffi,
             root=self.root,
             abi_headers=lambda *, windows: [self.public_header],
-            abi_versions=lambda *, windows: versions,
             build_sources=lambda: self.native_receipt["inputs"],
             dependency_provenance=lambda *_args, **_options: {},
         )
@@ -425,7 +426,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             return self.native_receipt["inputs"]
 
         def inspect(_library):
-            return {"exports": self.native_receipt["exports"]}
+            return self.native_contract
 
         def stage_extra(stage, _notices):
             (stage / "include").mkdir()
@@ -438,7 +439,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 built = output_root / windows_delivery.RID
                 shutil.copytree(self.built, built)
                 self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: nullcontext(
-                    (built, sentinel.receipt_tool)
+                    (built, sentinel.receipt_tool, self.native_contract)
                 )
                 receipt_name = f"fixture-{product}-windows.json"
                 self.accept(
@@ -480,7 +481,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                             "x64",
                             environment=self.env,
                             receipt_tool=sentinel.receipt_tool,
-                            inspect=inspect,
+                            verified_contract=self.native_contract,
                             **options,
                         ),
                         call(
@@ -489,6 +490,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                             environment=self.env,
                             receipt_tool=sentinel.receipt_tool,
                             expected_receipt_sha256=artifacts.file_sha256(self.native_record),
+                            verified_contract=self.native_contract,
                             **options,
                         ),
                     ],

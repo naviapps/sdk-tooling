@@ -34,6 +34,11 @@ from tests.cargo_build_fixtures import FIXTURE_PACKAGE, FIXTURE_UNIT, fixture_de
 from tests.filesystem_fixtures import write_pe
 
 FIXTURE_COMPILER_REVISION = "a" * 40
+FIXTURE_ABI_VERSIONS = {"fixture_abi_version": 1}
+
+
+def fixture_contract(_library):
+    return windows.PEContract({"exports": ["fixture_run"]}, FIXTURE_ABI_VERSIONS)
 
 
 def compiler_report(host, revision=FIXTURE_COMPILER_REVISION):
@@ -86,7 +91,6 @@ class WindowsToolsTests(unittest.TestCase):
                 package="fixture-ffi",
                 library="fixture",
                 build_sources=lambda: sources,
-                abi_versions=lambda windows: {"fixture_abi_version": 1},
             )
             destination = root / ".native-build/windows/win-arm64"
             destination.mkdir(parents=True)
@@ -101,28 +105,39 @@ class WindowsToolsTests(unittest.TestCase):
                 outputs=hashes(files(destination), destination),
                 dependencies=fixture_dependencies("aarch64-pc-windows-msvc"),
                 cargoBuild={"aarch64-pc-windows-msvc": [FIXTURE_UNIT]},
-                abiVersions={"fixture_abi_version": 1},
+                inspection=fixture_contract(library).inspection,
+                exports=["fixture_run"],
+                abiVersions=FIXTURE_ABI_VERSIONS,
                 abiProbeArchitecture="arm64",
             )
+
+            def verify():
+                return verify_artifact(builder, inspect=fixture_contract)
+
             (destination / "native-build.json").write_text(json.dumps(receipt))
-            self.assertEqual(verify_artifact(builder)[0], destination)
-            abi_probe = dict(receipt, abiProbeArchitecture="x64")
-            (destination / "native-build.json").write_text(json.dumps(abi_probe))
-            with self.assertRaisesRegex(ValueError, "ABI receipt"):
-                verify_artifact(builder)
+            self.assertEqual(verify()[0], destination)
+            for change, diagnostic in (
+                ({"abiProbeArchitecture": "x64"}, "ABI receipt"),
+                ({"abiVersions": {"fixture_abi_version": 2}}, "ABI receipt"),
+                ({"exports": ["fixture_other"]}, "inspection differs"),
+            ):
+                with self.subTest(change=change):
+                    (destination / "native-build.json").write_text(json.dumps(receipt | change))
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        verify()
             bad_unit = dict(FIXTURE_UNIT, compilation="host")
             wrong_compilation = dict(receipt, cargoBuild={receipt["target"]: [bad_unit]})
             (destination / "native-build.json").write_text(json.dumps(wrong_compilation))
             with self.assertRaisesRegex(ValueError, "ordered native build"):
-                verify_artifact(builder)
+                verify()
             (destination / "native-build.json").write_text(json.dumps(receipt))
             sources["runtime.rs"] = "changed source"
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
-                verify_artifact(builder)
+                verify()
             sources.update(receipt["inputs"])
             library.write_bytes(b"changed DLL")
             with self.assertRaisesRegex(ValueError, "differs from its receipt"):
-                verify_artifact(builder)
+                verify()
             with self.assertRaisesRegex(ValueError, "explicitly"):
                 verify_artifact(builder, "unknown")
 
@@ -477,7 +492,6 @@ class WindowsPublicationTests(unittest.TestCase):
                     "ThirdParty/registry-notices.json": b'[{"directory": "fixture-1.0.0"}]\n',
                 }
             ),
-            abi_versions=lambda windows: {"fixture_abi_version": 1},
             build_sources=lambda: {"runtime.rs": "first"},
             dependency_provenance=Mock(
                 side_effect=lambda env, targets, **_: fixture_dependencies(*targets)
@@ -532,6 +546,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 {},
                 "x64",
                 expected_sha256=(file_sha256(library), file_sha256(imports)),
+                abi_versions=FIXTURE_ABI_VERSIONS,
             )
         builder.compile_abi_probe.assert_not_called()
         builder.run_abi_probe.assert_not_called()
@@ -561,6 +576,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 {},
                 "x64",
                 expected_sha256=(file_sha256(library), file_sha256(imports)),
+                abi_versions=FIXTURE_ABI_VERSIONS,
             )
         builder.run_abi_probe.assert_not_called()
         self.assertEqual(list(root.iterdir()), [output])
@@ -578,6 +594,7 @@ class WindowsPublicationTests(unittest.TestCase):
             self.assertEqual(libraries[0].read_bytes(), imports.read_bytes())
             self.assertEqual(libraries[0].parent, executable.parent)
             self.assertTrue(kwargs["windows"])
+            self.assertEqual(kwargs["abi_versions"], FIXTURE_ABI_VERSIONS)
             write_pe(executable, 0x8664)
             return executable
 
@@ -611,6 +628,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 {},
                 "x64",
                 expected_sha256=(file_sha256(library), file_sha256(imports)),
+                abi_versions=FIXTURE_ABI_VERSIONS,
             )
         wait.assert_called_once()
         self.assertEqual(library.read_bytes(), b"known DLL")
@@ -629,7 +647,7 @@ class WindowsPublicationTests(unittest.TestCase):
         return [FIXTURE_UNIT]
 
     def build(self, builder, *, environment=None, probe=None, **options):
-        options.setdefault("inspect", lambda path: {"exports": ["fixture_run"]})
+        options.setdefault("inspect", fixture_contract)
         target = MSVC_TARGETS[options.get("architecture", "arm64")]
         with (
             patch.object(windows, "sys", SimpleNamespace(platform="win32")),
@@ -722,7 +740,11 @@ class WindowsPublicationTests(unittest.TestCase):
             events[0][0].write_bytes(b"replaced helper")
             return {}
 
-        inspect = Mock(return_value={"exports": ["fixture_abi_version"]})
+        inspect = Mock(
+            return_value=windows.PEContract(
+                {"exports": ["fixture_abi_version"]}, FIXTURE_ABI_VERSIONS
+            )
+        )
 
         def accept(**options):
             return windows_delivery.accept_x64(
@@ -762,11 +784,10 @@ class WindowsPublicationTests(unittest.TestCase):
             self.assertEqual(
                 events, [(executable, step) for step in ("compile", "record", "verify")]
             )
-            self.assertEqual(inspect.call_count, 2)
-            staged, installed = [call.args[0] for call in inspect.call_args_list]
+            inspect.assert_called_once()
+            staged = inspect.call_args.args[0]
             self.assertEqual(staged.name, "fixture.dll")
-            self.assertEqual(installed, root / ".native-build/windows/win-x64/fixture.dll")
-            self.assertNotEqual(staged, installed)
+            self.assertTrue(staged.parent.parent.name.startswith("stage-"))
             self.assertFalse(executable.parent.exists())
             self.assertEqual(select_msvc.call_count, 2)
 
@@ -787,6 +808,8 @@ class WindowsPublicationTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         builder = self.fixture(root)
         inspection = {"exports": ["fixture_run"], "imports": ["kernel32.dll"]}
+        abi_versions = FIXTURE_ABI_VERSIONS | {"fixture_windows_abi_version": 3}
+        contract = windows.PEContract(inspection, abi_versions)
         events = []
 
         def arrange(stage, _):
@@ -797,49 +820,73 @@ class WindowsPublicationTests(unittest.TestCase):
             events.append("inspect")
             self.assertTrue(library.parent.parent.name.startswith("stage-"))
             self.assertEqual(library.with_name("layout.txt").read_bytes(), b"ready")
-            return inspection
+            return contract
 
-        def probe(_, library, imports, tools, env, architecture, *, expected_sha256):
+        def probe(_, library, imports, tools, env, architecture, *, expected_sha256, abi_versions):
             events.append("probe")
             self.assertEqual(expected_sha256, (file_sha256(library), file_sha256(imports)))
+            self.assertEqual(abi_versions, contract.abi_versions)
 
         built = self.build(builder, inspect=inspect, stage_extra=arrange, probe=probe)
         self.assertEqual(events, ["layout", "inspect", "probe"])
-        reverify = Mock(return_value=inspection)
+        reverify = Mock(return_value=contract)
         _, receipt = verify_artifact(builder, inspect=reverify)
         reverify.assert_called_once_with(built / "fixture.dll")
         self.assertEqual(receipt["inspection"], inspection)
+        self.assertEqual(receipt["abiVersions"], abi_versions)
 
-    def test_default_pe_verification_uses_the_staged_dll_and_public_exports(self):
+    def test_default_pe_verification_uses_the_staged_dll_and_public_headers(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         builder = self.fixture(root)
         include = builder.ffi / "include"
         include.mkdir(parents=True)
-        (include / "fixture.h").write_text("int fixture_run(void);\n")
+        header = include / "fixture.h"
+        header.write_text("#define FIXTURE_ABI_VERSION 1u\nint fixture_run(void);\n")
+        builder.abi_headers = Mock(return_value=[header])
         selected = root / "selected" / builder.rustc.name
         selected.parent.mkdir()
         selected.touch(mode=0o755)
         environment = {"CARGO_BUILD_RUSTC": str(selected)}
 
-        with patch("sdk_tooling.windows.inspect_pe", return_value={"imports": []}) as inspect:
+        contract = fixture_contract(None)
+        scanner = Mock()
+        scanner.inspect_c_header.return_value = contract
+        with patch(
+            "sdk_tooling.windows.pe_inspector", return_value=nullcontext(scanner)
+        ) as open_inspector:
             built = self.build(builder, inspect=None, environment=environment)
-        inspect.assert_called_once()
-        library, machine, symbols = inspect.call_args.args
-        self.assertTrue(library.parent.parent.name.startswith("stage-"))
-        self.assertEqual(library.name, "fixture.dll")
-        self.assertEqual((machine, symbols), (0xAA64, {"fixture_run"}))
-        self.assertTrue(inspect.call_args.kwargs["require_static_crt"])
+            open_inspector.assert_called_once()
+            scanner.inspect_c_header.assert_called_once()
+            library = scanner.inspect_c_header.call_args.args[0]
+            self.assertTrue(library.parent.parent.name.startswith("stage-"))
+            self.assertEqual(library.name, "fixture.dll")
+            scanner.inspect_c_header.assert_called_once_with(
+                library, 0xAA64, [header], "fixture_", require_static_crt=True
+            )
+            builder.abi_headers.assert_called_once_with(windows=True)
+            selected_environment = open_inspector.call_args.kwargs["env"]
+            _, receipt = verify_artifact(builder)
+        self.assertEqual(open_inspector.call_count, 2)
+        self.assertEqual(scanner.inspect_c_header.call_count, 2)
+        scanner.inspect_c_header.assert_called_with(
+            built / "fixture.dll", 0xAA64, [header], "fixture_", require_static_crt=True
+        )
+        tools = receipt["toolInputs"]
+        for invocation in open_inspector.call_args_list:
+            self.assertEqual(invocation.kwargs["digest"], tools[windows.PE_INSPECTOR.as_posix()])
+            self.assertEqual(
+                invocation.kwargs["header_digest"], tools[rust_tools.C_HEADER_SOURCE.as_posix()]
+            )
         for env in [
-            inspect.call_args.kwargs["env"],
+            selected_environment,
             builder.prepare_dependencies.call_args.args[0],
             *(call.args[0] for call in builder.capture_runtime_notices.call_args_list),
         ]:
             self.assertEqual(env["RUSTC"], str(selected))
             self.assertNotIn("CARGO_BUILD_RUSTC", env)
         self.assertEqual(environment, {"CARGO_BUILD_RUSTC": str(selected)})
-        _, receipt = verify_artifact(builder)
         self.assertEqual(built.name, "win-arm64")
-        self.assertEqual(receipt["inspection"], {"exports": ["fixture_run"]})
+        self.assertEqual(receipt["inspection"], contract.inspection)
 
     def test_staged_images_are_bound_before_layout_and_inspection(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -865,7 +912,7 @@ class WindowsPublicationTests(unittest.TestCase):
                     replacement = image.with_suffix(".replacement")
                     replacement.write_bytes(image.read_bytes())
                     replacement.replace(image)
-                    return {"exports": ["fixture_run"]}
+                    return fixture_contract(library)
 
                 probe = Mock()
                 with self.assertRaisesRegex(
@@ -887,7 +934,7 @@ class WindowsPublicationTests(unittest.TestCase):
 
                 def inspect(library):
                     library.with_name(changed).write_bytes(b"changed in place")
-                    return {"exports": ["fixture_run"]}
+                    return fixture_contract(library)
 
                 with self.assertRaisesRegex(
                     ValueError, "Native staging changed the accepted artifact bytes"
@@ -935,17 +982,27 @@ class WindowsPublicationTests(unittest.TestCase):
                 self.assertEqual(
                     (result / "ThirdParty/notice.txt").read_bytes(), b"original\r\nnotice"
                 )
-                _, receipt = verify_artifact(builder, output_root=parent, environment={})
+                _, receipt = verify_artifact(
+                    builder, output_root=parent, environment={}, inspect=fixture_contract
+                )
                 self.assertFalse(receipt["windowsRuntimeTested"])
                 self.assertNotIn("archive_index", builder.dependency_provenance.call_args.kwargs)
-                verify_artifact(builder, output_root=parent, environment={}, archive_index=index)
+                verify_artifact(
+                    builder,
+                    output_root=parent,
+                    environment={},
+                    archive_index=index,
+                    inspect=fixture_contract,
+                )
                 self.assertIs(
                     builder.dependency_provenance.call_args.kwargs["archive_index"], index
                 )
             self.assertIsNot(*indices)
             builder.dependency_provenance = lambda env, targets: {"source": "changed"}
             with self.assertRaisesRegex(ValueError, "dependency source"):
-                verify_artifact(builder, output_root=parents[0], environment={})
+                verify_artifact(
+                    builder, output_root=parents[0], environment={}, inspect=fixture_contract
+                )
 
     def test_windows_artifact_contains_notice_snapshot_without_writing_source(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -1164,7 +1221,7 @@ class WindowsPublicationTests(unittest.TestCase):
                         selected_tools,
                         "x64",
                         native_host="arm64",
-                        inspect=lambda path: {"exports": ["fixture_run"]},
+                        inspect=fixture_contract,
                     )
 
                 if failure:
@@ -1200,7 +1257,9 @@ class WindowsPublicationTests(unittest.TestCase):
                         "fixture-ffi",
                         "fixture",
                     )
-                    _, receipt = verify_artifact(builder, "x64", environment=env)
+                    _, receipt = verify_artifact(
+                        builder, "x64", environment=env, inspect=fixture_contract
+                    )
                     self.assertEqual(receipt["compiler"], pinned)
                     reopened.verify.assert_called_once_with(
                         {x64: [FIXTURE_UNIT]},

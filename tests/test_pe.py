@@ -124,7 +124,7 @@ class PEInspection(unittest.TestCase):
             self.assertFalse(executable.exists())
 
     def test_pe_inspector_rejects_drift_before_or_during_a_later_scan(self):
-        for file in ("source", "executable"):
+        for file in ("source", "shared C header source", "executable"):
             for during_scan in (False, True):
                 with self.subTest(file=file, during_scan=during_scan):
                     self._check_inspector_drift(file, during_scan)
@@ -132,12 +132,16 @@ class PEInspection(unittest.TestCase):
     def _check_inspector_drift(self, file, during_scan):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            source = root / "pe.rs"
-            source.write_bytes(b"original source")
-            paths = {"source": source}
+            source = root / "windows-pe/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b'#[path = "../../c_header.rs"]\nmod c_header;\nfn main() {}\n')
+            shared = root / "c_header.rs"
+            shared.write_bytes(b"fn shared_fixture() {}\n")
+            paths = {"source": source, "shared C header source": shared}
 
             def run(command, **options):
                 if "-o" in command:
+                    self.assertIn(shared.read_bytes(), options["input"])
                     executable = command[command.index("-o") + 1]
                     executable.write_bytes(b"compiled tool")
                     paths["executable"] = executable
@@ -148,6 +152,7 @@ class PEInspection(unittest.TestCase):
 
             with (
                 patch.object(sdk, "PE_INSPECTOR", source),
+                patch.object(rust_tools, "C_HEADER_SOURCE", shared),
                 patch.object(sdk.subprocess, "run", side_effect=run) as launch,
                 sdk.pe_inspector() as inspect,
             ):
@@ -239,25 +244,50 @@ class PEInspection(unittest.TestCase):
         self.assertEqual(self.inspect(data)["imports"], [])
 
     def test_native_verifier_uses_the_dll_bytes_and_preserves_static_crt_policy(self):
+        names = [b"pgr_abi_version", b"pgr_windows_abi_version"]
+        exports = [(name, index) for index, name in enumerate(names)]
+
+        def image(machine=0xAA64, imported=b"KERNEL32.dll"):
+            data = fixture(machine, imported)
+            export_table(data, exports, [0x1400, 0x1420])
+            return data
+
         with tempfile.TemporaryDirectory() as temporary:
             library = Path(temporary) / "fixture.dll"
             header = Path(temporary) / "ffi.h"
-            header.write_text("void pgr_test(void);", encoding="utf-8")
+            header.write_bytes(b"#define PGR_ABI_VERSION 17u\nuint32_t pgr_abi_version(void);")
+            extension = Path(temporary) / "ffi_windows.h"
+            extension.write_bytes(
+                b"#define PGR_WINDOWS_ABI_VERSION 3U\nuint32_t pgr_windows_abi_version(void);\n"
+            )
+            scan = type(self).inspect_fixture
 
-            with (
-                patch.object(sdk.subprocess, "check_output", side_effect=AssertionError),
-                sdk.pe_inspector() as scan,
-            ):
+            with patch.object(sdk.subprocess, "check_output", side_effect=AssertionError):
 
-                def verify():
-                    return sdk.verify_library(str(library), [header], "pgr_", inspector=scan)
+                def verify(*, require_static_crt=True):
+                    return scan.inspect_c_header(
+                        library,
+                        0xAA64,
+                        (header, extension),
+                        "pgr_",
+                        require_static_crt=require_static_crt,
+                    )
 
-                library.write_bytes(fixture(0xAA64))
-                self.assertEqual(verify(), {"pgr_test"})
-                ordinal_only = fixture(0xAA64)
-                export_table(ordinal_only, [(b"pgr_test", 0)], [0x1400, 0x1420])
+                library.write_bytes(image())
+                inspection = {
+                    "machine": "0xaa64",
+                    "exports": [name.decode("ascii") for name in names],
+                    "imports": ["kernel32.dll"],
+                }
+                versions = {"pgr_abi_version": 17, "pgr_windows_abi_version": 3}
+                self.assertEqual(verify(), sdk.PEContract(inspection, versions))
+                extension.write_bytes(extension.read_bytes().replace(b"3U", b"4U"))
+                self.assertEqual(verify().abi_versions, versions | {"pgr_windows_abi_version": 4})
+
+                ordinal_only = image()
+                export_table(ordinal_only, exports, [0x1400, 0x1420, 0x1440])
                 for data, diagnostic in (
-                    (fixture(), "target-native"),
+                    (image(0x8664), "target-native"),
                     (fixture(0xAA64, exported=b"foreign"), "C header"),
                     (ordinal_only, "Ordinal-only"),
                 ):
@@ -272,9 +302,9 @@ class PEInspection(unittest.TestCase):
                     b"api-ms-win-crt-runtime-l1-1-0.dll",
                 ):
                     with self.subTest(imported=imported):
-                        library.write_bytes(fixture(0xAA64, imported=imported))
+                        library.write_bytes(image(imported=imported))
                         self.assertEqual(
-                            scan(library, 0xAA64, ["pgr_test"])["imports"],
+                            verify(require_static_crt=False).inspection["imports"],
                             [imported.decode("ascii").lower()],
                         )
                         with self.assertRaisesRegex(ValueError, "VC/UCRT runtime"):

@@ -1,45 +1,7 @@
-"""Render and read declarations from C headers shared by native producers."""
+"""Generate C headers and module maps for native producers."""
 
-import re
 import subprocess
 from pathlib import Path
-
-_C_NON_CODE = re.compile(
-    r"(?P<comment>/\*.*?\*/|//[^\r\n]*)|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'",
-    re.DOTALL,
-)
-
-
-def _code(header, *, keep_literals=False):
-    def replace(token):
-        if keep_literals and token.lastgroup != "comment":
-            return token[0]
-        return re.sub(r"[^\r\n]+", " ", token[0])
-
-    return _C_NON_CODE.sub(replace, header.decode("utf-8"))
-
-
-def function_names(header: bytes, prefix: str) -> set[str]:
-    """Find generated function names with a nonempty suffix after the given prefix."""
-    if not re.fullmatch(r"[A-Za-z_]\w*", prefix, flags=re.ASCII):
-        raise ValueError("A C identifier prefix is required")
-    return set(re.findall(rf"\b({re.escape(prefix)}\w+)\s*\(", _code(header), flags=re.ASCII))
-
-
-def abi_version(header: bytes, macro: str) -> int:
-    """Read one ABI version macro whose value is a positive uint32 literal."""
-    values = re.findall(
-        rf"^[ \t]*#[ \t]*define[ \t]+{re.escape(macro)}\b([^\r\n]*)",
-        _code(header, keep_literals=True),
-        flags=re.MULTILINE | re.ASCII,
-    )
-    if len(values) == 1 and (
-        literal := re.fullmatch(r"[ \t]+([1-9][0-9]{0,9})[uU]?[ \t]*", values[0])
-    ):
-        version = int(literal[1])
-        if version <= 0xFFFF_FFFF:
-            return version
-    raise ValueError(f"Declare one positive uint32 ABI version in {macro}")
 
 
 def module_map(module: str, header: str, *, umbrella: bool) -> bytes:
