@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,6 +51,7 @@ class MacOSCacheKeyTests(unittest.TestCase):
         }
         self.committed = '[tasks.sdk-tooling]\nrun = "uvx sdk-tooling"'
         self.effective = {}
+        self.unset_jobs = False
         self.task = {}
         self.tooling_inputs = {"macos-source": "fixture"}
         self.producer = SimpleNamespace(
@@ -72,7 +74,7 @@ class MacOSCacheKeyTests(unittest.TestCase):
         (root / "mise.toml").write_text(self.committed)
         self.producer.root = root
 
-    def probe(self, command, *, cwd, **_kwargs):
+    def probe(self, command, *, cwd, env, **_kwargs):
         arguments = command[1:]
         if command[0] == "git":
             return self.committed
@@ -92,6 +94,10 @@ class MacOSCacheKeyTests(unittest.TestCase):
             return "sh -o errexit -c"
         if arguments == ("env", "--json"):
             return json.dumps(self.effective)
+        if arguments == ("exec", "--", "/usr/bin/printenv", "CARGO_BUILD_JOBS"):
+            if self.unset_jobs:
+                raise subprocess.CalledProcessError(1, command)
+            return (env | self.effective)["CARGO_BUILD_JOBS"] + "\n"
         if arguments == ("--print", "sysroot"):
             return str(self.sysroot)
         if arguments[:1] == ("--find",):
@@ -134,7 +140,44 @@ class MacOSCacheKeyTests(unittest.TestCase):
         (self.sysroot / "lib/rustlib/x86_64-apple-darwin/lib/libstd.rlib").write_text("new runtime")
         self.assertNotEqual(self.key(), compiler_key)
 
+    def test_cargo_job_count_follows_the_effective_environment(self):
+        default = self.key()
+        self.assertIsNotNone(default)
+        self.environment["CARGO_BUILD_JOBS"] = "2"
+        two_jobs = self.key()
+        self.assertIsNotNone(two_jobs)
+        self.assertNotEqual(two_jobs, default)
+
+        self.environment["CARGO_BUILD_JOBS"] = "3"
+        three_jobs = self.key()
+        self.assertIsNotNone(three_jobs)
+        self.assertNotEqual(three_jobs, two_jobs)
+        self.assertNotEqual(three_jobs, default)
+
+        self.set_checkout(self.workspace / "actions/.deps/desktop-applications")
+        self.effective["CARGO_BUILD_JOBS"] = "2"
+        self.assertEqual(self.key(), two_jobs)
+
+        for jobs in ("02", "+2"):
+            with self.subTest(jobs=jobs), patch.dict(self.effective, CARGO_BUILD_JOBS=jobs):
+                alternate = self.key()
+                self.assertIsNotNone(alternate)
+                self.assertNotEqual(alternate, two_jobs)
+
+    def test_cargo_job_count_removed_by_mise_bypasses_cache(self):
+        self.environment["CARGO_BUILD_JOBS"] = "2"
+        self.assertIsNotNone(self.key())
+        self.unset_jobs = True
+        self.assertIsNone(self.key())
+
+    def test_unsupported_cargo_job_counts_bypass_cache(self):
+        for environment in (self.environment, self.effective):
+            for jobs in ("", "0", "-1", "default", "2.0", "٢", "2147483648"):
+                with self.subTest(jobs=jobs), patch.dict(environment, CARGO_BUILD_JOBS=jobs):
+                    self.assertIsNone(self.key())
+
     def test_custom_compiler_inputs_and_cargo_configuration_bypass_cache(self):
+        self.environment["CARGO_BUILD_JOBS"] = "2"
         self.assertIsNotNone(self.key())
         for environment, name in (
             (self.environment, "RUSTC_WRAPPER"),

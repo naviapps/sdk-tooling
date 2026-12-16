@@ -13,6 +13,7 @@ import unicodedata
 from pathlib import Path
 
 _BUILD_ENV_DEFAULTS = {
+    "CARGO_BUILD_JOBS",
     "CARGO_HOME",
     "CARGO_MANIFEST_DIR",
     "CARGO_MANIFEST_PATH",
@@ -94,6 +95,10 @@ _PATH_TOOLS = (
 
 
 def _custom_build(environment):
+    # Cargo uses a signed 32-bit count and also accepts host-dependent values.
+    jobs = re.fullmatch(r"\+?0*([1-9][0-9]{0,9})", environment.get("CARGO_BUILD_JOBS", "1"))
+    if jobs is None or int(jobs[1]) > 2_147_483_647:
+        return True
     return any(
         name not in _BUILD_ENV_DEFAULTS
         and not name.startswith("CARGO_PKG_")
@@ -186,10 +191,11 @@ def build_key(producer, revision, tooling_inputs):
         if selected is None or _custom_build(selected):
             return None
 
-        def probe(*command, environment=selected):
-            return subprocess.check_output(
+        def probe(*command, environment=selected, strip=True):
+            output = subprocess.check_output(
                 command, cwd=root, env=environment, stderr=subprocess.DEVNULL, text=True, timeout=10
-            ).strip()
+            )
+            return output.strip() if strip else output
 
         mise = _path_tool("mise", selected)
         configuration = root / "mise.toml"
@@ -237,6 +243,14 @@ def build_key(producer, revision, tooling_inputs):
             )
         ):
             return None
+        # mise omits removed variables from its JSON environment.
+        jobs = effective.get("CARGO_BUILD_JOBS")
+        if (
+            jobs is not None
+            and probe(mise, "exec", "--", "/usr/bin/printenv", "CARGO_BUILD_JOBS", strip=False)
+            != f"{jobs}\n"
+        ):
+            return None
         home = Path(effective["HOME"])
         homes = {
             name: Path(effective.get(name, home / default))
@@ -266,7 +280,7 @@ def build_key(producer, revision, tooling_inputs):
 
         xcrun = tools["xcrun"]
         inputs = {
-            "schema": 2,
+            "schema": 3,
             "revision": revision,
             "producer": producer.tooling_revision,
             "tooling": tooling_inputs,
@@ -297,8 +311,10 @@ def build_key(producer, revision, tooling_inputs):
             "homes": {name: str(path.resolve()) for name, path in homes.items()},
             "path": _path_lookup(effective["PATH"]),
             "environment": {
+                # Build scripts can observe the original job count spelling.
                 name: effective.get(name)
                 for name in (
+                    "CARGO_BUILD_JOBS",
                     "DEVELOPER_DIR",
                     "DYLD_FALLBACK_LIBRARY_PATH",
                     "LANG",
