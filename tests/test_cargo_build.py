@@ -8,7 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sdk_tooling.cargo_build import compile_darwin_slices, compile_units, verify_units
+from sdk_tooling.cargo_build import (
+    CargoBuildReceipt,
+    compile_darwin_slices,
+    compile_units,
+    verify_units,
+)
 from sdk_tooling.ffi import cargo_build_receipt
 from tests.cargo_build_fixtures import FIXTURE_PACKAGE, FIXTURE_UNIT, fixture_dependencies
 
@@ -211,6 +216,11 @@ class CargoBuildTests(unittest.TestCase):
             outputs = [
                 SimpleNamespace(stdout=cargo_output([self.artifact(path)])) for path in paths
             ]
+            record = Mock(
+                return_value=SimpleNamespace(
+                    returncode=0, stderr=b"", stdout=json.dumps([FIXTURE_UNIT]).encode()
+                )
+            )
             with cargo_process(side_effect=outputs) as cargo:
                 libraries, units = compile_darwin_slices(
                     root=self.root,
@@ -221,11 +231,12 @@ class CargoBuildTests(unittest.TestCase):
                     minimum_macos="26.0",
                     target_directory=self.target_dir,
                     env=environment,
-                    receipt_tool=self.receipt_tool,
+                    receipt_tool=CargoBuildReceipt(record),
                 )
             self.assertEqual(libraries, paths)
             self.assertEqual(list(units), list(targets))
             self.assertEqual(list(units.values()), [[FIXTURE_UNIT], [FIXTURE_UNIT]])
+            self.assertEqual([call.args[0] for call in record.call_args_list], ["record", "record"])
             calls = cargo.run.call_args_list
             commands = [call.args[0] for call in calls]
             self.assertEqual(
