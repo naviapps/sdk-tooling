@@ -184,9 +184,13 @@ def _digest(content: bytes) -> str:
 
 def verify_checksum(content: bytes, checksum: str) -> None:
     """Require the exact compressed archive bytes admitted by Cargo.lock."""
+    _require_checksum(_digest(content), checksum)
+
+
+def _require_checksum(digest: str, checksum: str) -> None:
     if not isinstance(checksum, str) or not re.fullmatch(r"[a-f0-9]{64}", checksum):
         raise ValueError("Registry archive requires a locked checksum")
-    if _digest(content) != checksum:
+    if digest != checksum:
         raise ValueError("Registry archive differs from its locked checksum")
 
 
@@ -285,7 +289,7 @@ class RegistrySource:
     def reverify(self):
         """Check the previously indexed compressed archive and expanded source again."""
         with _ordinary_file(self.archive) as source:
-            verify_checksum(source.read(), self.checksum)
+            _require_checksum(hashlib.file_digest(source, "sha256").hexdigest(), self.checksum)
         self._verify_tree()
 
     def read(self, name: str) -> bytes:
