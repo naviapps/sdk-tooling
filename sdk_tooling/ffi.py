@@ -8,7 +8,7 @@ import tomllib
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
-from . import rust_tools
+from . import c_abi, rust_tools
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
@@ -21,7 +21,13 @@ from .cargo import (
     runtime_notice_files_with_compiler,
 )
 from .cargo_build import CargoBuildReceipt
-from .manifest import MANIFEST, NATIVE_SECTION_INPUT, native_section_sha256
+from .manifest import (
+    MANIFEST,
+    NATIVE_SECTION_INPUT,
+    c_binding_settings,
+    macos_module,
+    native_section_sha256,
+)
 
 DARWIN_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc"
@@ -94,10 +100,25 @@ class FfiProduct:
         if not self.specification.resolve().is_relative_to(self.root):
             raise ValueError("Native specification must be inside its repository")
         self.library = self.manifest.get("lib", {}).get("name", self.package.replace("-", "_"))
-        self.module_map = self.ffi / "module.modulemap"
         if not re.fullmatch(r"[A-Za-z_]\w*", symbol_prefix):
             raise ValueError("A C identifier prefix is required")
         self.symbol_prefix = symbol_prefix
+        self.binding_settings = c_binding_settings(self.ffi, self.manifest["package"])
+        self.generated_bindings = (
+            c_abi.GeneratedBindings(
+                self.ffi,
+                macos_module(self.ffi, self.binding_settings),
+                symbol_prefix,
+                umbrella=self.binding_settings.get("umbrella", True),
+            )
+            if self.binding_settings.get("generated")
+            else None
+        )
+        self.module_map = (
+            self.generated_bindings.module_map
+            if self.generated_bindings
+            else self.ffi / "module.modulemap"
+        )
         self.compiler = tomllib.loads((self.root / "rust-toolchain.toml").read_text())["toolchain"][
             "channel"
         ]
@@ -113,8 +134,19 @@ class FfiProduct:
             raise ValueError("The FFI package must declare or inherit its Cargo version")
         return version
 
+    def _read_module_map(self):
+        if not self.generated_bindings:
+            return self.module_map.read_bytes()
+        data = c_abi.ordinary_file(self.module_map).read_bytes()
+        if data != self.generated_bindings.module_map_contents:
+            raise ValueError("The generated XCFramework module map differs from its declaration")
+        return data
+
     @property
     def headers(self):
+        if self.generated_bindings:
+            self._read_module_map()
+            return [c_abi.ordinary_file(self.generated_bindings.header)]
         root = self.ffi / "include"
         names = re.findall(r'\bheader\s+"([^"\n]+)"', self.module_map.read_text())
         if not names:
@@ -127,6 +159,11 @@ class FfiProduct:
     def abi_headers(self, *, windows=False):
         if not windows:
             return self.headers
+        if self.generated_bindings:
+            headers = self.headers
+            if self.generated_bindings.windows_header is not None:
+                headers.append(c_abi.ordinary_file(self.generated_bindings.windows_header))
+            return headers
         return sorted((self.ffi / "include").rglob("*.h"))
 
     def compile_abi_probe(
@@ -251,12 +288,14 @@ class FfiProduct:
             names.insert(0, "LICENSE")
         return b"\n\n".join(f"===== {name} =====\n".encode() + snapshot[name] for name in names)
 
-    def build_sources(self):
+    def build_sources(self, *, windows=True):
         # Capture the conservative input tree for build-time drift checks and
         # Windows receipts. XCFramework receipts use recorded production inputs.
+        paths = self._mandatory_sources()
+        if windows and self.generated_bindings and self.generated_bindings.windows_header:
+            paths.append(c_abi.ordinary_file(self.generated_bindings.windows_header))
         return self._source_hashes(
-            self._mandatory_sources()
-            + [p for p in files(self.root / "crates") if p.name != ".DS_Store"]
+            paths + [p for p in files(self.root / "crates") if p.name != ".DS_Store"]
         )
 
     def prepare_dependencies(

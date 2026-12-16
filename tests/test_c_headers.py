@@ -9,8 +9,12 @@ from unittest.mock import Mock, patch
 
 from sdk_tooling import c_abi, c_headers
 from sdk_tooling.__main__ import main
+from sdk_tooling.artifacts import hashes
+from sdk_tooling.native_plan import ffi_product
 from sdk_tooling.registry_sources import RegistryArchiveIndex
+from sdk_tooling.windows_delivery import _stage_c_headers
 from sdk_tooling.xcframework import xcframework
+from tests.filesystem_fixtures import symlink_or_skip
 
 
 class CHeaderTests(unittest.TestCase):
@@ -32,6 +36,7 @@ class CHeaderTests(unittest.TestCase):
                 ),
             )
         )
+        self.write("rust-toolchain.toml", b'[toolchain]\nchannel = "1.99.1"\n')
         self.write(
             "sdk-tooling.toml",
             b'[[native.artifacts]]\nid = "alpha"\nsymbol_prefix = "alpha_"\nminimum_macos = "26.0"\n'
@@ -78,6 +83,37 @@ class CHeaderTests(unittest.TestCase):
         )
         self.assertFalse((self.root / "crates/beta/include").exists())
         self.assertFalse((self.root / "crates/beta/module.modulemap").exists())
+
+    def test_windows_stages_only_declared_headers(self):
+        c_headers.prepare_generated(self.root, product="alpha")
+        portable = self.root / "crates/ffi/include/alpha.h"
+        windows = self.root / "crates/ffi/include/windows/alpha_windows.h"
+        extra = self.write("crates/ffi/include/windows/old.h", b"void alpha_old(void);\n")
+        native = ffi_product(self.root, "alpha")
+
+        staged = _stage_c_headers(
+            native,
+            self.root / "retained",
+            self.root / "candidate",
+            hashes([portable, windows, extra], self.root),
+        )
+        self.assertEqual(set(staged), {"include/alpha.h", "include/windows/alpha_windows.h"})
+        self.assertFalse((self.root / "candidate/include/windows/old.h").exists())
+
+        (native.ffi / "cbindgen-windows.toml").unlink()
+        self.assertEqual(ffi_product(self.root, "alpha").abi_headers(windows=True), [portable])
+
+    def test_windows_rejects_missing_or_linked_declared_header(self):
+        c_headers.prepare_generated(self.root, product="alpha")
+        native = ffi_product(self.root, "alpha")
+        header = native.ffi / "include/windows/alpha_windows.h"
+        original = header.with_name("retained.h")
+        header.rename(original)
+        with self.assertRaisesRegex(ValueError, "ordinary file: .*alpha_windows.h"):
+            native.abi_headers(windows=True)
+        symlink_or_skip(self, header, original)
+        with self.assertRaisesRegex(ValueError, "ordinary file: .*alpha_windows.h"):
+            native.abi_headers(windows=True)
 
     def test_selected_framework_does_not_load_an_unselected_builder(self):
         with patch("sdk_tooling.xcframework.XcframeworkBuilder") as builder:

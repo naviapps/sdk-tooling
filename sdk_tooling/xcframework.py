@@ -33,7 +33,6 @@ from .manifest import (
     DEFAULT_FFI,
     DEFAULT_RECEIPT,
     MANIFEST,
-    c_binding_settings,
     macos_module,
     product_options,
     receipt_filename,
@@ -113,13 +112,15 @@ class XcframeworkBuilder(FfiProduct):
             notice_directory=notice_directory,
             specification=specification,
         )
-        module_map = re.search(r"\bmodule\s+(\w+)", self.module_map.read_text())
-        if module_map is None:
-            raise ValueError("The XCFramework module map must declare its module name")
-        self.module = module_map[1]
-        bindings = c_binding_settings(self.ffi, self.manifest["package"])
-        if self.module != macos_module(self.ffi, bindings):
-            raise ValueError("The generated XCFramework module map differs from Cargo metadata")
+        if self.generated_bindings:
+            self.module = self.generated_bindings.module
+        else:
+            module_map = re.search(r"\bmodule\s+(\w+)", self.module_map.read_text())
+            if module_map is None:
+                raise ValueError("The XCFramework module map must declare its module name")
+            self.module = module_map[1]
+            if self.module != macos_module(self.ffi, self.binding_settings):
+                raise ValueError("The XCFramework module map differs from Cargo metadata")
         settings = self.manifest["package"].get("metadata", {}).get("xcframework", {})
         if not isinstance(settings, dict) or settings.keys() != {"bundle-identifier"}:
             raise ValueError("Declare bundle-identifier under Cargo package.metadata.xcframework")
@@ -537,7 +538,7 @@ class XcframeworkBuilder(FfiProduct):
         compiler_report = compiler.report.strip()
         if not compiler_report.startswith("rustc " + self.compiler + " "):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
-        before = self.build_sources()
+        before = self.build_sources(windows=False)
         graph, notice_graph = self.prepare_dependencies(
             env, targets=self.targets, archive_index=archive_index
         )
@@ -596,7 +597,7 @@ class XcframeworkBuilder(FfiProduct):
                     header.relative_to(self.ffi / "include").as_posix(): header.read_bytes()
                     for header in self.headers
                 },
-                module_map=self.module_map.read_bytes(),
+                module_map=self._read_module_map(),
                 notices=self.notices(notice_files),
                 env=env,
             )
@@ -629,7 +630,7 @@ class XcframeworkBuilder(FfiProduct):
                     env, targets=self.targets, registry_inputs=registry_inputs
                 )
                 != dependencies
-                or self.build_sources() != before
+                or self.build_sources(windows=False) != before
                 or self.tool_inputs() != tool_inputs
                 or self._installed_product() != previous_outputs
                 or self._input_snapshot(production, build_script_roots=script_roots)

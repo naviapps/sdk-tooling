@@ -1,7 +1,6 @@
 """Generate C declarations and Swift module maps from SDK-owned Rust ABI sources."""
 
 import os
-import re
 import subprocess
 import tomllib
 from contextlib import ExitStack
@@ -15,16 +14,6 @@ from .native_plan import select_product
 from .workspaces import temporary_workspace
 
 
-def _ordinary_path(path, *, allow_missing=False):
-    if (
-        path.resolve() != path
-        or (not path.is_file() and (path.exists() or not allow_missing))
-        or any(parent.exists() and not parent.is_dir() for parent in path.parents)
-    ):
-        raise ValueError(f"C header generation requires an ordinary file: {path}")
-    return path
-
-
 def generated_declarations(root, product=None, *, required=False):
     """Select products that generate their C headers and module maps from Rust."""
     root, products = product_options(root, required=required or product is not None)
@@ -35,7 +24,13 @@ def generated_declarations(root, product=None, *, required=False):
         package, settings = _package(ffi)
         if settings.get("generated") is not True:
             raise ValueError(f"Declare generated = true for the C bindings in {ffi}/Cargo.toml")
-        packages.append((ffi, package, settings, options["symbol_prefix"]))
+        bindings = c_abi.GeneratedBindings(
+            ffi,
+            macos_module(ffi, settings),
+            options["symbol_prefix"],
+            umbrella=settings.get("umbrella", True),
+        )
+        packages.append((package, bindings))
     return root, packages
 
 
@@ -50,8 +45,8 @@ def _bundled_framework(root, module):
 
 
 def _render_header(executable, config, source, package, *, process, dependency_metadata):
-    config = _ordinary_path(config)
-    _ordinary_path(source)
+    config = c_abi.ordinary_file(config)
+    c_abi.ordinary_file(source)
     settings = tomllib.loads(config.read_text(encoding="utf-8"))
     if not settings.get("parse", {}).get("parse_deps", False):
         return c_abi.render_header(executable, config, source, **process)
@@ -92,28 +87,23 @@ def _render(root, packages, executable, env=None):
         render_header = partial(
             _render_header, executable, process=process, dependency_metadata=dependency_metadata
         )
-        for ffi, package, settings, prefix in packages:
-            module = macos_module(ffi, settings)
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", prefix) or not prefix.removesuffix("_"):
-                raise ValueError(f"Invalid C symbol prefix: {prefix}")
-            module_map = ffi / "module.modulemap"
-            if module_map in outputs:
+        for package, bindings in packages:
+            ffi = bindings.ffi
+            if bindings.module_map in outputs:
                 raise ValueError(f"C header generation requires distinct FFI crates: {ffi}")
-            name = prefix.removesuffix("_") + ".h"
+            header = render_header(ffi / "cbindgen.toml", ffi / "src/lib.rs", package)
             files = {
-                module_map: c_abi.module_map(module, name, umbrella=settings.get("umbrella", True))
+                bindings.module_map: bindings.module_map_contents,
+                bindings.header: header,
             }
-            header = ffi / "include" / name
-            files[header] = render_header(ffi / "cbindgen.toml", ffi / "src/lib.rs", package)
-            windows = ffi / "cbindgen-windows.toml"
-            if windows.exists() or windows.is_symlink():
-                files[ffi / "include/windows" / (prefix + "windows.h")] = render_header(
-                    windows, ffi / "src/windows.rs", package
+            if bindings.windows_header is not None:
+                files[bindings.windows_header] = render_header(
+                    bindings.windows_config, ffi / "src/windows.rs", package
                 )
             outputs.update(files)
-            framework = _bundled_framework(root, module) / "Versions/A"
-            bundled[framework / "Modules/module.modulemap"] = files[module_map]
-            bundled[framework / "Headers" / name] = files[header]
+            framework = _bundled_framework(root, bindings.module) / "Versions/A"
+            bundled[framework / "Modules/module.modulemap"] = bindings.module_map_contents
+            bundled[framework / "Headers" / bindings.header.name] = header
     return outputs, bundled
 
 
@@ -121,7 +111,7 @@ def _different(outputs):
     return [
         path
         for path, data in outputs.items()
-        if not _ordinary_path(path, allow_missing=True).is_file() or path.read_bytes() != data
+        if not c_abi.ordinary_file(path, allow_missing=True).is_file() or path.read_bytes() != data
     ]
 
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from filesystem_fixtures import symlink_or_skip
 
 from sdk_tooling import c_headers, manifest, native_plan
+from sdk_tooling.artifacts import file_sha256
 from sdk_tooling.xcframework import xcframework, xcframeworks
 
 
@@ -26,9 +27,10 @@ class NativePlanTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (ffi / "include").mkdir()
-            (ffi / "include/example.h").write_text("", encoding="utf-8")
+            (ffi / f"include/{name}.h").touch()
             (ffi / "module.modulemap").write_text(
-                f'module C{name} {{ header "example.h" }}\n', encoding="utf-8"
+                f'framework module C{name} {{\n  umbrella header "{name}.h"\n  export *\n}}\n',
+                encoding="utf-8",
             )
 
     def write_specs(self, receipt):
@@ -95,10 +97,28 @@ receipt = "{receipt}"
         recipe.write_text(recipe.read_text().replace('minimum_macos = "26.0"\n', ""))
         beta = native_plan.ffi_product(self.root, "beta")
         self.assertEqual(beta.package, "beta")
-        self.assertEqual(beta.headers, [self.root / "crates/beta/include/example.h"])
+        self.assertEqual(beta.headers, [self.root / "crates/beta/include/beta.h"])
         self.assertIn("sdk-tooling.toml#native", beta._source_hashes([]))
         with self.assertRaisesRegex(ValueError, "minimum macOS"):
             xcframeworks(self.root)
+
+    def test_windows_receipt_includes_generated_header_outside_crates(self):
+        self.write_specs("beta.json")
+        recipe = self.root / "sdk-tooling.toml"
+        recipe.write_text(recipe.read_text().replace('ffi = "crates/beta"', 'ffi = "bindings"'))
+        (self.root / "Cargo.toml").touch()
+        (self.root / "Cargo.lock").touch()
+        ffi = self.root / "bindings"
+        (self.root / "crates/beta").rename(ffi)
+        (ffi / "cbindgen-windows.toml").touch()
+        header = ffi / "include/windows/beta_windows.h"
+        header.parent.mkdir()
+        header.write_text("void beta_windows_run(void);\n")
+
+        native = native_plan.ffi_product(self.root, "beta")
+        name = header.relative_to(self.root).as_posix()
+        self.assertEqual(native.build_sources()[name], file_sha256(header))
+        self.assertNotIn(name, native.build_sources(windows=False))
 
     def write_snapshot_metadata(self):
         self.write_specs("beta.json")
@@ -175,9 +195,22 @@ receipt = "{receipt}"
         with self.assertRaisesRegex(ValueError, "Cargo source must be inside the SDK"):
             manifest.macos_artifacts(self.root)
 
-    def test_producer_rejects_stale_generated_module_names(self):
+    def test_generated_product_selection_needs_only_the_declaration(self):
+        self.write_specs("beta.json")
+        (self.root / "crates/beta/module.modulemap").unlink()
+        (self.root / "crates/beta/include/beta.h").unlink()
+        self.assertEqual(xcframework(self.root, "beta").module, "Cbeta")
+
+    def test_producer_rejects_stale_generated_module_maps(self):
         self.write_snapshot_metadata()
-        cargo = self.root / "crates/beta/Cargo.toml"
-        cargo.write_text(cargo.read_text().replace('"Cbeta"', '"CNew"'))
-        with self.assertRaisesRegex(ValueError, "generated XCFramework module map differs"):
-            xcframework(self.root, "beta")
+        module_map = self.root / "crates/beta/module.modulemap"
+        original = module_map.read_text()
+        for stale in (
+            original.replace("Cbeta", "CNew"),
+            original.replace('"beta.h"', '"old.h"'),
+            original.replace("  export *", '  header "extra.h"\n  export *'),
+        ):
+            with self.subTest(stale=stale):
+                module_map.write_text(stale)
+                with self.assertRaisesRegex(ValueError, "generated XCFramework module map differs"):
+                    xcframework(self.root, "beta").inputs([], build_script_roots=[])

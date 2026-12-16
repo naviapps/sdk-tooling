@@ -65,7 +65,7 @@ class NativeInputsTests(unittest.TestCase):
             "crates/ffi/Cargo.toml": '[package]\nname="fixture-ffi"\nversion="1.0.0"\n[lib]\nname="fixture"\n'
             + XCFRAMEWORK_METADATA,
             "crates/core/Cargo.toml": '[package]\nname="fixture"\n',
-            "crates/ffi/module.modulemap": 'framework module CFixture { header "fixture.h" export * }\n',
+            "crates/ffi/module.modulemap": 'framework module CFixture {\n  umbrella header "fixture.h"\n  export *\n}\n',
             "crates/ffi/include/fixture.h": "#include <stdint.h>\n#define FIXTURE_ABI_VERSION 1u\nuint32_t fixture_abi_version(void);\n",
             "crates/ffi/src/lib.rs": "pub fn ffi() {}\n",
             "crates/core/src/lib.rs": "pub fn runtime() {}\n",
@@ -1382,14 +1382,17 @@ class NativeInputsTests(unittest.TestCase):
             self.verify_without_tools()
 
     def test_windows_abi_checks_the_optional_extension_with_the_portable_version(self):
+        self.write("crates/ffi/cbindgen-windows.toml", 'language = "C"\n')
         self.write(
-            "crates/ffi/include/windows/fixture.h",
+            "crates/ffi/include/windows/fixture_windows.h",
             "#define FIXTURE_WINDOWS_ABI_VERSION 3U\nuint32_t fixture_windows_abi_version(void);\n",
         )
+        self.write("crates/ffi/include/windows/old.h", "void fixture_old(void);\n")
+        product = ffi.FfiProduct(self.root, symbol_prefix="fixture_")
         output = self.root / "probe.exe"
         versions = {"fixture_abi_version": 1, "fixture_windows_abi_version": 3}
         with patch.object(ffi, "compile_c"):
-            self.builder.compile_abi_probe(
+            product.compile_abi_probe(
                 output,
                 compiler=["cl.exe"],
                 libraries=[],
@@ -1398,7 +1401,10 @@ class NativeInputsTests(unittest.TestCase):
                 windows=True,
             )
         probe = output.with_suffix(".c").read_text()
-        self.assertIn('#include "windows/fixture.h"', probe)
+        self.assertEqual(
+            probe.splitlines()[2:5],
+            ['#include "fixture.h"', '#include "windows/fixture_windows.h"', ""],
+        )
         for getter, version in versions.items():
             with self.subTest(getter=getter):
                 self.assertIn(f"_Static_assert({getter.upper()} == {version}u", probe)
@@ -1478,7 +1484,7 @@ class NativeInputsTests(unittest.TestCase):
         self.write(
             "crates/ffi/module.modulemap", 'framework module CFixture { header "../Cargo.toml" }'
         )
-        with self.assertRaisesRegex(ValueError, "inside the SDK include"):
+        with self.assertRaisesRegex(ValueError, "generated XCFramework module map differs"):
             _ = self.builder.headers
 
     def test_verification_rejects_changed_production_before_native_effects(self):
