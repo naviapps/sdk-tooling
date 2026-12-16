@@ -180,23 +180,6 @@ class _MacOSInspector:
             expected_sha256 == self._source_sha256 and expected_header_sha256 == self._header_sha256
         )
 
-    def __call__(
-        self, library, *, minimum_macos, install_name, expected_exports, expected_sha256=None
-    ):
-        if expected_sha256 is not None and self._source_sha256 != expected_sha256:
-            raise ValueError("Mach-O inspector source differs from the build receipt")
-        names = tuple(expected_exports)
-        if not names or any(not name or "\0" in name for name in names):
-            raise ValueError("The framework requires distinct public exports")
-        request = b"".join(name.encode() + b"\0" for name in names)
-        result = self._run(
-            Path(library).absolute(), minimum_macos, install_name, input_bytes=request
-        )
-        if result.returncode == 2 and result.stderr and not result.stdout:
-            raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
-        if result.returncode or result.stdout or result.stderr:
-            raise ValueError("Unexpected response from the Mach-O inspector")
-
     def inspect_c_header(
         self,
         library,

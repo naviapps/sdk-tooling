@@ -467,19 +467,6 @@ fn inspect_slice(
     Ok(())
 }
 
-fn request(bytes: &[u8]) -> Result<BTreeSet<&[u8]>, &'static str> {
-    let mut names = BTreeSet::new();
-    let body = bytes
-        .strip_suffix(&[0])
-        .ok_or("Expected NUL-terminated Mach-O exports")?;
-    for name in body.split(|&byte| byte == 0) {
-        if name.is_empty() || !names.insert(name) {
-            return Err("The framework requires distinct public exports");
-        }
-    }
-    Ok(names)
-}
-
 fn inspect(
     mut reader: impl Read + Seek,
     minimum: u32,
@@ -512,19 +499,6 @@ fn inspect(
         return Err("Truncated Mach-O range".into());
     }
     Ok(())
-}
-
-fn inspect_library(arguments: &[OsString]) -> Result<(), String> {
-    let [library, minimum, install] = arguments else {
-        return Err("Usage: sdk-macos-inspector LIBRARY MINIMUM_MACOS INSTALL_NAME".into());
-    };
-    let minimum = minimum_macos(minimum)?;
-    let mut bytes = Vec::new();
-    io::stdin()
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    let exports = request(&bytes)?;
-    inspect_library_file(library, minimum, install, &exports)
 }
 
 fn minimum_macos(version: &OsStr) -> Result<u32, &'static str> {
@@ -588,7 +562,7 @@ fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
         }
         [mode] if mode == "--c-header" => Err("Usage: sdk-macos-inspector --c-header PREFIX [MACRO ...]".into()),
         [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX [MACRO ...]".into()),
-        _ => inspect_library(arguments),
+        _ => Err("Expected --c-header, --inspect-c-header, --production-sources or --verify-clang-dependencies".into()),
     }
 }
 

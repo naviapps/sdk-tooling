@@ -1,5 +1,8 @@
-use super::{deployment_version, inspect, request};
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use super::{deployment_version, inspect};
+use std::{
+    collections::BTreeSet,
+    io::{self, Cursor, Read, Seek, SeekFrom},
+};
 
 const ARM64: u32 = 0x0100_000c;
 const X86_64: u32 = 0x0100_0007;
@@ -14,7 +17,7 @@ const SYMTAB: usize = ID + 40;
 const UUID: usize = SYMTAB + 24;
 const SYMBOLS: usize = UUID + 24;
 const STRINGS: usize = SYMBOLS + 6 * 16;
-const EXPECTED: &[u8] = b"_public\0_private\0_common\0";
+const EXPECTED: [&[u8]; 3] = [b"_public", b"_private", b"_common"];
 
 fn le(data: &mut [u8], position: usize, value: u32) {
     data[position..position + 4].copy_from_slice(&value.to_le_bytes());
@@ -108,7 +111,7 @@ fn check(image: &[u8]) -> Result<(), String> {
         Cursor::new(image),
         MINIMUM,
         INSTALL_NAME,
-        &request(EXPECTED).unwrap(),
+        &BTreeSet::from(EXPECTED),
     )
 }
 
@@ -117,13 +120,10 @@ fn accepts_both_fat_headers_and_nlist_defined_external_symbols() {
     assert_eq!(deployment_version("11.0"), Some(MINIMUM));
     assert!(deployment_version("11.0.1").is_none());
     assert!(deployment_version("11.00").is_none());
-    for exports in [b"".as_slice(), b"_one", b"_one\0_one\0", b"_one\0\0"] {
-        assert!(request(exports).is_err());
-    }
     for wide in [false, true] {
         let image = fat(wide);
         check(&image).unwrap();
-        let missing_common = request(b"_private\0_public\0").unwrap();
+        let missing_common = BTreeSet::from([b"_private".as_slice(), b"_public"]);
         assert!(inspect(Cursor::new(&image), MINIMUM, INSTALL_NAME, &missing_common).is_err());
     }
 }
@@ -161,7 +161,7 @@ fn reads_only_metadata_in_a_padded_slice_and_detects_truncation() {
     image.resize(1024 * 1024, 0);
     let slice_size = image.len() - INTEL;
     fat_value(&mut image, 8 + 20 + 12, slice_size, false);
-    let exports = request(EXPECTED).unwrap();
+    let exports = BTreeSet::from(EXPECTED);
     let mut image = MeasuredImage {
         cursor: Cursor::new(image),
         bytes_read: 0,

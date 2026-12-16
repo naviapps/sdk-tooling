@@ -422,16 +422,26 @@ class NativeInputsTests(unittest.TestCase):
         policy = {
             "minimum_macos": "26.0",
             "install_name": "@rpath/CFixture.framework/Versions/A/CFixture",
-            "expected_exports": {"_fixture_abi_version"},
+            "header": self.builder.headers[0].read_bytes(),
+            "symbol_prefix": "fixture_",
+            "abi_macro": "FIXTURE_ABI_VERSION",
+        }
+        digests = {
+            "expected_sha256": tool_inputs[MACHO_INSPECTOR.as_posix()],
+            "expected_header_sha256": tool_inputs[C_HEADER_SOURCE.as_posix()],
         }
         with (
             patch.object(rust_tools.subprocess, "run") as run,
             xcframework.framework_inspector(cwd=self.root, env=env) as verify,
         ):
-            with self.assertRaisesRegex(
-                ValueError, "inspector source differs from the build receipt"
-            ):
-                verify(library, expected_sha256="0" * 64, **policy)
+            for name in digests:
+                with (
+                    self.subTest(digest=name),
+                    self.assertRaisesRegex(
+                        ValueError, "inspector source differs from the build receipt"
+                    ),
+                ):
+                    verify.inspect_c_header(library, **policy, **(digests | {name: "0" * 64}))
             with self.assertRaisesRegex(
                 ValueError, "dependency parser differs from its build input"
             ):
@@ -471,7 +481,7 @@ class NativeInputsTests(unittest.TestCase):
                 check=True,
             )
             slices.append(slice_path)
-        header = b"unsigned int fixture_abi_version(void);\n"
+        header = b"#define FIXTURE_ABI_VERSION 1u\nunsigned int fixture_abi_version(void);\n"
         module_map = b'framework module CFixture { header "public/Foo.h" export * }\n'
         notice = b"fixture notice\n"
         macos_framework.create_xcframework(
@@ -523,11 +533,8 @@ class NativeInputsTests(unittest.TestCase):
                 ),
                 [self.root / "fixture.c"],
             )
-            inspect(binary, expected_exports={"_fixture_abi_version"}, **policy)
-            with self.assertRaisesRegex(ValueError, "Native exports differ"):
-                inspect(binary, expected_exports={"_unexpected"}, **policy)
             operands = {
-                "header": b"#define FIXTURE_ABI_VERSION 1u\n" + header,
+                "header": (framework / "Headers/public/Foo.h").read_bytes(),
                 "abi_macro": "FIXTURE_ABI_VERSION",
                 "symbol_prefix": "fixture_",
                 **digests,

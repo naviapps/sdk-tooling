@@ -10,7 +10,8 @@ use std::{
 
 const MINIMUM_MACOS: &str = "11.0";
 const INSTALL_NAME: &str = "@rpath/CInspector.framework/Versions/A/CInspector";
-const EXPORTS: &[u8] = b"_fixture_second\0_fixture_first\0";
+const HEADER: &[u8] =
+    b"#define FIXTURE_ABI_VERSION 2u\nint fixture_second(void);\nint fixture_first(void);\n";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,31 +73,22 @@ impl Drop for Fixture {
     }
 }
 
-fn inspect(library: &Path, minimum: &str, install_name: &str, exports: &[u8]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-macos-inspector"));
-    command.arg(library).args([minimum, install_name]);
-    run_inspector(&mut command, exports)
-}
-
-fn inspect_header(library: &Path, header: &[u8]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-macos-inspector"));
-    command.arg("--inspect-c-header").arg(library).args([
-        MINIMUM_MACOS,
-        INSTALL_NAME,
-        "fixture_",
-        "FIXTURE_ABI_VERSION",
-    ]);
-    run_inspector(&mut command, header)
-}
-
-fn run_inspector(command: &mut Command, request: &[u8]) -> Output {
-    let mut inspector = command
+fn inspect_header(library: &Path, install_name: &str, header: &[u8]) -> Output {
+    let mut inspector = Command::new(env!("CARGO_BIN_EXE_sdk-macos-inspector"))
+        .arg("--inspect-c-header")
+        .arg(library)
+        .args([
+            MINIMUM_MACOS,
+            install_name,
+            "fixture_",
+            "FIXTURE_ABI_VERSION",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    inspector.stdin.take().unwrap().write_all(request).unwrap();
+    inspector.stdin.take().unwrap().write_all(header).unwrap();
     inspector.wait_with_output().unwrap()
 }
 
@@ -123,40 +115,29 @@ __attribute__((visibility(\"default\"))) int fixture_second(void) { return 2; }
     let intel = fixture.slice(&source, "x86_64", MINIMUM_MACOS);
     let library = fixture.universal("fixture lib.dylib", &[&intel, &arm]);
 
-    let output = inspect(&library, MINIMUM_MACOS, INSTALL_NAME, EXPORTS);
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    let output = inspect_header(
-        &library,
-        b"#define FIXTURE_ABI_VERSION 2u\nint fixture_second(void);\nint fixture_first(void);\n",
-    );
+    let output = inspect_header(&library, INSTALL_NAME, HEADER);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"2\0fixture_first\0fixture_second");
     assert!(output.stderr.is_empty(), "{output:?}");
     rejected(inspect_header(
         &library,
+        INSTALL_NAME,
         b"#define FIXTURE_ABI_VERSION 2u\nint fixture_second(void);\n",
     ));
     rejected(inspect_header(
         &library,
+        INSTALL_NAME,
         b"#define FIXTURE_ABI_VERSION 2u\n",
     ));
-    for exports in [
-        b"_fixture_first\0".as_slice(),
-        b"_fixture_first\0_fixture_second\0_fixture_internal\0",
-    ] {
-        rejected(inspect(&library, MINIMUM_MACOS, INSTALL_NAME, exports));
-    }
-    rejected(inspect(
+    rejected(inspect_header(
         &library,
-        MINIMUM_MACOS,
-        "@rpath/another.dylib",
-        EXPORTS,
+        INSTALL_NAME,
+        &[HEADER, b"int fixture_internal(void);\n"].concat(),
     ));
-    rejected(inspect(&arm, MINIMUM_MACOS, INSTALL_NAME, EXPORTS));
+    rejected(inspect_header(&library, "@rpath/another.dylib", HEADER));
+    rejected(inspect_header(&arm, INSTALL_NAME, HEADER));
 
     let different_intel = fixture.slice(&source, "x86_64", "12.0");
     let library = fixture.universal("mixed minimum.dylib", &[&arm, &different_intel]);
-    rejected(inspect(&library, MINIMUM_MACOS, INSTALL_NAME, EXPORTS));
+    rejected(inspect_header(&library, INSTALL_NAME, HEADER));
 }

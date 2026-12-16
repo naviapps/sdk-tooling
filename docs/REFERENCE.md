@@ -355,21 +355,23 @@ Compile the verified `cargo-build-receipt` source with `StandaloneTool` from
 records, and validates them for both native producers. The Python adapter reads
 Cargo's message stream and supplies the artifact and dependency evidence.
 
-Use the `c-abi` role to render cbindgen output and module declarations,
-read ABI version macros, and derive exported function names from uncommented C
-declarations. The caller supplies the selected cbindgen executable and any
-locked Cargo metadata needed for dependency parsing.
+Use the `c-abi` role to render cbindgen output and module declarations. The
+caller supplies the selected cbindgen executable and any locked Cargo metadata
+needed for dependency parsing.
 
 Pass the two dylib paths, relative header names and bytes, the module map and
 notice bytes to `create_xcframework`. It stages a versioned framework and signs
 it ad hoc before running Xcode's XCFramework packager. Before publication, open
-`macho_inspector(source, cwd=checkout, env=environment)` from the `rust-tools`
-role with the verified `macos-inspector` source bytes. The context compiles the
-inspector once and yields a callable accepting a library path, `minimum_macos`,
-`install_name` and `expected_exports`. It checks both slices from one read of
-the library. SDK builds use `production_sources` on the same inspector before
-assembly. It reads both compiler rules, resolves repository-local sources,
-excludes the target directory and requires the declared FFI source in the result.
+`macho_inspector(source, header_source, cwd=checkout, env=environment)` from the
+`rust-tools` role with the verified `macos-inspector` and `c-header` source bytes.
+The context compiles the inspector once. Its `inspect_c_header` method takes the
+library path, `minimum_macos`, `install_name`, `header` bytes, `symbol_prefix`,
+`abi_macro` and the source digests `expected_sha256` and `expected_header_sha256`.
+It checks both slices against the C declarations and returns the Mach-O export
+names and ABI version. SDK builds use `production_sources` on the same inspector
+before assembly. It reads both compiler rules, resolves repository-local
+sources, excludes the target directory and requires the declared FFI source in
+the result.
 Use `verify_signature` from the `macos-framework` role to check the packaged
 framework's signature.
 Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
