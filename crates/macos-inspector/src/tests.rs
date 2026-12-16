@@ -1,4 +1,5 @@
 use super::{deployment_version, inspect, request};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 const ARM64: u32 = 0x0100_000c;
 const X86_64: u32 = 0x0100_0007;
@@ -103,7 +104,12 @@ fn fat(wide: bool) -> Vec<u8> {
 }
 
 fn check(image: &[u8]) -> Result<(), String> {
-    inspect(image, MINIMUM, INSTALL_NAME, &request(EXPECTED).unwrap())
+    inspect(
+        Cursor::new(image),
+        MINIMUM,
+        INSTALL_NAME,
+        &request(EXPECTED).unwrap(),
+    )
 }
 
 #[test]
@@ -118,8 +124,58 @@ fn accepts_both_fat_headers_and_nlist_defined_external_symbols() {
         let image = fat(wide);
         check(&image).unwrap();
         let missing_common = request(b"_private\0_public\0").unwrap();
-        assert!(inspect(&image, MINIMUM, INSTALL_NAME, &missing_common).is_err());
+        assert!(inspect(Cursor::new(&image), MINIMUM, INSTALL_NAME, &missing_common).is_err());
     }
+}
+
+#[test]
+fn reads_only_metadata_in_a_padded_slice_and_detects_truncation() {
+    struct MeasuredImage {
+        cursor: Cursor<Vec<u8>>,
+        bytes_read: usize,
+        truncate_after_length_check: Option<usize>,
+    }
+
+    impl Read for MeasuredImage {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.cursor.read(buffer)?;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    impl Seek for MeasuredImage {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            let offset = self.cursor.seek(position)?;
+            if position == SeekFrom::End(0)
+                && let Some(length) = self.truncate_after_length_check.take()
+            {
+                self.cursor.get_mut().truncate(length);
+            }
+            Ok(offset)
+        }
+    }
+
+    let mut image = fat(false);
+    let unpadded_size = image.len();
+    image.resize(1024 * 1024, 0);
+    let slice_size = image.len() - INTEL;
+    fat_value(&mut image, 8 + 20 + 12, slice_size, false);
+    let exports = request(EXPECTED).unwrap();
+    let mut image = MeasuredImage {
+        cursor: Cursor::new(image),
+        bytes_read: 0,
+        truncate_after_length_check: None,
+    };
+    inspect(&mut image, MINIMUM, INSTALL_NAME, &exports).unwrap();
+    assert!(image.bytes_read < 1024, "read {} bytes", image.bytes_read);
+
+    image.cursor.set_position(0);
+    image.truncate_after_length_check = Some(unpadded_size);
+    assert_eq!(
+        inspect(&mut image, MINIMUM, INSTALL_NAME, &exports),
+        Err("Truncated Mach-O range".into())
+    );
 }
 
 #[test]
@@ -170,6 +226,17 @@ fn rejects_inconsistent_slice_metadata_and_invalid_symbol_ranges() {
     let mut duplicate_command = image.clone();
     duplicate_command.copy_within(INTEL + SYMTAB..INTEL + UUID, INTEL + UUID);
     assert!(check(&duplicate_command).is_err(), "duplicate LC_SYMTAB");
+
+    let mut strings_outside_slice = image.clone();
+    le(
+        &mut strings_outside_slice,
+        ARM + SYMTAB + 16,
+        (INTEL - ARM + STRINGS) as u32,
+    );
+    assert!(
+        check(&strings_outside_slice).is_err(),
+        "strings in next slice"
+    );
 
     let mut duplicate_export = image.clone();
     let local = INTEL + SYMBOLS + 2 * 16;

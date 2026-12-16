@@ -5,7 +5,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Cursor, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -275,15 +275,28 @@ fn read_thin(
     if header.size() as u64 + header.commands_size as u64 > length {
         return Err("Truncated Mach-O load commands".into());
     }
-    reader.seek(SeekFrom::Start(offset + header.size() as u64))?;
-    let mut commands = Vec::new();
-    reader
-        .take(header.commands_size as u64)
-        .read_to_end(&mut commands)?;
-    if commands.len() != header.commands_size {
-        return Err("Truncated Mach-O load commands".into());
-    }
+    let commands = read_range(
+        reader,
+        offset + header.size() as u64,
+        header.commands_size as u64,
+        "Truncated Mach-O load commands",
+    )?;
     Ok((header, commands))
+}
+
+fn read_range(
+    reader: &mut (impl Read + Seek),
+    offset: u64,
+    size: u64,
+    truncated: &'static str,
+) -> ReadResult<Vec<u8>> {
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut data = Vec::new();
+    reader.take(size).read_to_end(&mut data)?;
+    if data.len() as u64 != size {
+        return Err(truncated.into());
+    }
+    Ok(data)
 }
 
 /// Read the dylib dependencies of each slice, leaving dependency names as bytes.
@@ -325,32 +338,37 @@ fn deployment_version(version: &str) -> Option<u32> {
     Some((u32::from(major) << 16) | (u32::from(minor) << 8))
 }
 
-fn export_names<'a>(
-    data: &'a [u8],
+fn read_symbol_tables(
+    reader: &mut (impl Read + Seek),
+    slice: &Slice,
     symtab: &[u8],
-    commands_end: usize,
-) -> Result<BTreeSet<&'a [u8]>, &'static str> {
+    commands_end: u64,
+) -> ReadResult<(Vec<u8>, Vec<u8>)> {
     if symtab.len() != 24 {
-        return Err("Invalid Mach-O symbol table command");
+        return Err("Invalid Mach-O symbol table command".into());
     }
-    let symbols = word(symtab, 8)? as usize;
-    let count = word(symtab, 12)? as usize;
-    let strings = word(symtab, 16)? as usize;
-    let size = word(symtab, 20)? as usize;
-    let entries = block(
-        data,
-        symbols,
-        count
-            .checked_mul(16)
-            .ok_or("Mach-O symbol table overflow")?,
-    )?;
-    let names = block(data, strings, size)?;
+    let symbols = u64::from(word(symtab, 8)?);
+    let symbols_size = u64::from(word(symtab, 12)?) * 16;
+    let strings = u64::from(word(symtab, 16)?);
+    let strings_size = u64::from(word(symtab, 20)?);
+    let symbols_end = symbols + symbols_size;
+    let strings_end = strings + strings_size;
+    let truncated = "Truncated Mach-O range";
+    if symbols_end > slice.size || strings_end > slice.size {
+        return Err(truncated.into());
+    }
     if symbols < commands_end
         || strings < commands_end
-        || (symbols < strings + size && strings < symbols + entries.len())
+        || (symbols < strings_end && strings < symbols_end)
     {
-        return Err("Overlapping Mach-O symbol, string or command ranges");
+        return Err("Overlapping Mach-O symbol, string or command ranges".into());
     }
+    let entries = read_range(reader, slice.offset + symbols, symbols_size, truncated)?;
+    let names = read_range(reader, slice.offset + strings, strings_size, truncated)?;
+    Ok((entries, names))
+}
+
+fn export_names<'a>(entries: &[u8], names: &'a [u8]) -> Result<BTreeSet<&'a [u8]>, &'static str> {
     let mut exports = BTreeSet::new();
     for symbol in entries.as_chunks::<16>().0 {
         let kind = symbol[4];
@@ -371,14 +389,14 @@ fn export_names<'a>(
 }
 
 fn inspect_slice(
-    data: &[u8],
+    reader: &mut (impl Read + Seek),
     slice: &Slice,
     minimum: u32,
     install_name: &[u8],
     expected: &BTreeSet<&[u8]>,
 ) -> Result<(), String> {
-    let (header, commands) = read_thin(&mut Cursor::new(data), 0, data.len() as u64)
-        .map_err(|error| error.to_string())?;
+    let (header, commands) =
+        read_thin(reader, slice.offset, slice.size).map_err(|error| error.to_string())?;
     if header.width != 8
         || header.order != Order::Little
         || header.cpu != slice.cpu
@@ -392,7 +410,7 @@ fn inspect_slice(
     if header.flags & MH_NLIST_OUTOFSYNC_WITH_DYLDINFO != 0 {
         return Err("Mach-O symbols are out of sync with dyld metadata".into());
     }
-    let commands_end = header.size() + commands.len();
+    let commands_end = header.size() as u64 + commands.len() as u64;
     let (mut platform, mut id, mut symbols) = (None, None, None);
     header.commands(&commands, |kind, command| {
         let field = match kind {
@@ -424,11 +442,14 @@ fn inspect_slice(
     if header.dylib_name(id)? != install_name {
         return Err("Native framework install name differs".into());
     }
-    let actual = export_names(
-        data,
+    let (entries, names) = read_symbol_tables(
+        reader,
+        slice,
         symbols.ok_or("Missing Mach-O symbol table")?,
         commands_end,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
+    let actual = export_names(&entries, &names)?;
     if &actual != expected {
         let differences: Vec<_> = actual
             .symmetric_difference(expected)
@@ -455,24 +476,35 @@ fn request(bytes: &[u8]) -> Result<BTreeSet<&[u8]>, &'static str> {
 }
 
 fn inspect(
-    image: &[u8],
+    mut reader: impl Read + Seek,
     minimum: u32,
     install: &[u8],
     exports: &BTreeSet<&[u8]>,
 ) -> Result<(), String> {
-    let mut reader = Cursor::new(image);
-    reader.set_position(4);
-    let slices = universal(&mut reader, Order::Big.word(image, 0)?, Some(2))
+    let mut magic = [0; 4];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|error| error.to_string())?;
+    let slices = universal(&mut reader, u32::from_be_bytes(magic), Some(2))
         .map_err(|error| error.to_string())?
         .ok_or("Expected a universal Mach-O library")?;
-    for slice in slices {
+    for slice in &slices {
         let name = architecture(slice.cpu, slice.subtype)?;
         if slice.reserved != 0 {
             return Err("Unexpected reserved field in universal Mach-O slice".into());
         }
-        let data = block(image, slice.offset as usize, slice.size as usize)?;
-        inspect_slice(data, &slice, minimum, install, exports)
+        inspect_slice(&mut reader, slice, minimum, install, exports)
             .map_err(|error| format!("{name}: {error}"))?;
+    }
+    // The metadata need not reach the end of a slice. Check its extent again
+    // in case the file was truncated after reading the universal header.
+    let required_length = slices.last().map_or(0, |slice| slice.offset + slice.size);
+    if reader
+        .seek(SeekFrom::End(0))
+        .map_err(|error| error.to_string())?
+        < required_length
+    {
+        return Err("Truncated Mach-O range".into());
     }
     Ok(())
 }
@@ -491,8 +523,8 @@ fn inspect_library(arguments: &[OsString]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let exports = request(&bytes)?;
     let image =
-        fs::read(library).map_err(|error| format!("Cannot read Mach-O library: {error}"))?;
-    inspect(&image, minimum, install.as_encoded_bytes(), &exports)
+        fs::File::open(library).map_err(|error| format!("Cannot read Mach-O library: {error}"))?;
+    inspect(image, minimum, install.as_encoded_bytes(), &exports)
 }
 
 fn rust_dependencies(text: &str) -> Result<Vec<String>, &'static str> {
