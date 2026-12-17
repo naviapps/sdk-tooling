@@ -14,6 +14,7 @@ from .c_compiler import compile_c
 from .cargo import (
     BUNDLED_RUST_NOTICES,
     REGISTRY_NOTICE_INDEX,
+    REGISTRY_UPSTREAM_DIRECTORY,
     REGISTRY_UPSTREAM_INDEX,
     CargoDependencies,
     notice_root,
@@ -257,11 +258,15 @@ class FfiProduct:
     def capture_notices(self, graph, runtime_files, *, registry_inputs=None):
         """Freeze source originals and the selected registry notices for distribution."""
         relative = self.notice_root.relative_to(self.root).as_posix()
+        retained = {}
         generated = registry_notice_files(
-            graph.registry_notices(notice_directory=relative, registry_inputs=registry_inputs)
+            graph.registry_notices(
+                notice_directory=relative, registry_inputs=registry_inputs, retained_files=retained
+            )
         )
         reserved = {PurePosixPath(name).parts[0].casefold() for name in generated}
         originals = {f"{relative}/Rust/{name}": data for name, data in runtime_files.items()}
+        originals.update({f"{relative}/{name}": data for name, data in retained.items()})
         for path in files(self.notice_root):
             if path.name == ".DS_Store":
                 continue
@@ -269,6 +274,8 @@ class FfiProduct:
             label = f"{relative}/{name.as_posix()}"
             if label in originals:
                 continue
+            if name.parts[0] in (REGISTRY_UPSTREAM_DIRECTORY, REGISTRY_UPSTREAM_INDEX):
+                raise ValueError("Registry upstream notice paths changed during capture")
             if name.parts[0].casefold() in reserved:
                 raise ValueError("Move generated Cargo notices out of the source notice directory")
             if path.is_symlink() or not path.is_file():

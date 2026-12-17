@@ -37,7 +37,7 @@ _GENERATED = re.compile(r"[A-Za-z0-9_-]+-[0-9][A-Za-z0-9.+-]*")
 _SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "__pycache__"}
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
-_REGISTRY_UPSTREAM = "RegistryUpstream"
+REGISTRY_UPSTREAM_DIRECTORY = "RegistryUpstream"
 BUNDLED_RUST_NOTICES = Path(__file__).resolve().with_name("rust-notices")
 
 
@@ -271,12 +271,13 @@ def _distinct_fields(fields):
 
 def _upstream_notices(third_party):
     manifest = third_party / REGISTRY_UPSTREAM_INDEX
-    directory = third_party / _REGISTRY_UPSTREAM
+    directory = third_party / REGISTRY_UPSTREAM_DIRECTORY
     if not manifest.exists() and not manifest.is_symlink():
         if directory.exists() or directory.is_symlink():
             raise RuntimeError("RegistryUpstream requires its ownership manifest")
-        return {}
-    records = json.loads(_read(manifest), object_pairs_hook=_distinct_fields)
+        return {}, {}
+    manifest_bytes = _read(manifest)
+    records = json.loads(manifest_bytes, object_pairs_hook=_distinct_fields)
     if not isinstance(records, dict) or not records:
         raise RuntimeError("Invalid registry upstream notice manifest")
     expected, aliases = {}, {}
@@ -316,7 +317,10 @@ def _upstream_notices(third_party):
         )
     ):
         raise RuntimeError("Registry upstream notices differ from their owned paths or hashes")
-    return records
+    return records, {
+        REGISTRY_UPSTREAM_INDEX: manifest_bytes,
+        **{f"{REGISTRY_UPSTREAM_DIRECTORY}/{name}": data for name, data in files.items()},
+    }
 
 
 def _verify_upstream_notice(registry, source, record):
@@ -530,17 +534,20 @@ class CargoDependencies:
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
         return provenance
 
-    def registry_notices(self, *, notice_directory="ThirdParty", registry_inputs=None):
+    def registry_notices(
+        self, *, notice_directory="ThirdParty", registry_inputs=None, retained_files=None
+    ):
         """Read verified notices without mutating the SDK or source caches.
 
         Return directory -> {source, checksum, files}, with relative file names
         and original bytes for archive-owned files. Validate manually retained
         upstream notices for selected crates whose archives lack notice bodies.
+        When supplied, retained_files receives their verified originals and index.
         """
         if registry_inputs is None:
             registry_inputs = RegistryInputs(self._archive_index)
         result = {}
-        upstream = _upstream_notices(notice_root(self.root, notice_directory))
+        upstream, originals = _upstream_notices(notice_root(self.root, notice_directory))
         packages = [
             package
             for package in self.packages
@@ -576,6 +583,8 @@ class CargoDependencies:
             }
         if upstream:
             raise RuntimeError("Registry upstream notices name crates outside the selected graph")
+        if retained_files is not None:
+            retained_files.update(originals)
         return dict(sorted(result.items()))
 
 

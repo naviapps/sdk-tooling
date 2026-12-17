@@ -114,7 +114,9 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
             if (
                 record["inputs"],
                 record.get("buildScriptInputDirectories"),
-            ) != product._input_snapshot(receipt=record):
+            ) != product._input_snapshot(
+                receipt=record, inspector=inspector, tool_inputs=record["toolInputs"]
+            ):
                 raise ValueError("The accepted native input bytes differ from their receipt")
             installed, installed_placement = staged
             notices = []

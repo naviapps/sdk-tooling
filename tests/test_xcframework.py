@@ -109,13 +109,14 @@ class NativeInputsTests(unittest.TestCase):
             ),
         }
 
-    @staticmethod
-    def framework_inspection():
+    def framework_inspection(self):
         def header_contract(_, *, symbol_prefix, **_options):
             return ["_" + symbol_prefix + "abi_version"], 1
 
         inspector = Mock()
         inspector.inspect_c_header.side_effect = header_contract
+        source_inspector = self.enterContext(xcframework.framework_inspector())
+        inspector.build_script_inputs.side_effect = source_inspector.build_script_inputs
         return inspector
 
     @staticmethod
@@ -364,9 +365,18 @@ class NativeInputsTests(unittest.TestCase):
 
     def verify_without_tools(self, builder=None):
         inspect = self.framework_inspection()
+        run = subprocess.run
+
+        def source_inspection_only(command, **options):
+            if command[1:4] != ["--edition=2024", "--crate-name", "sdk_macos_inspector"] and (
+                command[1] != "--build-script-inputs"
+            ):
+                self.fail(f"Unexpected subprocess: {command}")
+            return run(command, **options)
+
         with (
             patch("sdk_tooling.ffi.CargoDependencies") as cargo,
-            patch.object(subprocess, "run") as subprocess_run,
+            patch.object(subprocess, "run", side_effect=source_inspection_only),
             patch.object(xcframework, "framework_inspector") as inspector,
             patch.object(macos_framework, "verify_signature"),
             patch.object(XcframeworkBuilder, "probe_abi"),
@@ -375,7 +385,6 @@ class NativeInputsTests(unittest.TestCase):
         inspect.inspect_c_header.assert_called_once()
         cargo.assert_not_called()
         self.runtime_notices.assert_not_called()
-        subprocess_run.assert_not_called()
         inspector.assert_not_called()
 
     def test_test_only_rust_edit_does_not_invalidate_production(self):
@@ -1178,7 +1187,7 @@ class NativeInputsTests(unittest.TestCase):
             graph.workspace_packages = [self.package("crates/core", "build.rs")]
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "directories changed during build"):
-                self.builder.build(self.build_environment)
+                self.builder.build(self.build_environment, inspector=self.framework_inspection())
         cargo.assert_called_once()
         self.assertEqual(
             list(cargo.call_args.kwargs["packages_by_target"]), list(self.builder.targets)

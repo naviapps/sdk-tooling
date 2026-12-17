@@ -383,7 +383,9 @@ It checks both slices against the C declarations and returns the Mach-O export
 names and ABI version. SDK builds use `production_sources` on the same inspector
 before assembly. It reads both compiler rules, resolves repository-local
 sources, excludes the target directory and requires the declared FFI source in
-the result.
+the result. The same inspector verifies local build-script roots against the
+metadata and output paths and inventories their files and directories for the
+producer receipt.
 Use `verify_signature` from the `macos-framework` role to check the packaged
 framework's signature.
 Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
@@ -477,10 +479,10 @@ slices of the universal framework. Windows runs it for the DLL's target
 architecture, including x64 emulation on ARM64. The receipt records the expected
 versions and the architecture that ran the caller.
 
-The macOS producer uses its pinned Rust compiler to build the dependency-rule
-reader. It reads the first Make rule from every selected target's compiler
-output in one invocation. The receipt records the reader's source hash and the
-selected production paths.
+The macOS producer uses its pinned Rust compiler to build the inspector. It reads
+the first Make rule from every selected target's compiler output in one
+invocation. The receipt records the inspector's source hash and the selected
+production paths.
 Changes to a separate test-only Rust file do not invalidate an accepted framework;
 editing a production module, its module declarations, manifests, notices or build
 code does.
@@ -488,9 +490,10 @@ Inline tests share their production file's fingerprint. Selected native dependen
 local build-script package trees remain conservative because scripts can inspect
 directory inputs; unrelated workspace packages do not add their source trees.
 Schema-3 receipts record validated relative roots and directory inventories,
-including empty directories. Verification rescans their files and directories
-without running Rust or Cargo, rejecting additions, removals and edits. Input trees reject symlinks,
-repository-root/output overlap and custom build scripts outside their package root.
+including empty directories. Verification uses the inspector to rescan their
+files and directories without invoking Cargo. It rejects additions, removals and
+edits. Input trees reject symlinks, repository root and output overlap, and custom
+build scripts outside their package root.
 Older receipts require a rebuild with the pinned tooling. The full source and
 selected directory inventories are also checked across each build. A new tooling
 revision alone does not invalidate native output when its actual build modules

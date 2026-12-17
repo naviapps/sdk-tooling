@@ -1063,6 +1063,24 @@ class CargoTests(unittest.TestCase):
         self.assertEqual((notice.read_bytes(), index.read_bytes()), original)
         self.assertFalse((index.parent / "upstream-dep-1.2.3").exists())
 
+    def test_product_captures_the_verified_upstream_original_and_index(self):
+        _, notice, index, _ = self.upstream_notice_fixture()
+        paths = (notice, index)
+        expected = {path.relative_to(self.root).as_posix(): path.read_bytes() for path in paths}
+        product = FfiProduct(self.root, symbol_prefix="sample_")
+        dependencies = self.dependencies()
+        verify = cargo_module._verify_upstream_notice
+
+        def replace_after_verification(*args):
+            verify(*args)
+            for path in paths:
+                path.write_bytes(b"unverified replacement")
+
+        with patch.object(cargo_module, "_verify_upstream_notice", replace_after_verification):
+            captured = product.capture_notices(dependencies, {})
+
+        self.assertEqual({name: captured[name] for name in expected}, expected)
+
     def test_registry_upstream_original_requires_exact_package_pin_and_archive_revision(self):
         _, notice, index, record = self.upstream_notice_fixture()
         dependencies = self.dependencies()

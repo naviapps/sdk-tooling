@@ -1,4 +1,4 @@
-//! Inspect Mach-O images, generated C headers and compiler dependency rules.
+//! Inspect Mach-O images, generated C headers and compiler inputs.
 
 use std::{
     collections::BTreeSet,
@@ -560,7 +560,7 @@ fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
             inspect_c_header(library, minimum_macos(minimum)?, install, prefix, macros)
         }
         [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX [MACRO ...]".into()),
-        _ => Err("Expected --inspect-c-header, --production-sources or --verify-clang-dependencies".into()),
+        _ => Err("Expected --inspect-c-header, --production-sources, --build-script-inputs or --verify-clang-dependencies".into()),
     }
 }
 
@@ -647,6 +647,138 @@ fn canonical_source_path(path: &Path) -> io::Result<PathBuf> {
         }
         Err(error) => Err(error),
     }
+}
+
+fn input_root(root: &Path, name: &OsStr) -> Result<PathBuf, SourceError> {
+    let invalid =
+        SourceError::Invalid("Build-script input root must be a canonical relative directory");
+    let name_bytes = name.as_encoded_bytes();
+    if name_bytes.iter().any(|byte| matches!(byte, b'\\' | b':'))
+        || name_bytes
+            .split(|&byte| byte == b'/')
+            .any(|part| matches!(part, b"" | b"." | b".."))
+    {
+        return Err(invalid);
+    }
+    let mut path = root.to_path_buf();
+    for part in Path::new(name).components() {
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path).map_err(|_| {
+            SourceError::Invalid("Build-script input root must be an existing directory")
+        })?;
+        if metadata.is_symlink() {
+            return Err(SourceError::Invalid(
+                "Build-script input root contains a symlink",
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(SourceError::Invalid(
+                "Build-script input root must be an existing directory",
+            ));
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn directory_ancestry(path: &Path) -> io::Result<Vec<Option<(u64, u64)>>> {
+    use std::os::unix::fs::MetadataExt;
+
+    path.ancestors()
+        .map(|ancestor| match fs::metadata(ancestor) {
+            Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .collect()
+}
+
+fn overlaps_output(path: &Path, outputs: &[PathBuf]) -> io::Result<bool> {
+    let path = path.canonicalize()?;
+    if outputs
+        .iter()
+        .any(|output| path.starts_with(output) || output.starts_with(&path))
+    {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        // Filesystems can preserve different case spellings for one directory.
+        // Compare existing ancestors even if the output does not exist yet.
+        let sources = directory_ancestry(&path)?;
+        for output in outputs {
+            let outputs = directory_ancestry(output)?;
+            if sources[0].is_some() && outputs.contains(&sources[0])
+                || outputs[0].is_some() && sources.contains(&outputs[0])
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn write_build_script_inputs(
+    root: &Path,
+    target: &Path,
+    roots: &[OsString],
+    mut output: impl Write,
+) -> Result<(), SourceError> {
+    let root = root.canonicalize()?;
+    let outputs = [
+        Path::new(".git"),
+        Path::new("Artifacts"),
+        Path::new("target"),
+        Path::new(".native-build"),
+        target,
+    ]
+    .into_iter()
+    .map(|path| canonical_source_path(&root.join(path)))
+    .collect::<io::Result<Vec<_>>>()?;
+    let mut pending = Vec::new();
+    for name in roots {
+        let path = input_root(&root, name)?;
+        if overlaps_output(&path, &outputs)? {
+            return Err(SourceError::Invalid(
+                "Build-script input root overlaps repository metadata or output",
+            ));
+        }
+        pending.push(path);
+    }
+    let mut files = BTreeSet::new();
+    let mut directories = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("paths below the source root");
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_symlink() {
+            return Err(SourceError::Invalid(
+                "Build-script input tree contains a symlink",
+            ));
+        }
+        if metadata.is_dir() {
+            if directories.insert(relative.to_path_buf()) {
+                for entry in fs::read_dir(&path)? {
+                    pending.push(entry?.path());
+                }
+            }
+        } else if !metadata.is_file() {
+            return Err(SourceError::Invalid(
+                "Build-script input tree contains a non-regular file",
+            ));
+        } else if path.file_name() != Some(OsStr::new(".DS_Store")) {
+            files.insert(relative.to_path_buf());
+        }
+    }
+    for (kind, paths) in [(b"f", files), (b"d", directories)] {
+        for path in paths {
+            output.write_all(kind)?;
+            output.write_all(path.as_os_str().as_encoded_bytes())?;
+            output.write_all(b"\0")?;
+        }
+    }
+    Ok(())
 }
 
 fn write_production_sources(
@@ -739,6 +871,14 @@ pub fn main() -> ExitCode {
                 Path::new(target),
                 Path::new(required),
                 rules,
+                io::stdout().lock(),
+            )
+        }
+        [mode, root, target, roots @ ..] if mode == "--build-script-inputs" => {
+            write_build_script_inputs(
+                Path::new(root),
+                Path::new(target),
+                roots,
                 io::stdout().lock(),
             )
         }

@@ -13,7 +13,6 @@ from pathlib import Path
 from . import cargo_tools, macos_framework, rust_tools
 from .artifacts import (
     build_lock,
-    canonical_relative,
     file_sha256,
     files,
     hashes,
@@ -174,59 +173,6 @@ class XcframeworkBuilder(FfiProduct):
             expected_header_sha256=expected_header_sha256,
         )
 
-    def _input_roots(self, roots):
-        if not isinstance(roots, list):
-            raise ValueError("Build-script input roots must be a list")
-        selected = set()
-        outputs = [
-            (self.root / name).resolve()
-            for name in (".git", "Artifacts", "target", ".native-build")
-        ] + [self.target_directory.resolve()]
-
-        def identities(path):
-            result = []
-            for ancestor in (path, *path.parents):
-                try:
-                    info = ancestor.stat()
-                except FileNotFoundError:
-                    result.append(None)
-                else:
-                    result.append((info.st_dev, info.st_ino))
-            return result
-
-        for name in roots:
-            if not isinstance(name, str):
-                raise ValueError("Build-script input roots must be relative directories")
-            relative = canonical_relative(name)
-            if relative is None or ":" in name:
-                raise ValueError("Build-script input root must be a canonical relative directory")
-            path = self.root
-            for part in relative.parts:
-                path /= part
-                if path.is_symlink():
-                    raise ValueError("Build-script input root contains a symlink")
-            if not path.is_dir():
-                raise ValueError("Build-script input root must be an existing directory")
-            source_ids = identities(path)
-            if source_ids[0] is None:
-                raise ValueError("Build-script input root changed during validation")
-            for output in outputs:
-                # resolve() can retain case aliases. Existing ancestor identities
-                # also cover output directories that have not been created yet.
-                output_ids = identities(output)
-                if (
-                    path.is_relative_to(output)
-                    or output.is_relative_to(path)
-                    or source_ids[0] in output_ids
-                    or output_ids[0] is not None
-                    and output_ids[0] in source_ids
-                ):
-                    raise ValueError(
-                        "Build-script input root overlaps repository metadata or output"
-                    )
-            selected.add(path)
-        return sorted(selected)
-
     def _build_script_roots(self, packages):
         roots = []
         for package in packages:
@@ -237,7 +183,6 @@ class XcframeworkBuilder(FfiProduct):
             if not root.is_absolute() or not root.is_relative_to(self.root):
                 raise ValueError("Local build-script package escapes the repository")
             relative = root.relative_to(self.root).as_posix()
-            self._input_roots([relative])
             for script in scripts:
                 if (
                     not script.is_absolute()
@@ -255,34 +200,32 @@ class XcframeworkBuilder(FfiProduct):
             roots.append(relative)
         return sorted(set(roots))
 
-    def _build_script_inventory(self, roots):
-        selected, directories = set(), set()
+    def _build_script_inventory(self, roots, *, inspector=None, tool_inputs=None):
+        if not isinstance(roots, list):
+            raise ValueError("Build-script input roots must be a list")
+        if any(not isinstance(name, str) or "\0" in name for name in roots):
+            raise ValueError("Build-script input roots must be relative directories")
+        if not roots:
+            return [], []
+        tool_inputs = self.tool_inputs() if tool_inputs is None else tool_inputs
+        with self._inspection_session(inspector, None) as inspect:
+            return inspect.build_script_inputs(
+                roots,
+                root=self.root,
+                target_directory=self.target_directory,
+                expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
+                expected_header_sha256=tool_inputs[rust_tools.C_HEADER_SOURCE.as_posix()],
+            )
 
-        def failed(error):
-            raise ValueError("Cannot enumerate build-script input tree") from error
-
-        for root in self._input_roots(roots):
-            for directory, names, filenames in os.walk(root, followlinks=False, onerror=failed):
-                base = Path(directory)
-                if base.is_symlink() or not base.is_dir():
-                    raise ValueError("Build-script input directory changed while enumerating")
-                directories.add(base.relative_to(self.root).as_posix())
-                for name in names + filenames:
-                    path = base / name
-                    if path.is_symlink():
-                        raise ValueError("Build-script input tree contains a symlink")
-                    if name in names:
-                        if not path.is_dir():
-                            raise ValueError(
-                                "Build-script input tree contains an invalid directory"
-                            )
-                    elif not path.is_file():
-                        raise ValueError("Build-script input tree contains a non-regular file")
-                    elif name != ".DS_Store":
-                        selected.add(path)
-        return sorted(selected), sorted(directories)
-
-    def _input_snapshot(self, production_sources=None, *, build_script_roots=None, receipt=None):
+    def _input_snapshot(
+        self,
+        production_sources=None,
+        *,
+        build_script_roots=None,
+        receipt=None,
+        inspector=None,
+        tool_inputs=None,
+    ):
         if production_sources is None:
             if receipt is None:
                 receipt = json.loads(self.receipt.read_text())
@@ -299,7 +242,9 @@ class XcframeworkBuilder(FfiProduct):
         for path in production_sources:
             if not path.resolve().is_relative_to(self.root):
                 raise ValueError("Production source escapes the SDK")
-        script_files, directories = self._build_script_inventory(build_script_roots)
+        script_files, directories = self._build_script_inventory(
+            build_script_roots, inspector=inspector, tool_inputs=tool_inputs
+        )
         return (
             self._source_hashes(
                 self._mandatory_sources() + list(production_sources) + script_files
@@ -324,12 +269,13 @@ class XcframeworkBuilder(FfiProduct):
 
     def verify(self, env=None, *, inspector=None, receipt_session=None):
         receipt = self.receipt.read_bytes()
-        self._verify_receipt(
-            json.loads(receipt),
-            env=env,
-            inspector=inspector,
-            receipt_session=receipt_session,
-        )
+        with self._inspection_session(inspector, env) as session:
+            self._verify_receipt(
+                json.loads(receipt),
+                env=env,
+                inspector=session,
+                receipt_session=receipt_session,
+            )
         return hashlib.sha256(receipt).hexdigest()
 
     def _verify_receipt(
@@ -352,7 +298,7 @@ class XcframeworkBuilder(FfiProduct):
         if receipt.get("toolInputs") != tool_inputs or (
             receipt["inputs"],
             receipt.get("buildScriptInputDirectories"),
-        ) != self._input_snapshot(receipt=receipt):
+        ) != self._input_snapshot(receipt=receipt, inspector=inspector, tool_inputs=tool_inputs):
             raise ValueError(
                 "Production source, build tooling or notices changed; rebuild the native artifact"
             )
@@ -552,7 +498,8 @@ class XcframeworkBuilder(FfiProduct):
             env, sysroot=compiler.sysroot, registry_inputs=registry_inputs
         )
         script_roots = self._build_script_roots(graph.workspace_packages)
-        before_directories = self._build_script_inventory(script_roots)[1]
+        script_inputs = {"inspector": inspector, "tool_inputs": tool_inputs}
+        _, before_directories = self._build_script_inventory(script_roots, **script_inputs)
         previous_outputs = self._installed_product()
         libraries, cargo_build = compile_darwin_slices(
             root=self.root,
@@ -573,7 +520,7 @@ class XcframeworkBuilder(FfiProduct):
             expected_header_sha256=tool_inputs[rust_tools.C_HEADER_SOURCE.as_posix()],
         )
         source_inputs, script_directories = self._input_snapshot(
-            production, build_script_roots=script_roots
+            production, build_script_roots=script_roots, **script_inputs
         )
         if script_directories != before_directories:
             raise ValueError("Build-script input directories changed during build")
@@ -640,7 +587,9 @@ class XcframeworkBuilder(FfiProduct):
                 or self.build_sources(windows=False) != before
                 or self.tool_inputs() != tool_inputs
                 or self._installed_product() != previous_outputs
-                or self._input_snapshot(production, build_script_roots=script_roots)
+                or self._input_snapshot(
+                    production, build_script_roots=script_roots, **script_inputs
+                )
                 != (source_inputs, script_directories)
             ):
                 raise ValueError(
@@ -676,6 +625,7 @@ class XcframeworkBuilder(FfiProduct):
                     installed,
                     env=env,
                     placement=placement,
+                    inspector=inspector,
                     receipt_tool=receipt_tool,
                     verified_abi=version,
                 )
