@@ -36,20 +36,10 @@ class VMEnvironmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "absolute path"):
                     read({str(variable): "relative"})
 
-    def test_captured_source_fields_require_their_matching_digest(self):
+    def test_captured_source_identity_checks_archive_and_workspace_fingerprint(self):
         archive = {"VM_RUNNER_SOURCE_COMMIT": "a" * 40}
         self.assertEqual(vm.source_identity(archive, require_fingerprint=False), ("a" * 40, None))
         with self.assertRaisesRegex(ValueError, "workspace SHA-256"):
             vm.source_identity(archive)
-        path = Path.cwd() / ".navi-ci-source-files.json"
-        with self.assertRaisesRegex(ValueError, "manifest path and SHA-256"):
-            vm.source_files({"VM_RUNNER_SOURCE_FILES": str(path)})
-
-        env = {
-            **archive,
-            "VM_RUNNER_SOURCE_FINGERPRINT": "b" * 64,
-            "VM_RUNNER_SOURCE_FILES": str(path),
-            "VM_RUNNER_SOURCE_FILES_SHA256": "c" * 64,
-        }
+        env = {**archive, "VM_RUNNER_SOURCE_FINGERPRINT": "b" * 64}
         self.assertEqual(vm.source_identity(env), ("a" * 40, "b" * 64))
-        self.assertEqual(vm.source_files(env), (path, "c" * 64))

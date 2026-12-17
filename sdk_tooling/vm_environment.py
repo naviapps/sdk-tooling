@@ -12,8 +12,6 @@ class Variable(StrEnum):
 
     ARTIFACTS_DIR = "VM_RUNNER_ARTIFACTS_DIR"
     SOURCE_MANIFEST = "VM_RUNNER_SOURCE_MANIFEST"
-    SOURCE_FILES = "VM_RUNNER_SOURCE_FILES"
-    SOURCE_FILES_SHA256 = "VM_RUNNER_SOURCE_FILES_SHA256"
     SOURCE_COMMIT = "VM_RUNNER_SOURCE_COMMIT"
     SOURCE_FINGERPRINT = "VM_RUNNER_SOURCE_FINGERPRINT"
 
@@ -54,26 +52,6 @@ def artifacts_dir(environment: Mapping[str, str] | None = None) -> Path | None:
 def source_manifest(environment: Mapping[str, str] | None = None) -> Path | None:
     """Path to the controller's manifest of captured dependency bundles."""
     return _optional_path(Variable.SOURCE_MANIFEST, environment)
-
-
-def source_files(environment: Mapping[str, str] | None = None) -> tuple[Path, str] | None:
-    """Read a captured source inventory and its digest as a single assertion."""
-    name = value(Variable.SOURCE_FILES, environment)
-    digest = value(Variable.SOURCE_FILES_SHA256, environment)
-    if name is None and digest is None:
-        return None
-    if not name or not re.fullmatch(r"[0-9a-f]{64}", digest or ""):
-        raise ValueError("Source selection requires a manifest path and SHA-256")
-    path = Path(name)
-    if (
-        not path.is_absolute()
-        or str(path) != name
-        or name.startswith("//")
-        or ".." in path.parts
-        or any(ord(char) < 32 or ord(char) == 127 for char in name)
-    ):
-        raise ValueError("Source selection requires the ordinary workspace manifest")
-    return path, digest
 
 
 def source_identity(
