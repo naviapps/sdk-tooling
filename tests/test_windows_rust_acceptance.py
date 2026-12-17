@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from sdk_tooling import windows_rust_acceptance as driver
+from sdk_tooling.adapters import support_inputs
 
 COMMIT = "a" * 40
 FINGERPRINT = "b" * 64
@@ -175,6 +176,7 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
 
     def declare(self, *, report=False):
+        self.support.side_effect = support_inputs
         (self.root / "sdk-tooling.toml").write_text(
             f"""
             [checks.windows_rust]
@@ -256,6 +258,10 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         evidence = json.loads(receipt.read_bytes())
         self.assertEqual(evidence["source"], COMMIT)
         self.assertEqual(evidence["acceptance"], ["owned lifecycle"])
+        self.assertEqual(
+            evidence["supportInputs"]["sdk-tooling.toml"],
+            driver.artifacts.file_sha256(self.root / "sdk-tooling.toml"),
+        )
         self.assertEqual(set(evidence["desktopExecutables"]), {CONTROLLER, CHILD})
         self.assertEqual(
             evidence["rustInputs"]["crates/fixture/src/lib.rs"],
@@ -290,6 +296,32 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         source = self.declare()
         commands = self.simulate_fixture(
             before_run=lambda: source.write_text("// changed\n", encoding="utf-8")
+        )
+        with self.assertRaisesRegex(ValueError, "sources or tools changed"):
+            driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def test_manifest_rejects_settings_that_differ_from_the_initial_support_inputs(self):
+        self.declare()
+        manifest = self.root / "sdk-tooling.toml"
+        commands = self.simulate_fixture()
+
+        def capture_changed_manifest(root):
+            manifest.write_bytes(manifest.read_bytes() + b"\n# settings changed\n")
+            return support_inputs(root)
+
+        self.support.side_effect = capture_changed_manifest
+        with self.assertRaisesRegex(ValueError, "sources or tools changed"):
+            driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(commands, [])
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def test_manifest_rejects_changed_settings_before_running_the_fixture(self):
+        self.declare()
+        manifest = self.root / "sdk-tooling.toml"
+        commands = self.simulate_fixture(
+            before_run=lambda: manifest.write_bytes(manifest.read_bytes() + b"\n# changed\n")
         )
         with self.assertRaisesRegex(ValueError, "sources or tools changed"):
             driver.accept_manifest(self.root, self.environment)

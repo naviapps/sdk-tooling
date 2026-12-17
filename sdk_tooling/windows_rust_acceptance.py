@@ -13,7 +13,7 @@ from tempfile import mkdtemp
 from . import artifacts, vm_environment, windows
 from .adapters import support_inputs
 from .distribution import ordinary_file
-from .manifest import MANIFEST, read_section, sdk_relative_path
+from .manifest import MANIFEST, parse_section, sdk_relative_path
 from .windows_acceptance import RID, TARGET, acceptance_source, x64_environment
 from .workspaces import temporary_workspace
 
@@ -121,8 +121,8 @@ class RustAcceptance:
             raise ValueError("Windows acceptance output requires its own directory")
 
 
-def _config(root):
-    settings = read_section(root, "checks").get("windows_rust")
+def _config(root, manifest):
+    settings = parse_section(manifest, "checks").get("windows_rust")
     required = {"name", "check", "build", "controller", "target"}
     optional = {"disable_incremental", "desktop_report", "input_packages", "acceptance"}
     if (
@@ -186,9 +186,8 @@ def _desktop_report(acceptance, controller, target, evidence):
 def accept_manifest(root, environment, *, desktop=False):
     """Run the Rust checks and the declared owned fixture and publish verified evidence."""
     root = Path(root).resolve(strict=True)
-    manifest = ordinary_file(root, MANIFEST)
-    manifest_sha256 = artifacts.file_sha256(manifest)
-    settings = _config(root)
+    manifest = ordinary_file(root, MANIFEST).read_bytes()
+    settings = _config(root, manifest.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
     name = settings["name"]
     with_report = settings.get("desktop_report", False)
     if desktop and not with_report:
@@ -198,14 +197,14 @@ def accept_manifest(root, environment, *, desktop=False):
     acceptance = RustAcceptance(
         root, environment, disable_incremental=settings.get("disable_incremental", False)
     )
+    source_changed = "Windows Rust sources or tools changed during acceptance"
+    if acceptance._support.get(MANIFEST) != hashlib.sha256(manifest).hexdigest():
+        raise ValueError(source_changed)
 
     def verify_sources():
-        message = "Windows Rust sources or tools changed during acceptance"
-        acceptance.verify_source(message)
-        if artifacts.file_sha256(manifest) != manifest_sha256 or (
-            packages and _rust_inputs(root, packages) != inputs
-        ):
-            raise ValueError(message)
+        acceptance.verify_source(source_changed)
+        if packages and _rust_inputs(root, packages) != inputs:
+            raise ValueError(source_changed)
 
     fields = {}
     if packages:

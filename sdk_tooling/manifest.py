@@ -31,7 +31,11 @@ def read_section(root, name, *, required=True):
     path = Path(root).resolve(strict=True) / MANIFEST
     if not path.exists() and not path.is_symlink() and not required:
         return None
-    data = _read_toml(path)
+    return parse_section(_ordinary_file(path).read_text(encoding="utf-8"), name, required=required)
+
+
+def parse_section(text, name, *, required=True):
+    data = tomllib.loads(text)
     if unknown := data.keys() - SECTIONS:
         raise ValueError(f"Unknown {MANIFEST} section: {', '.join(sorted(unknown))}")
     if name not in data and not required:
