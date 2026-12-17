@@ -1,6 +1,8 @@
 //! Source formatting and static checks with the repository's declared tools.
 
 mod checks;
+#[path = "../../pinned_tools.rs"]
+mod pinned_tools;
 mod source;
 mod tools;
 

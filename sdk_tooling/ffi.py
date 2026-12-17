@@ -77,7 +77,7 @@ def tool_input_hashes(*platform_sources):
     return (
         hashes([*shared_sources, *files(BUNDLED_RUST_NOTICES), *platform_sources], package)
         | hashes([rust_root / CARGO_BUILD_RECEIPT], rust_root)
-        | cargo_tools.source_inputs("c-declarations", package=package)
+        | cargo_tools.c_declaration_inputs(package=package)
     )
 
 

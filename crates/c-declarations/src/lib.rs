@@ -1,6 +1,8 @@
 //! Generate native C declarations from a repository's FFI crates.
 
 mod output;
+#[path = "../../pinned_tools.rs"]
+mod pinned_tools;
 mod render;
 
 use clap::{Args, Parser, Subcommand};
@@ -41,8 +43,19 @@ enum Operation {
 struct Context {
     #[arg(long)]
     root: PathBuf,
+    /// Use a caller-selected executable, or resolve the pinned cbindgen from PATH.
     #[arg(long)]
-    cbindgen: PathBuf,
+    cbindgen: Option<PathBuf>,
+}
+
+impl Context {
+    fn executable(&self, root: &Path) -> Result<PathBuf, Error> {
+        if let Some(executable) = &self.cbindgen {
+            return Ok(std::path::absolute(executable)?);
+        }
+        let pins = pinned_tools::read_pins(root)?;
+        pinned_tools::resolve(root, &pins, "cbindgen", "cargo:cbindgen")
+    }
 }
 
 #[derive(Deserialize)]
@@ -134,7 +147,7 @@ fn execute(arguments: Arguments) -> Result<(), Error> {
             let product: Product = serde_json::from_reader(io::stdin().lock())?;
             product.validate()?;
             let root = context.root.canonicalize()?;
-            let executable = std::path::absolute(&context.cbindgen)?;
+            let executable = context.executable(&root)?;
             let declarations = product.portable(&root, &mut Renderer::new(&root, &executable))?;
             let mut output = io::stdout().lock();
             serde_json::to_writer(&mut output, &declarations)?;
@@ -165,7 +178,7 @@ fn stage(context: &Context, products: Vec<Product>, verify: bool) -> Result<(), 
             .into());
         }
     }
-    let executable = std::path::absolute(&context.cbindgen)?;
+    let executable = context.executable(&root)?;
     let mut renderer = Renderer::new(&root, &executable);
     let mut outputs = BTreeMap::new();
     let mut bundled = BTreeMap::new();

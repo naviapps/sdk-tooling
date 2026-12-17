@@ -56,6 +56,10 @@ fn fake_metadata(root: &Path, arguments: &[OsString]) {
 }
 
 fn fake_cbindgen(root: &Path, arguments: &[OsString]) {
+    if arguments == ["--version"] {
+        println!("cbindgen 0.29.10");
+        return;
+    }
     assert_eq!(arguments[0], "--config");
     let config = Path::new(&arguments[1]);
     let name = config.parent().unwrap().file_name().unwrap();
@@ -92,14 +96,13 @@ fn stages_validated_declarations_as_one_batch() {
     let tools = root.join("tool directory");
     fs::create_dir(&tools).unwrap();
     let executable = env::current_exe().unwrap();
-    let cargo = tools.join(format!("cargo{}", env::consts::EXE_SUFFIX));
-    fs::copy(&executable, cargo).unwrap();
-    let path = env::join_paths(
-        [tools]
-            .into_iter()
-            .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+    fs::copy(
+        &executable,
+        tools.join(format!("cargo{}", env::consts::EXE_SUFFIX)),
     )
     .unwrap();
+    let cbindgen = tools.join(format!("cbindgen{}", env::consts::EXE_SUFFIX));
+    let path = env::join_paths([&tools]).unwrap();
 
     let products: Vec<_> = [("alpha", "CAlpha"), ("beta", "CBeta"), ("gamma", "CGamma")]
         .into_iter()
@@ -127,32 +130,39 @@ fn stages_validated_declarations_as_one_batch() {
     );
     write(&root.join("crates/alpha/src/windows.rs"), "");
 
-    let invoke = |operation: &str, input: &Value, verify: bool| -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-c-declarations"));
-        command
-            .arg(operation)
-            .arg("--root")
-            .arg(&root)
-            .arg("--cbindgen")
-            .arg(&executable)
-            .env("PATH", &path)
-            .env("TARGET", FILTERED_TARGET)
-            .env(TEST_ROOT, &root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if verify {
-            command.arg("--verify");
-        }
-        let mut child = command.spawn().unwrap();
-        serde_json::to_writer(child.stdin.take().unwrap(), input).unwrap();
-        child.wait_with_output().unwrap()
-    };
+    let invoke =
+        |operation: &str, input: &Value, verify: bool, cbindgen: Option<&Path>| -> Output {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-c-declarations"));
+            command
+                .arg(operation)
+                .arg("--root")
+                .arg(&root)
+                .env("PATH", &path)
+                .env("TARGET", FILTERED_TARGET)
+                .env(TEST_ROOT, &root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(cbindgen) = cbindgen {
+                command.arg("--cbindgen").arg(cbindgen);
+            }
+            if verify {
+                command.arg("--verify");
+            }
+            let mut child = command.spawn().unwrap();
+            serde_json::to_writer(child.stdin.take().unwrap(), input).unwrap();
+            child.wait_with_output().unwrap()
+        };
     let alpha_header = root.join("crates/alpha/include/alpha.h");
     let alpha_map = root.join("crates/alpha/module.modulemap");
     let map = "framework module CAlpha {\n  umbrella header \"alpha.h\"\n  export *\n}\n";
-    let declarations: Value =
-        serde_json::from_slice(&assert_success(invoke("render", &products[0], false))).unwrap();
+    let declarations: Value = serde_json::from_slice(&assert_success(invoke(
+        "render",
+        &products[0],
+        false,
+        Some(&executable),
+    )))
+    .unwrap();
     assert_eq!(
         declarations,
         json!({ "header": PORTABLE, "module_map": map })
@@ -166,7 +176,25 @@ fn stages_validated_declarations_as_one_batch() {
     fs::remove_file(root.join("metadata.log")).unwrap();
 
     let batch = Value::Array(products);
-    assert_success(invoke("stage", &batch, false));
+    let manifest = root.join("mise.toml");
+    write(&manifest, "[tools]\n\"cargo:cbindgen\" = \"0.29.1\"\n");
+    let missing = invoke("stage", &batch, false, None);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Missing cbindgen"));
+    fs::copy(&executable, cbindgen).unwrap();
+    let wrong_version = invoke("stage", &batch, false, None);
+    assert!(!wrong_version.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong_version.stderr).contains("cbindgen differs from mise.toml")
+    );
+    assert!(!alpha_header.exists());
+    assert!(!root.join("metadata.log").exists());
+
+    write(
+        &manifest,
+        "# 開発ツール\n[tools]\n\"cargo:cbindgen\" = { version = \"0.29.10\" }\n",
+    );
+    assert_success(invoke("stage", &batch, false, None));
     assert_eq!(
         fs::read_to_string(root.join("metadata.log")).unwrap(),
         format!("all\n{FILTERED_TARGET}\n")
@@ -185,7 +213,7 @@ fn stages_validated_declarations_as_one_batch() {
 
     write(&alpha_header, "previous header\n");
     write(&root.join("fail"), "");
-    let failed = invoke("stage", &batch, false);
+    let failed = invoke("stage", &batch, false, None);
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("cbindgen failed"));
     assert_eq!(
@@ -206,7 +234,7 @@ fn stages_validated_declarations_as_one_batch() {
     }
     let installed_map = root.join("Artifacts/CAlpha.xcframework/macos-arm64_x86_64/CAlpha.framework/Versions/A/Modules/module.modulemap");
     write(&installed_map, "different module map\n");
-    let mismatch = invoke("stage", &batch, true);
+    let mismatch = invoke("stage", &batch, true, None);
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("Modules/module.modulemap"));
     assert_eq!(
@@ -214,7 +242,7 @@ fn stages_validated_declarations_as_one_batch() {
         "previous header\n"
     );
     write(&installed_map, map);
-    assert_success(invoke("stage", &batch, true));
+    assert_success(invoke("stage", &batch, true, None));
     assert_eq!(fs::read_to_string(&alpha_header).unwrap(), PORTABLE);
 }
 

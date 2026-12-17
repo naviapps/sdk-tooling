@@ -2,9 +2,8 @@
 
 import json
 import sys
-from pathlib import Path
 
-from . import c_abi, cargo_tools, quality
+from . import c_abi, cargo_tools
 from .manifest import DEFAULT_FFI, macos_module, product_options
 from .manifest import c_bindings as _package
 from .native_plan import select_product
@@ -30,7 +29,7 @@ def generated_declarations(root, product=None, *, required=False):
     return root, packages
 
 
-def _run_generator(root, packages, executable, *, env, verify):
+def _run_generator(root, packages, *, env, verify):
     products = [
         {
             "package": package,
@@ -41,7 +40,7 @@ def _run_generator(root, packages, executable, *, env, verify):
         }
         for package, bindings in packages
     ]
-    arguments = ["stage", "--root", root, "--cbindgen", Path(executable).absolute()]
+    arguments = ["stage", "--root", root]
     if verify:
         arguments.append("--verify")
     result = cargo_tools.run(
@@ -63,8 +62,7 @@ def prepare_generated(root, *, env=None, product=None, verify=False, required=Fa
     """Generate native declarations, optionally verifying the bundled copies first."""
     root, packages = generated_declarations(root, product, required=required)
     if packages:
-        executable = quality.tool(root, "cbindgen", "cargo:cbindgen", env=env)
-        _run_generator(root, packages, executable, env=env, verify=verify)
+        _run_generator(root, packages, env=env, verify=verify)
 
 
 def run_operation(args, *, root):

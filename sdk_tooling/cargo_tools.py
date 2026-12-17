@@ -18,28 +18,28 @@ def manifest_path(crate, *, package=None):
     return source_root(package=package) / "crates" / crate / "Cargo.toml"
 
 
-def source_inputs(crate, *, package=None):
+def c_declaration_inputs(*, package=None):
     """Use identical receipt keys for source checkouts and installed tools."""
-    manifest = manifest_path(crate, package=package)
+    manifest = manifest_path("c-declarations", package=package)
     directory = manifest.parent
-    lock = directory.parent.parent / "Cargo.lock"
+    root = directory.parent.parent
     sources = [
         path
         for path in sorted((directory / "src").rglob("*.rs"))
         if "tests" not in path.relative_to(directory).parts and path.name != "tests.rs"
     ]
     if not sources:
-        raise ValueError(f"Rust helper source is missing for {crate}")
+        raise ValueError("Rust helper source is missing for c-declarations")
     inputs = [
-        ("Cargo.toml", manifest),
-        ("Cargo.lock", lock),
-        *((path.relative_to(directory).as_posix(), path) for path in sources),
+        ("crates/c-declarations/Cargo.lock", root / "Cargo.lock"),
+        *((path.relative_to(root).as_posix(), path) for path in (manifest, *sources)),
+        ("crates/pinned_tools.rs", root / "crates/pinned_tools.rs"),
     ]
     result = {}
     for name, path in inputs:
         if path.resolve(strict=True) != path or not path.is_file():
             raise ValueError(f"Rust helper requires ordinary input files: {path}")
-        result[f"crates/{crate}/{name}"] = file_sha256(path)
+        result[name] = file_sha256(path)
     return result
 
 

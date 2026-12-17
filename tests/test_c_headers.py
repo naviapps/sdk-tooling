@@ -22,10 +22,6 @@ class CHeaderTests(unittest.TestCase):
         directory = self.enterContext(tempfile.TemporaryDirectory(prefix="C headers "))
         self.root = Path(directory).resolve()
         self.enterContext(patch.object(Path, "cwd", return_value=self.root))
-        self.cbindgen = self.root / "tools" / "cbindgen"
-        self.tool = self.enterContext(
-            patch.object(c_headers.quality, "tool", return_value=str(self.cbindgen))
-        )
         self.generator = self.enterContext(
             patch.object(
                 c_headers.cargo_tools, "run", return_value=CompletedProcess([], 0, b"", b"")
@@ -66,9 +62,8 @@ class CHeaderTests(unittest.TestCase):
         return portable, windows
 
     def generator_request(self, *, env, verify):
-        self.tool.assert_called_once_with(self.root, "cbindgen", "cargo:cbindgen", env=env)
         self.generator.assert_called_once()
-        command = ["stage", "--root", self.root, "--cbindgen", self.cbindgen]
+        command = ["stage", "--root", self.root]
         if verify:
             command.append("--verify")
         self.assertEqual(self.generator.call_args.args, (self.root, "c-declarations", command))
@@ -79,7 +74,6 @@ class CHeaderTests(unittest.TestCase):
     def test_generates_or_checks_declarations_for_the_selected_product(self):
         for operation, verify in (("generate", False), ("check", True)):
             with self.subTest(operation=operation):
-                self.tool.reset_mock()
                 self.generator.reset_mock()
                 self.assertEqual(main(["c-headers", operation, "--product", "alpha"]), 0)
                 self.assertEqual(
@@ -120,7 +114,6 @@ class CHeaderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sdk-tooling.toml"):
             main(["c-headers", "check"])
 
-        self.tool.assert_not_called()
         self.generator.assert_not_called()
 
     def test_windows_stages_only_declared_headers(self):
@@ -167,7 +160,6 @@ class CHeaderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Declare generated = true"):
             c_headers.prepare_generated(self.root)
 
-        self.tool.assert_not_called()
         self.generator.assert_not_called()
         self.assertFalse((self.root / "crates/ffi/include").exists())
         self.assertEqual(header.read_bytes(), b"retained header\n")

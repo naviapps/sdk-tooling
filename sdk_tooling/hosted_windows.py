@@ -9,8 +9,7 @@ from functools import partial
 from pathlib import Path
 
 from . import c_headers, vm_environment, windows, windows_delivery
-from .adapters import python_command
-from .quality import tool_pins
+from .adapters import mise_configuration, python_command
 from .workspaces import temporary_workspace
 
 
@@ -26,7 +25,7 @@ def exact_cbindgen_pin(tools):
 
 
 def _cbindgen_pin(root):
-    version = exact_cbindgen_pin(tool_pins(root))
+    version = exact_cbindgen_pin(mise_configuration(root).get("tools"))
     if not version:
         raise ValueError("Pin the exact cargo:cbindgen version in SDK mise.toml")
     return version

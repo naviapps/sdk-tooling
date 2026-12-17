@@ -418,8 +418,9 @@ Run `mise run sdk-tooling -- c-headers generate` to prepare the declarations
 without rebuilding the framework. Add `--product ID` to select one product
 from `[native]`.
 
-The locked Rust generator runs the SDK's pinned cbindgen and reuses its own
-Cargo build under `target/sdk-tooling`. It renders all requested declarations
+The locked Rust generator checks the cbindgen found on `PATH` against the
+`cargo:cbindgen` pin in the SDK's `mise.toml` and reuses its own Cargo build under
+`target/sdk-tooling`. It renders all requested declarations
 before writing any changes and leaves matching files untouched.
 
 The command uses the FFI crate's `cbindgen.toml` and `src/lib.rs`. For a

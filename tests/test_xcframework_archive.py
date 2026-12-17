@@ -280,7 +280,6 @@ class XcframeworkArchiveTests(unittest.TestCase):
         destination = self.workspace / "archive"
 
         with (
-            patch.object(c_headers.quality, "tool", return_value="cbindgen"),
             patch.object(
                 c_headers,
                 "_run_generator",

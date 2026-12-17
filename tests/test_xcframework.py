@@ -747,6 +747,7 @@ class NativeInputsTests(unittest.TestCase):
             )
         }
         declaration_sources["crates/c-declarations/Cargo.lock"] = tooling / "Cargo.lock"
+        declaration_sources["crates/pinned_tools.rs"] = tooling / "crates/pinned_tools.rs"
         for key, path in declaration_sources.items():
             path.write_text(key, encoding="utf-8")
         expected_shared.update(declaration_sources)
