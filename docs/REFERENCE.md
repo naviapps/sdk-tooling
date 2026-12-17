@@ -186,6 +186,12 @@ For native frameworks, use `sdk-tooling xcframework` to build,
 them when needed, and `sdk-tooling xcframework-archive --output PATH` to archive
 the results.
 
+To collect the receipt digests from `xcframework --ensure`, set
+`SDK_TOOLING_XCFRAMEWORK_RECEIPTS` to an absolute, unused path in a private
+temporary directory. On success the command creates a JSON report with owner-only
+permissions, `schema` set to `1`, and a `receipts` object mapping each selected
+receipt's filename to the lowercase SHA-256 of the bytes it verified.
+
 For example, after checkout and toolchain setup, a GitHub Actions job can invoke
 the same host check. Set `SDK_TOOLING_REVISION` to a reviewed full commit SHA:
 

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import plistlib
@@ -137,6 +138,14 @@ class NativeInputsTests(unittest.TestCase):
             )
         )
         (framework / builder.module).write_bytes(b"unexecuted fixture")
+        version = framework / "Versions/A"
+        header = builder.generated_bindings.header
+        for path, data in (
+            (version / "Headers" / header.name, header.read_bytes()),
+            (version / "Modules/module.modulemap", builder.module_map.read_bytes()),
+        ):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
         dependencies = fixture_dependencies(*builder.targets)
         dependencies["roots"] = [builder.package]
         dependencies["packages"][0]["name"] = builder.package
@@ -175,24 +184,49 @@ class NativeInputsTests(unittest.TestCase):
             + 'ffi = "crates/second"\nreceipt = "second-build.json"\n',
         )
         products = xcframework.xcframeworks(self.root)
+        fixture = products["fixture"]
         second = products["second"]
         self.accept([])
         record = self.accept([], builder=second, production=[second.ffi / "src/lib.rs"])
         record["cargoBuild"][second.targets[0]] = [FIXTURE_UNIT]
         second.receipt.write_text(json.dumps(record))
+        fixture_bytes = fixture.receipt.read_bytes()
+        rebuilt_digest = "f" * 64
+        report = self.root / "receipts.json"
 
         inspect = self.framework_inspection()
         with (
-            patch("sdk_tooling.c_headers.prepare_generated"),
+            patch.dict(os.environ, SDK_TOOLING_XCFRAMEWORK_RECEIPTS=str(report)),
+            patch("sdk_tooling.c_headers.prepare_generated") as generate,
             patch.object(xcframework, "cargo_build_receipt", wraps=ffi.cargo_build_receipt),
             patch.object(xcframework, "framework_inspector", return_value=nullcontext(inspect)),
             patch.object(macos_framework, "verify_signature"),
-            patch.object(XcframeworkBuilder, "probe_abi"),
-            patch.object(XcframeworkBuilder, "build", autospec=True) as build,
+            patch.object(
+                XcframeworkBuilder,
+                "probe_abi",
+                side_effect=lambda *_, **__: fixture.receipt.write_bytes(fixture_bytes + b"\n"),
+            ),
+            patch.object(
+                XcframeworkBuilder, "build", autospec=True, return_value=rebuilt_digest
+            ) as build,
             patch.object(subprocess, "run", wraps=subprocess.run) as run,
         ):
             self.assertEqual(main(["xcframework", str(self.root), "--ensure"]), 0)
 
+        generate.assert_called_once_with(self.root, product=None, verify=False)
+        self.assertEqual(fixture.receipt.read_bytes(), fixture_bytes + b"\n")
+        if os.name == "posix":
+            self.assertEqual(report.stat().st_mode & 0o077, 0)
+        self.assertEqual(
+            json.loads(report.read_bytes()),
+            {
+                "schema": 1,
+                "receipts": {
+                    fixture.receipt.name: hashlib.sha256(fixture_bytes).hexdigest(),
+                    second.receipt.name: rebuilt_digest,
+                },
+            },
+        )
         commands = [call.args[0] for call in run.call_args_list]
         compiles = [command for command in commands if "sdk_cargo_build_receipt" in command]
         requests = [command[0] for command in commands if command[1:] == ["verify"]]
@@ -203,6 +237,50 @@ class NativeInputsTests(unittest.TestCase):
         inspect.inspect_c_header.assert_called_once()
         build.assert_called_once()
         self.assertEqual(build.call_args.args[0].module, second.module)
+
+    def test_ensure_report_path_is_exclusive_and_only_written_after_verification(self):
+        self.accept([])
+        report = self.root / "receipts.json"
+        command = ["xcframework", str(self.root), "--ensure", "--product", "fixture"]
+        with (
+            patch.dict(os.environ, SDK_TOOLING_XCFRAMEWORK_RECEIPTS=str(report)),
+            patch("sdk_tooling.c_headers.prepare_generated"),
+            patch.object(
+                xcframework,
+                "framework_inspector",
+                return_value=nullcontext(self.framework_inspection()),
+            ),
+            patch.object(
+                macos_framework, "verify_signature", side_effect=ValueError("bad artifact")
+            ) as signature,
+            patch.object(XcframeworkBuilder, "probe_abi"),
+            patch.object(XcframeworkBuilder, "build", side_effect=ValueError("rebuild failed")),
+        ):
+            with self.assertRaisesRegex(ValueError, "rebuild failed"):
+                main(command)
+            self.assertFalse(report.exists())
+            report.write_bytes(b"an existing report")
+            signature.side_effect = None
+            with self.assertRaises(FileExistsError):
+                main(command)
+            self.assertEqual(report.read_bytes(), b"an existing report")
+
+    def test_verification_checks_bundled_declarations_against_generated_inputs(self):
+        inspect = self.framework_inspection()
+        version = self.builder.artifact / self.builder.framework_member / "Versions/A"
+        for member in ("Headers/fixture.h", "Modules/module.modulemap"):
+            with self.subTest(member=member):
+                receipt = self.accept([])
+                (version / member).write_bytes(b"stale generated binding")
+                receipt["outputs"] = macos_framework.framework_inventory(
+                    self.builder.artifact, relative_to=self.root
+                )
+                self.builder.receipt.write_text(json.dumps(receipt))
+                with self.assertRaisesRegex(
+                    ValueError, "Generated C headers or module maps differ"
+                ):
+                    self.builder.verify(inspector=inspect)
+        inspect.inspect_c_header.assert_not_called()
 
     def test_verifier_uses_the_production_sources_from_the_same_receipt(self):
         accepted = self.accept([])
@@ -1211,11 +1289,15 @@ class NativeInputsTests(unittest.TestCase):
         graph = Mock(workspace_packages=[])
         graph.configure_remaps.return_value = provenance
         notices = Mock(registry_notices=lambda **_: {})
-        stages = [("symbols", "Native exports differ")]
+        stages = [
+            ("symbols", "Native exports differ"),
+            ("bindings", "Generated C headers or module maps differ"),
+        ]
         if os.name != "nt":
             stages.append(("permissions", "Installed framework file identity changed"))
         if sys.platform == "darwin":
             stages.append(("FinderInfo", "Installed framework file identity changed"))
+        stages.append((None, None))
 
         def assemble(output, *args, **kwargs):
             framework = output / framework_path
@@ -1226,11 +1308,20 @@ class NativeInputsTests(unittest.TestCase):
             library = framework / "CFixture"
             library.write_bytes(b"packaged binary")
             library.chmod(0o755)
+            version = framework / "Versions/A"
+            (version / "Headers").mkdir(parents=True)
+            (version / "Modules").mkdir()
+            for name, data in kwargs["headers"].items():
+                (version / "Headers" / name).write_bytes(data)
+            (version / "Modules/module.modulemap").write_bytes(
+                b"stale module map" if failure == "bindings" else kwargs["module_map"]
+            )
 
         publish_framework = xcframework.publish_framework
         for failure, message in stages:
             self.open_receipt_tool.reset_mock()
             self.receipt_tool.verify.reset_mock()
+            verified_receipt_bytes = []
 
             def inspect_library(library, **_):
                 self.assertTrue(library.is_relative_to(self.root / ".native-build"))
@@ -1244,13 +1335,18 @@ class NativeInputsTests(unittest.TestCase):
                     library = destination / bundle.name / framework_path / "CFixture"
                     if failure == "permissions":
                         library.chmod(0o644)
-                    else:
+                    elif failure == "FinderInfo":
                         finder_info = (b"TEXTttxt" + bytes(24)).hex()
                         subprocess.run(
                             ["xattr", "-wx", "com.apple.FinderInfo", finder_info, library],
                             check=True,
                         )
                     verify()
+                    if failure is None:
+                        installed_receipt = destination / receipt.name
+                        data = installed_receipt.read_bytes()
+                        verified_receipt_bytes.append(data)
+                        installed_receipt.write_bytes(data + b"\n")
 
                 publish_framework(bundle, receipt, destination, verify_changed_library)
 
@@ -1273,9 +1369,9 @@ class NativeInputsTests(unittest.TestCase):
                 patch.object(
                     xcframework, "publish_framework", side_effect=change_placed_library
                 ) as publish,
-                self.assertRaisesRegex(ValueError, message),
+                self.assertRaisesRegex(ValueError, message) if failure else nullcontext(),
             ):
-                self.builder.build(self.build_environment)
+                digest = self.builder.build(self.build_environment)
             inspect.inspect_c_header.assert_called_once()
             self.open_receipt_tool.assert_called_once()
             self.assertIs(compile_slices.call_args.kwargs["receipt_tool"], self.receipt_tool)
@@ -1287,8 +1383,15 @@ class NativeInputsTests(unittest.TestCase):
                 probe.assert_called_once()
                 publish.assert_called_once()
                 self.receipt_tool.verify.assert_called_once()
-            self.assertEqual(baseline["outputs"], hashes(files(self.builder.artifact), self.root))
-            self.assertEqual(baseline, json.loads(self.builder.receipt.read_text()))
+            if failure:
+                self.assertEqual(
+                    baseline["outputs"], hashes(files(self.builder.artifact), self.root)
+                )
+                self.assertEqual(baseline, json.loads(self.builder.receipt.read_text()))
+            else:
+                (data,) = verified_receipt_bytes
+                self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+                self.assertEqual(self.builder.receipt.read_bytes(), data + b"\n")
 
     def test_unsafe_or_output_overlapping_input_roots_are_rejected(self):
         for name in (".git", "Artifacts", "target", ".native-build", "crates/core/output"):
@@ -1513,7 +1616,7 @@ class NativeInputsTests(unittest.TestCase):
         framework = self.builder.artifact / "macos-arm64_x86_64/CFixture.framework"
         library = framework / "CFixture"
         binary = framework / "Versions/A/CFixture"
-        binary.parent.mkdir(parents=True)
+        binary.parent.mkdir(parents=True, exist_ok=True)
         library.replace(binary)
         symlink_or_skip(self, library, binary.relative_to(framework))
         receipt["outputs"] = hashes(files(self.builder.artifact), self.root)

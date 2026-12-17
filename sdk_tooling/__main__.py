@@ -1,6 +1,7 @@
 """Build, check and package native SDKs."""
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -19,6 +20,12 @@ def _xcframework(args, *, root):
         xcframeworks,
     )
 
+    report = os.environ.get("SDK_TOOLING_XCFRAMEWORK_RECEIPTS") if args.ensure else None
+    if report is not None:
+        report = Path(report)
+        if not report.is_absolute():
+            raise ValueError("SDK_TOOLING_XCFRAMEWORK_RECEIPTS requires an absolute path")
+
     root = args.root or root
     prepare_generated(root, product=args.product, verify=args.verify)
     products = [xcframework(root, args.product)] if args.product else xcframeworks(root).values()
@@ -27,6 +34,7 @@ def _xcframework(args, *, root):
     if not args.verify:
         env = os.environ.copy()
         select_build_rustc(root, env)
+    receipts = {}
     with (
         framework_inspector(cwd=root, env=env) as inspector,
         framework_receipt_sessions() as receipt_session,
@@ -42,7 +50,11 @@ def _xcframework(args, *, root):
                 ):
                     raise ValueError("XCFramework and receipt must use ordinary local paths")
                 try:
-                    product.verify(env, inspector=inspector, receipt_session=receipt_session)
+                    receipts[product.receipt.name] = product.verify(
+                        env,
+                        inspector=inspector,
+                        receipt_session=receipt_session,
+                    )
                 except (
                     AttributeError,
                     FileNotFoundError,
@@ -54,12 +66,17 @@ def _xcframework(args, *, root):
                     print(f"Rebuilding {product.module}: {error}", file=sys.stderr)
                 else:
                     continue
-            product.build(
+            receipts[product.receipt.name] = product.build(
                 env,
                 inspector=inspector,
                 archive_index=archive_index,
                 receipt_session=receipt_session,
             )
+    if report is not None:
+        descriptor = os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump({"schema": 1, "receipts": receipts}, output, sort_keys=True)
+            output.write("\n")
     return 0
 
 

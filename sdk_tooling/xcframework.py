@@ -1,5 +1,6 @@
 """Build and verify independent macOS XCFrameworks for Rust C ABIs."""
 
+import hashlib
 import json
 import os
 import plistlib
@@ -322,13 +323,14 @@ class XcframeworkBuilder(FfiProduct):
         return Path("macos-arm64_x86_64") / (self.module + ".framework")
 
     def verify(self, env=None, *, inspector=None, receipt_session=None):
-        receipt = json.loads(self.receipt.read_text())
+        receipt = self.receipt.read_bytes()
         self._verify_receipt(
-            receipt,
+            json.loads(receipt),
             env=env,
             inspector=inspector,
             receipt_session=receipt_session,
         )
+        return hashlib.sha256(receipt).hexdigest()
 
     def _verify_receipt(
         self,
@@ -375,6 +377,18 @@ class XcframeworkBuilder(FfiProduct):
         )
         if receipt.get("outputs") != outputs:
             raise ValueError("Native artifact differs from its receipt")
+        bindings = self.generated_bindings
+        if bindings is not None:
+            # The input snapshot already matched the generated source-side files.
+            contents = self.artifact / self.framework_member / "Versions/A"
+            for source, member in (
+                (bindings.header, contents / "Headers" / bindings.header.name),
+                (bindings.module_map, contents / "Modules/module.modulemap"),
+            ):
+                source_path = source.relative_to(self.root).as_posix()
+                member_path = member.relative_to(self.root).as_posix()
+                if outputs.get(member_path) != receipt["inputs"][source_path]:
+                    raise ValueError(f"Generated C headers or module maps differ: {member_path}")
         abi_version = receipt.get("abiVersion")
         if type(abi_version) is not int or receipt.get("abiProbeArchitecture") not in {
             "arm64",
@@ -487,7 +501,7 @@ class XcframeworkBuilder(FfiProduct):
             with self._cargo_receipt_session(
                 None, environment, tool_inputs, receipt_session
             ) as receipt_tool:
-                self._build(
+                return self._build(
                     environment,
                     inspector=session,
                     archive_index=archive_index,
@@ -648,21 +662,30 @@ class XcframeworkBuilder(FfiProduct):
                 )
             registry_inputs.reverify()
 
+            receipt_digest = None
+
             def verify_installation():
-                if self.receipt.is_symlink() or json.loads(self.receipt.read_bytes()) != record:
+                nonlocal receipt_digest
+                if self.receipt.is_symlink():
+                    raise ValueError("Installed framework receipt changed")
+                data = self.receipt.read_bytes()
+                installed = json.loads(data)
+                if installed != record:
                     raise ValueError("Installed framework receipt changed")
                 self._verify_receipt(
-                    record,
+                    installed,
                     env=env,
                     placement=placement,
                     receipt_tool=receipt_tool,
                     verified_abi=version,
                 )
+                receipt_digest = hashlib.sha256(data).hexdigest()
 
             if destination.exists():
                 publish_framework(output, receipt, destination, verify_installation)
             else:
                 publish(stage, destination, verify_installation)
+            return receipt_digest
 
 
 def xcframeworks(root=None, *, product=None):
