@@ -3,8 +3,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from sdk_tooling.__main__ import main
+from sdk_tooling.git_context import inspection_environment
+from sdk_tooling.macos_cache import CACHE_DIRECTORY_ENV
 from sdk_tooling.macos_source import MacOSSourceCheckout
 
 COMPILER = "1.100.0"
@@ -199,3 +203,83 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Pin the exact Rust release"):
             self.checkout()
         self.assertEqual(self.commands, [])
+
+
+class PrepareMacOSSourceCommandTests(unittest.TestCase):
+    def setUp(self):
+        workspace = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = workspace / "other-checkout-name"
+        self.root.mkdir()
+
+        def git(*arguments):
+            return subprocess.check_output(
+                ["git", "-c", "core.hooksPath=" + os.devnull, *arguments],
+                cwd=self.root,
+                env=inspection_environment(),
+                text=True,
+            ).strip()
+
+        git("init", "--quiet")
+        git(
+            "-c",
+            "user.name=SDK Tooling",
+            "-c",
+            "user.email=tooling@example.test",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "SDK source",
+        )
+        self.revision = git("rev-parse", "HEAD")
+        self.command = [
+            "prepare-macos-source",
+            str(self.root),
+            "--package",
+            "example-sdk",
+            "--revision",
+            self.revision,
+        ]
+        self.directory = str(workspace / "cache")
+        self.enterContext(patch.dict(os.environ, {CACHE_DIRECTORY_ENV: self.directory}))
+        self.source = self.enterContext(patch("sdk_tooling.macos_source.MacOSSourceCheckout"))
+        self.cache = self.enterContext(patch("sdk_tooling.macos_cache.local_cache"))
+        self.enterContext(
+            patch(
+                "sdk_tooling.manifest.macos_artifacts",
+                return_value=[
+                    SimpleNamespace(bundle="Example.xcframework", receipt="example.json")
+                ],
+            )
+        )
+
+    def test_prepares_the_declared_products_with_the_shared_cache(self):
+        self.assertEqual(main(self.command), 0)
+        self.cache.assert_called_once_with(self.directory)
+        positional, keywords = self.cache.return_value.prepare.call_args
+        self.assertEqual(
+            positional,
+            (
+                self.source.return_value,
+                "example-sdk",
+                self.revision,
+                [("Example.xcframework", "example.json")],
+            ),
+        )
+        self.assertTrue(keywords["verify_source"]())
+        self.source.return_value.ensure.assert_not_called()
+
+    def test_uses_the_same_producer_when_the_shared_cache_cannot_prepare(self):
+        self.cache.return_value.prepare.return_value = False
+        self.assertEqual(main(self.command), 0)
+        self.source.return_value.ensure.assert_called_once_with(available=False)
+
+    def test_rejects_dirty_source_or_another_revision_before_preparing(self):
+        with self.assertRaisesRegex(ValueError, "specified revision"):
+            main([*self.command[:-1], "f" * 40])
+        (self.root / "changed").touch()
+        with self.assertRaisesRegex(ValueError, "clean checkout"):
+            main(self.command)
+        self.source.assert_not_called()
+        self.cache.assert_not_called()

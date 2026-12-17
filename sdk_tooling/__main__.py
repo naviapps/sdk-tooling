@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -73,6 +74,53 @@ def _retain_rust_notices(args, *, root):
     )
 
 
+def _prepare_macos_source(args, *, root):
+    from .git_context import (
+        INSPECTION_OPTIONS,
+        checkout_status,
+        inspection_environment,
+        repository_environment,
+    )
+    from .macos_cache import CACHE_DIRECTORY_ENV, local_cache
+    from .macos_source import MacOSSourceCheckout
+    from .manifest import macos_artifacts
+
+    root = (args.root or root).resolve(strict=True)
+    location = subprocess.check_output(
+        ["git", *INSPECTION_OPTIONS, "rev-parse", "--show-toplevel"],
+        cwd=root,
+        env=inspection_environment(),
+        text=True,
+    ).rstrip("\r\n")
+    if Path(location).resolve(strict=True) != root:
+        raise ValueError("Select the SDK checkout root")
+
+    def verify_source():
+        return checkout_status(root, isolated=True) == (args.revision, False)
+
+    if not verify_source():
+        raise ValueError("macOS preparation requires a clean checkout at the specified revision")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.package):
+        raise ValueError("Select a simple SDK package name")
+
+    environment = repository_environment()
+    producer = MacOSSourceCheckout(root, environment=environment)
+    products = [(artifact.bundle, artifact.receipt) for artifact in macos_artifacts(root)]
+    cache = environment.get(CACHE_DIRECTORY_ENV)
+    if not cache or not local_cache(cache).prepare(
+        producer, args.package, args.revision, products, verify_source=verify_source
+    ):
+        artifacts = root / "Artifacts"
+        producer.ensure(
+            available=all(
+                (artifacts / bundle / "Info.plist").is_file() and (artifacts / receipt).is_file()
+                for bundle, receipt in products
+            )
+        )
+    if not verify_source():
+        raise ValueError("SDK source changed during macOS preparation")
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["windows"] and argv[1:] not in (["-h"], ["--help"]):
@@ -123,6 +171,14 @@ def main(argv=None):
     mode.add_argument("--verify", action="store_true")
     mode.add_argument("--ensure", action="store_true", help="Reuse verified local frameworks")
     command.set_defaults(handler=_xcframework)
+    command = commands.add_parser(
+        "prepare-macos-source",
+        help="Prepare frameworks from a clean SDK checkout at a fixed revision",
+    )
+    command.add_argument("root", nargs="?", type=Path)
+    command.add_argument("--package", required=True, help="SDK name used by the shared cache")
+    command.add_argument("--revision", required=True, help="Exact SDK commit")
+    command.set_defaults(handler=_prepare_macos_source)
     command = commands.add_parser(
         "xcframework-archive", help="Archive verified XCFrameworks and native build receipts"
     )

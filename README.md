@@ -131,6 +131,22 @@ toolchain. Select the targets required by the SDK's distribution plan. Use the
 same Xcode for formatting and compilation. The [shared source workflow] runs
 the SDK's source and consumer checks on GitHub-hosted runners.
 
+### Shared macOS frameworks
+
+Use the installed CLI from the same environment as the cache consumer, before
+entering the SDK's mise environment. Set the same absolute private cache
+directory and SDK package name for both checkouts.
+
+```sh
+SDK_MACOS_FRAMEWORK_CACHE=/absolute/path/to/private-cache \
+  sdk-tooling prepare-macos-source /path/to/sdk \
+  --package example-sdk --revision FULL_SDK_COMMIT
+```
+
+The command selects the checkout's pinned producer and verifies the framework
+on each reuse. A cold checkout with matching tools and settings can reuse the
+published framework and receipt.
+
 ### Windows on Arm
 
 For local x64 builds on Windows 11 ARM64, follow the [shared Windows setup]
