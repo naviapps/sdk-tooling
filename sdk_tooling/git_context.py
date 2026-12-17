@@ -4,26 +4,16 @@ import os
 import re
 import subprocess
 
+from .cargo_tools import source_root
+
 INSPECTION_OPTIONS = ("-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false")
+REPOSITORY_VARIABLES_SOURCE = "crates/git-repository-variables.txt"
 
 _SOURCE_URL = re.compile(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/([A-Za-z0-9._~/-]+)")
 
-_REPOSITORY_VARIABLES = {
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG",
-    "GIT_DIR",
-    "GIT_GRAFT_FILE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_NAMESPACE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_QUARANTINE_PATH",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_SHALLOW_FILE",
-    "GIT_WORK_TREE",
-}
+_REPOSITORY_VARIABLES = frozenset(
+    (source_root() / REPOSITORY_VARIABLES_SOURCE).read_text(encoding="ascii").splitlines()
+)
 
 
 def source_url(url):

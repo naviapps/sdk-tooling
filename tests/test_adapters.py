@@ -69,6 +69,7 @@ class AdapterTests(unittest.TestCase):
             evidence = adapters.support_inputs(root)
             self.assertEqual({name for name in evidence if not name.startswith("@")}, set(sources))
             self.assertIn("@sdk-tooling/sdk_tooling/consumers/swiftpm.py", evidence)
+            self.assertIn("@sdk-tooling/crates/git-repository-variables.txt", evidence)
             fixture = "fixtures/acceptance/windows/verify-package.ps1"
             (root / fixture).write_bytes(b"modified")
             self.assertNotEqual(adapters.support_inputs(root)[fixture], evidence[fixture])

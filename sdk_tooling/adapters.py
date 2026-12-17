@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import cargo_tools
 from .artifacts import hashes
-from .git_context import repository_environment
+from .git_context import REPOSITORY_VARIABLES_SOURCE, repository_environment
 from .manifest import MANIFEST
 
 _TOOLING_ROOT = Path(__file__).resolve().parents[1]
@@ -119,6 +119,7 @@ def support_inputs(root=None):
     rust_root = cargo_tools.source_root(package=package)
     rust_helpers = (
         _SOURCE_EXCLUSIONS,
+        REPOSITORY_VARIABLES_SOURCE,
         "crates/cargo-consumer-identity/src/main.rs",
         "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
         "crates/c_header.rs",

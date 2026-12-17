@@ -792,6 +792,9 @@ class NativeInputsTests(unittest.TestCase):
         header_source = tooling / C_HEADER_SOURCE
         header_source.write_text("C header parser", encoding="utf-8")
         expected_shared.add(C_HEADER_SOURCE.as_posix())
+        git_variables = tooling / "crates/git-repository-variables.txt"
+        git_variables.write_text("GIT_DIR\n", encoding="utf-8")
+        expected_shared.add(git_variables.relative_to(tooling).as_posix())
         product = ffi.FfiProduct(self.root, symbol_prefix="fixture_")
         destination = self.root / ".native-build/windows/win-x64"
         destination.mkdir(parents=True)
@@ -905,6 +908,11 @@ class NativeInputsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):
                     verify_windows()
                 path.write_text(key, encoding="utf-8")
+            git_variables.write_text("GIT_WORK_TREE\n", encoding="utf-8")
+            self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
+            with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                verify_windows()
+            git_variables.write_text("GIT_DIR\n", encoding="utf-8")
             snapshot.write_bytes(b"new bundled notice provenance")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):

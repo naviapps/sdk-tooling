@@ -21,6 +21,7 @@ from .cargo import (
     runtime_notice_files_with_compiler,
 )
 from .cargo_build import CargoBuildReceipt
+from .git_context import REPOSITORY_VARIABLES_SOURCE
 from .manifest import (
     MANIFEST,
     NATIVE_SECTION_INPUT,
@@ -58,6 +59,7 @@ def tool_input_hashes(*platform_sources):
     """Record shared build inputs and only the relevant platform implementation."""
     package = Path(__file__).resolve().parent
     rust_root = cargo_tools.source_root(package=package)
+    rust_sources = (rust_root / CARGO_BUILD_RECEIPT, rust_root / REPOSITORY_VARIABLES_SOURCE)
     shared_sources = (
         Path(__file__),
         package / "artifacts.py",
@@ -76,7 +78,7 @@ def tool_input_hashes(*platform_sources):
     )
     return (
         hashes([*shared_sources, *files(BUNDLED_RUST_NOTICES), *platform_sources], package)
-        | hashes([rust_root / CARGO_BUILD_RECEIPT], rust_root)
+        | hashes(rust_sources, rust_root)
         | cargo_tools.c_declaration_inputs(package=package)
     )
 

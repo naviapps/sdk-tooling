@@ -12,22 +12,7 @@ use sha2::{Digest, Sha256};
 
 const EXCLUDED: &str = include_str!("../../../sdk_tooling/source-excludes.txt");
 
-const GIT_REPOSITORY_VARIABLES: &[&str] = &[
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG",
-    "GIT_DIR",
-    "GIT_GRAFT_FILE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_NAMESPACE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_PREFIX",
-    "GIT_QUARANTINE_PATH",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_SHALLOW_FILE",
-    "GIT_WORK_TREE",
-];
+const GIT_REPOSITORY_VARIABLES: &str = include_str!("../../git-repository-variables.txt");
 
 const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -83,7 +68,7 @@ fn git_command(root: &Path) -> Command {
     command.current_dir(root).env("GIT_NO_REPLACE_OBJECTS", "1");
     for (key, _) in env::vars_os() {
         if GIT_REPOSITORY_VARIABLES
-            .iter()
+            .lines()
             .any(|variable| key.eq_ignore_ascii_case(variable))
         {
             command.env_remove(key);
