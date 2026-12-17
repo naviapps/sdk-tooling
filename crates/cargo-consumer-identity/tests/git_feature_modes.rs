@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::{
     env,
     ffi::OsStr,
@@ -9,12 +10,30 @@ use std::{
 
 const ORIGIN: &str = "https://github.com/naviapps/consumer-test.git";
 
+#[derive(Deserialize)]
+struct CargoLock {
+    package: Vec<CargoPackage>,
+}
+
+#[derive(Deserialize)]
+struct CargoMetadata {
+    packages: Vec<CargoPackage>,
+}
+
+#[derive(Deserialize)]
+struct CargoPackage {
+    name: String,
+    source: Option<String>,
+    version: String,
+    manifest_path: Option<String>,
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
     fn new() -> Self {
         for index in 0.. {
-            // Git and file URLs require the ordinary drive path on Windows.
+            // Git requires the ordinary drive path on Windows.
             let path = path::absolute(
                 env::temp_dir().join(format!("sdk-consumer-modes-{}-{index}", process::id())),
             )
@@ -134,11 +153,15 @@ fn preserves_pinned_workspace_packages_across_actual_cargo_feature_modes() {
     );
     fixture.write("client/src/main.rs", "fn main() {}\n");
     let client = fixture.0.join("client");
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    run(Command::new(python).args([
-        "-B", "-c",
-        "from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text(f'[url \"{Path(sys.argv[2]).as_uri()}\"]\\n  insteadOf = {sys.argv[3]}\\n', encoding='utf-8')",
-    ]).arg(&config).arg(&sdk).arg(ORIGIN));
+    let sdk_path = sdk.to_str().unwrap().replace(path::MAIN_SEPARATOR, "/");
+    git(&[
+        "config",
+        "--file",
+        config.to_str().unwrap(),
+        "--add",
+        &format!("url.{sdk_path}.insteadOf"),
+        ORIGIN,
+    ]);
     let cargo = |arguments: &[&str]| {
         run(isolated_git(env!("CARGO"))
             .current_dir(&client)
@@ -157,7 +180,7 @@ fn preserves_pinned_workspace_packages_across_actual_cargo_feature_modes() {
             .args(arguments))
     };
     cargo(&["generate-lockfile"]);
-    let lock = fs::read(client.join("Cargo.lock")).unwrap();
+    let lock: CargoLock = toml::from_slice(&fs::read(client.join("Cargo.lock")).unwrap()).unwrap();
     let identity = format!("git+{ORIGIN}?rev={revision}#{revision}");
     let metadata = |features: &str| {
         let mut arguments = vec![
@@ -171,20 +194,32 @@ fn preserves_pinned_workspace_packages_across_actual_cargo_feature_modes() {
         if !features.is_empty() {
             arguments.extend(["--features", features]);
         }
-        cargo(&arguments)
+        serde_json::from_slice::<CargoMetadata>(&cargo(&arguments))
+            .unwrap()
+            .packages
     };
     let rendered = [
-        ("Cargo.lock", "lock", lock),
+        ("Cargo.lock", "lock", lock.package),
         ("Cargo metadata", "recognition", metadata("")),
         ("Cargo metadata", "geometry", metadata("geometry")),
         ("Cargo metadata", "raster", metadata("raster")),
     ];
     let cargo_home = fixture.0.join("cargo-home");
-    for (label, mode, raw) in rendered {
-        fs::write(fixture.0.join("evidence"), raw).unwrap();
-        let records = run(Command::new(python)
-            .args(["-B", "-c", include_str!("read_cargo_records.py"), label])
-            .arg(fixture.0.join("evidence")));
+    for (label, mode, packages) in rendered {
+        let records = packages
+            .iter()
+            .flat_map(|package| {
+                [
+                    "package",
+                    &package.name,
+                    package.source.as_deref().unwrap_or_default(),
+                    &package.version,
+                    package.manifest_path.as_deref().unwrap_or_default(),
+                ]
+            })
+            .collect::<Vec<_>>()
+            .join("\0");
+        let records = records.as_bytes();
         let mut pins = Vec::new();
         if label == "Cargo metadata" {
             pins.extend([client.to_str().unwrap(), cargo_home.to_str().unwrap()]);
@@ -203,15 +238,15 @@ fn preserves_pinned_workspace_packages_across_actual_cargo_feature_modes() {
             "",
         ]);
         if mode == "recognition" {
-            assert_rejected(invoke(label, &pins, &records), label);
+            assert_rejected(invoke(label, &pins, records), label);
             pins[first_pin + 8] = "optional";
             println!("{mode}: a missing required package is rejected");
         }
-        let accepted = invoke(label, &pins, &records);
+        let accepted = invoke(label, &pins, records);
         assert!(accepted.status.success(), "{accepted:?}");
         assert!(accepted.stdout.is_empty() && accepted.stderr.is_empty());
         pins[first_pin + 2] = "git+https://github.com/naviapps/other.git";
-        assert_rejected(invoke(label, &pins, &records), label);
+        assert_rejected(invoke(label, &pins, records), label);
         println!("{mode}: exact workspace identity is accepted; wrong origin is rejected");
     }
 }
