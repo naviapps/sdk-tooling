@@ -88,40 +88,130 @@ fn abi_literal(tokens: &[HeaderToken<'_>]) -> Option<u32> {
     std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
+type MacroDefinitions = fn(&[u8]) -> Option<bool>;
+
+fn platform_condition(
+    kind: &[u8],
+    tokens: &[HeaderToken<'_>],
+    defined: MacroDefinitions,
+) -> Option<bool> {
+    use HeaderToken::*;
+    match (kind, tokens) {
+        (b"ifdef", [Word(name)]) => defined(name),
+        (b"ifndef", [Word(name)]) => defined(name).map(|value| !value),
+        (
+            b"if" | b"elif",
+            [
+                Word(b"defined"),
+                Punctuation(b'('),
+                Word(name),
+                Punctuation(b')'),
+            ],
+        ) => defined(name),
+        (
+            b"if" | b"elif",
+            [
+                Punctuation(b'!'),
+                Word(b"defined"),
+                Punctuation(b'('),
+                Word(name),
+                Punctuation(b')'),
+            ],
+        ) => defined(name).map(|value| !value),
+        _ => None,
+    }
+}
+
+struct Branch {
+    visible: bool,
+    alternative: bool,
+}
+
+impl Branch {
+    fn select(reachable: bool, condition: Option<bool>) -> Self {
+        // Unknown conditions keep both branches available, including include guards.
+        Self {
+            visible: reachable && condition != Some(false),
+            alternative: reachable && condition != Some(true),
+        }
+    }
+}
+
+fn platform_directive(
+    tokens: &[HeaderToken<'_>],
+    guards: &mut Vec<Branch>,
+    defined: MacroDefinitions,
+) {
+    use HeaderToken::*;
+    let [Punctuation(b'#'), Word(kind), expression @ ..] = tokens else {
+        return;
+    };
+    match *kind {
+        b"if" | b"ifdef" | b"ifndef" => guards.push(Branch::select(
+            guards.last().is_none_or(|guard| guard.visible),
+            platform_condition(kind, expression, defined),
+        )),
+        b"elif" | b"else" => {
+            if let Some(guard) = guards.last_mut() {
+                let condition = if *kind == b"else" {
+                    Some(true)
+                } else {
+                    platform_condition(kind, expression, defined)
+                };
+                *guard = Branch::select(guard.alternative, condition);
+            }
+        }
+        b"endif" => {
+            guards.pop();
+        }
+        _ => {}
+    }
+}
+
 pub(super) struct CHeader<'a> {
     pub(super) functions: BTreeSet<&'a str>,
     versions: BTreeMap<&'a [u8], Option<u32>>,
 }
 
 impl<'a> CHeader<'a> {
-    pub(super) fn parse(text: &'a str, prefix: &str) -> Self {
+    pub(super) fn parse(text: &'a str, prefix: &str, defined: Option<MacroDefinitions>) -> Self {
         use HeaderToken::*;
         let mut functions = BTreeSet::new();
         let mut versions = BTreeMap::new();
         let mut pending = None;
         let mut directive = Vec::new();
+        let mut guards = Vec::<Branch>::new();
         let mut line_start = true;
         // Both views see the same tokens. Quoted text cannot supply a function name
         // or an integer macro value.
         for token in header_tokens(text.as_bytes()).chain([LineEnd(b'\n')]) {
-            match token {
-                Word(word) if word.starts_with(prefix.as_bytes()) && word.len() > prefix.len() => {
-                    pending = Some(std::str::from_utf8(word).unwrap());
+            let visible = guards.last().is_none_or(|guard| guard.visible);
+            if visible {
+                match token {
+                    Word(word)
+                        if word.starts_with(prefix.as_bytes()) && word.len() > prefix.len() =>
+                    {
+                        pending = Some(std::str::from_utf8(word).unwrap());
+                    }
+                    Punctuation(b'(') => functions.extend(pending.take()),
+                    HorizontalSpace | OtherSpace | LineEnd(_) | Literal => {}
+                    _ => pending = None,
                 }
-                Punctuation(b'(') => functions.extend(pending.take()),
-                HorizontalSpace | OtherSpace | LineEnd(_) | Literal => {}
-                _ => pending = None,
             }
             match token {
                 HorizontalSpace => {}
                 LineEnd(byte) => {
-                    if let [Punctuation(b'#'), Word(b"define"), Word(name), rest @ ..] =
-                        directive.as_slice()
+                    if visible
+                        && let [Punctuation(b'#'), Word(b"define"), Word(name), rest @ ..] =
+                            directive.as_slice()
                     {
                         versions
                             .entry(*name)
                             .and_modify(|value| *value = None)
                             .or_insert_with(|| abi_literal(rest));
+                    }
+                    if let Some(defined) = defined {
+                        platform_directive(&directive, &mut guards, defined);
                     }
                     directive.clear();
                     // A bare CR ends the value without starting a new directive.

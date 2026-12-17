@@ -529,7 +529,7 @@ fn inspect_c_header(
     let prefix = c_header::identifier(prefix).ok_or("A C identifier prefix is required")?;
     let text = io::read_to_string(io::stdin())
         .map_err(|error| format!("Cannot read C header: {error}"))?;
-    let header = CHeader::parse(&text, prefix);
+    let header = CHeader::parse(&text, prefix, None);
     let versions = macros
         .iter()
         .map(|name| header.version(name))

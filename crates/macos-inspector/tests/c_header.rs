@@ -50,7 +50,7 @@ void fixture_first /* split
     declaration */ (void);
 void fixture_first(void);
 "#;
-    let parsed = CHeader::parse(header, "fixture_");
+    let parsed = CHeader::parse(header, "fixture_", None);
     assert_eq!(
         parsed.functions,
         BTreeSet::from(["fixture_first", "fixture_second"]),
@@ -70,7 +70,7 @@ fn accepts_ascii_function_spacing_and_physical_macro_lines() {
     let header = "void fixture_one\u{b}(void); void fixture_two\u{c}(void);\n\
         void fixture_missing\u{a0}(void);\n\
         #define FIXTURE_ABI_VERSION 7 /* preserve\r\nphysical lines */ 8\n";
-    let parsed = CHeader::parse(header, "fixture_");
+    let parsed = CHeader::parse(header, "fixture_", None);
     assert_eq!(
         parsed.functions,
         BTreeSet::from(["fixture_one", "fixture_two"]),
@@ -98,7 +98,7 @@ fn rejects_missing_ambiguous_and_invalid_versions() {
         "#define TEXT \"continued literal\\\n#define FIXTURE_ABI_VERSION 7\\\n\"\n",
     ] {
         assert_eq!(
-            CHeader::parse(header, "fixture_").version(OsStr::new("FIXTURE_ABI_VERSION")),
+            CHeader::parse(header, "fixture_", None).version(OsStr::new("FIXTURE_ABI_VERSION")),
             Err("Declare one positive uint32 ABI version in FIXTURE_ABI_VERSION".into()),
             "{header:?}",
         );

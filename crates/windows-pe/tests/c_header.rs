@@ -129,6 +129,66 @@ fn verifies_sorted_exports_and_imports_with_an_optional_windows_abi() {
 }
 
 #[test]
+fn verifies_only_windows_visible_declarations_from_portable_and_companion_headers() {
+    let headers = br#"
+#ifndef FIXTURE_H
+#define FIXTURE_H
+#ifdef __cplusplus
+extern "C" {
+#endif
+#if defined(__APPLE__)
+#define FIXTURE_ABI_VERSION 99
+void fixture_macos_open(void);
+#ifdef _WIN32
+void fixture_macos_nested(void);
+#endif
+#elif defined(_WIN32)
+#define FIXTURE_ABI_VERSION 17u
+uint32_t fixture_abi_version(void);
+#else
+void fixture_other_open(void);
+#endif
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+#ifndef FIXTURE_WINDOWS_H
+#define FIXTURE_WINDOWS_H
+#ifdef _WIN32
+#define FIXTURE_WINDOWS_ABI_VERSION 3u
+// void fixture_commented_out(void);
+uint32_t fixture_windows_abi_version(void);
+#endif
+#endif
+"#;
+    let fixture = Fixture::new(
+        0x8664,
+        &["fixture_abi_version", "fixture_windows_abi_version"],
+        b"KERNEL32.dll",
+    );
+    let output = fixture.inspect("8664", headers);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"17\x003\0fixture_abi_version\0fixture_windows_abi_version\0\0kernel32.dll\0"
+    );
+
+    let fixture = Fixture::new(
+        0x8664,
+        &["fixture_abi_version", "fixture_macos_open"],
+        b"KERNEL32.dll",
+    );
+    let output = fixture.inspect("8664", headers);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim(),
+        "DLL exports differ from the public C header"
+    );
+}
+
+#[test]
 fn rejects_bad_header_contracts_and_invalid_images_without_output() {
     let fixture = Fixture::new(0x8664, &["fixture_abi_version"], b"VCRUNTIME140.dll");
     let portable = "uint32_t fixture_abi_version(void);\n";

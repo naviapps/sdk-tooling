@@ -367,7 +367,15 @@ fn inspect_c_header(
     let prefix = c_header::identifier(prefix).ok_or("A C identifier prefix is required")?;
     let text = io::read_to_string(io::stdin())
         .map_err(|error| format!("Cannot read C header: {error}"))?;
-    let header = CHeader::parse(&text, prefix);
+    let header = CHeader::parse(
+        &text,
+        prefix,
+        Some(|name| match name {
+            b"_WIN32" => Some(true),
+            b"__APPLE__" => Some(false),
+            _ => None,
+        }),
+    );
     let portable = format!("{prefix}abi_version");
     if !header.functions.contains(portable.as_str()) {
         return Err(format!("Declare the public C function {portable}").into());
