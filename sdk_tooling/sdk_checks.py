@@ -1,6 +1,7 @@
 """Run consumer checks from an SDK-owned description."""
 
 import json
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -140,13 +141,83 @@ def _registry_dependencies(root, config):
     return dependencies
 
 
+def _package_features(config, label):
+    return tuple(
+        (_string(package, label), feature)
+        for package, features in _table(config, label).items()
+        for feature in _strings(features, label)
+    )
+
+
+def _rust_modes(config, packages):
+    if "rust_modes" not in config and "rust_excluded_package_affixes" not in config:
+        return None
+    modes = _table(config.get("rust_modes"), "rust_c.rust_modes")
+    affixes = config.get("rust_excluded_package_affixes", [])
+    if not isinstance(affixes, list) or any(
+        not isinstance(rule, dict) or rule.keys() != {"prefix", "suffix"} for rule in affixes
+    ):
+        raise ValueError("rust_c.rust_excluded_package_affixes needs prefix/suffix tables")
+    exclusions = tuple(
+        (_string(rule["prefix"], "package prefix"), _string(rule["suffix"], "package suffix"))
+        for rule in affixes
+    )
+    public = set(packages)
+    result = {}
+    for name, mode in modes.items():
+        label = f"rust_c.rust_modes.{name}"
+        mode = _table(mode, label)
+        if mode.keys() - {
+            "features",
+            "packages",
+            "required_packages",
+            "excluded_packages",
+            "required_features",
+            "excluded_features",
+        }:
+            raise ValueError(f"Unknown field in [{label}]")
+        features = _strings(mode.get("features", []), f"{label}.features")
+        active = _strings(mode.get("packages"), f"{label}.packages")
+        required = _strings(mode.get("required_packages", []), f"{label}.required_packages")
+        if (
+            not re.fullmatch(r"[a-z][a-z0-9-]*", name)
+            or any(not re.fullmatch(r"[A-Za-z0-9_+.-]+", feature) for feature in features)
+            or not active
+            or set(active) - public
+            or len(set(active)) != len(active)
+        ):
+            raise ValueError(f"[{label}] must name valid features and select public SDK packages")
+        if public.intersection(required):
+            raise ValueError(f"Declare public SDK packages in {label}.packages")
+        result[name] = rust_git.ConsumerMode(
+            features=features,
+            packages=active,
+            required_packages=required,
+            excluded_packages=_strings(
+                mode.get("excluded_packages", []), f"{label}.excluded_packages"
+            ),
+            required_features=_package_features(
+                mode.get("required_features", {}), f"{label}.required_features"
+            ),
+            excluded_features=_package_features(
+                mode.get("excluded_features", {}), f"{label}.excluded_features"
+            ),
+            excluded_package_affixes=exclusions,
+        )
+    if not result or {package for mode in result.values() for package in mode.packages} != public:
+        raise ValueError("Rust modes must cover the public SDK packages")
+    return result
+
+
 def rust_c_command(args, *, root):
     root = Path(root).resolve(strict=True)
     config = _section(root, "rust_c")
+    packages = _strings(config.get("rust_packages"), "rust_c.rust_packages")
     rust_c.check_installed(
         root=root,
         git_url=_string(config.get("git_url"), "rust_c.git_url"),
-        rust_packages=_strings(config.get("rust_packages"), "rust_c.rust_packages"),
+        rust_packages=packages,
+        rust_modes=_rust_modes(config, packages),
         rust_git_dependencies=_git_dependencies(root, config),
         rust_registry_dependencies=_registry_dependencies(root, config),
         args=args,

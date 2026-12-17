@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 from .. import cargo_tools, windows
@@ -26,6 +27,17 @@ publish = false
 
 [workspace]
 """
+
+
+@dataclass(frozen=True)
+class ConsumerMode:
+    features: tuple[str, ...]
+    packages: tuple[str, ...]
+    required_packages: tuple[str, ...] = ()
+    excluded_packages: tuple[str, ...] = ()
+    required_features: tuple[tuple[str, str], ...] = ()
+    excluded_features: tuple[tuple[str, str], ...] = ()
+    excluded_package_affixes: tuple[tuple[str, str], ...] = ()
 
 
 def _prepare_git_delivery(
@@ -318,6 +330,39 @@ def _verify_packages(
     return selection[1:]
 
 
+def _verify_normal_graph(verifier, metadata, public, mode):
+    resolve = metadata["resolve"]
+    records = [("package", entry["id"], entry["name"], "") for entry in metadata["packages"]]
+    for node in resolve["nodes"]:
+        records.append(("node", node["id"], "", ""))
+        records.extend(("feature", node["id"], feature, "") for feature in node["features"])
+        records.extend(
+            ("edge", node["id"], edge["pkg"], kind["kind"] or "")
+            for edge in node["deps"]
+            for kind in edge["dep_kinds"]
+        )
+    records.extend(("public-package", name, "", "") for name in public)
+    records.extend(
+        ("require-package", name, "", "") for name in (*mode.packages, *mode.required_packages)
+    )
+    records.extend(("exclude-package", name, "", "") for name in mode.excluded_packages)
+    records.extend(
+        ("require-feature", name, feature, "") for name, feature in mode.required_features
+    )
+    records.extend(
+        ("exclude-feature", name, feature, "") for name, feature in mode.excluded_features
+    )
+    records.extend(
+        ("exclude-package-affixes", prefix, suffix, "")
+        for prefix, suffix in mode.excluded_package_affixes
+    )
+    fields = [resolve["root"], *(value for row in records for value in row)]
+    selection = verifier("verify-normal-graph", fields, selects=True)
+    if not selection.startswith("="):
+        raise ValueError("Unexpected response from the installed-consumer identity verifier")
+    return selection[1:].splitlines()
+
+
 def _run_windows_rust_client(
     run, command, *, cwd, env, package_id, binary, architecture, runtime_dir, verifier
 ):
@@ -428,7 +473,7 @@ def _run_rust(
     optional = {
         name
         for name in packages
-        if modes and any(name not in active for _, active in modes.values())
+        if modes and any(name not in selection.packages for selection in modes.values())
     }
     records = _dependency_records(
         packages,
@@ -483,10 +528,10 @@ def _run_rust(
     outputs = {}
     platform = target or host_target
     host_evidence = {"windows_host": windows_host} if windows_host else {}
-    for mode, (features, active) in (modes or {None: ((), packages)}).items():
+    for mode, selection in (modes or {None: ConsumerMode((), packages)}).items():
         flags = ["--no-default-features"] if mode else []
-        if features:
-            flags.extend(("--features", ",".join(features)))
+        if selection.features:
+            flags.extend(("--features", ",".join(selection.features)))
         metadata = json.loads(
             run(
                 [
@@ -511,12 +556,24 @@ def _run_rust(
             expected,
             roots=(client, cargo_home),
             dependencies=extra_identities,
-            optional=set(packages) - set(active),
+            optional=set(packages) - set(selection.packages),
             registry=registry_dependencies,
             binary_root=package_id,
         )
         if mode:
-            resolved(tree, expected, lock, metadata, mode=mode, **host_evidence)
+            normal_dependencies = None
+            try:
+                normal_dependencies = _verify_normal_graph(verifier, metadata, packages, selection)
+            finally:
+                resolved(
+                    tree,
+                    expected,
+                    lock,
+                    metadata,
+                    mode=mode,
+                    normal_dependencies=normal_dependencies,
+                    **host_evidence,
+                )
             files_for_mode = owned / mode
             files_for_mode.mkdir()
         else:

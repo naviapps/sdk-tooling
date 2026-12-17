@@ -137,3 +137,185 @@ fn corrupt_utf8_cannot_select_a_different_artifact_path() {
         "Cannot read Cargo package evidence",
     );
 }
+
+fn normal_graph(packages: &[(&str, &str)], records: &[[&str; 4]]) -> Output {
+    let mut fields = vec!["client"];
+    for (id, name) in [("client", "outside-client"), ("recognition", "recognition")]
+        .into_iter()
+        .chain(packages.iter().copied())
+    {
+        fields.extend(["package", id, name, "", "node", id, "", ""]);
+    }
+    for record in [
+        ["edge", "client", "recognition", ""],
+        ["public-package", "recognition", "", ""],
+        ["public-package", "rendering", "", ""],
+        ["require-package", "recognition", "", ""],
+    ] {
+        fields.extend(record);
+    }
+    fields.extend(records.iter().flatten().copied());
+    select("verify-normal-graph", &fields)
+}
+
+fn normal_names(output: Output, expected: &str) {
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[test]
+fn normal_dependencies_follow_ids_and_skip_dev_build_and_disconnected_nodes() {
+    normal_names(
+        normal_graph(
+            &[
+                ("rendering", "rendering"),
+                ("ffi", "gesture-recognition-ffi"),
+                ("leaf 1", "leaf"),
+                ("leaf 2", "leaf"),
+                ("inactive", "inactive"),
+            ],
+            &[
+                ["edge", "client", "rendering", "dev"],
+                ["edge", "client", "ffi", "build"],
+                ["edge", "rendering", "inactive", ""],
+                ["edge", "recognition", "leaf 1", "build"],
+                ["edge", "recognition", "leaf 1", ""],
+                ["edge", "recognition", "leaf 1", ""],
+                ["edge", "leaf 1", "leaf 2", ""],
+                ["edge", "leaf 2", "client", ""],
+                ["exclude-package-affixes", "gesture-", "-ffi", ""],
+                ["exclude-package", "inactive", "", ""],
+            ],
+        ),
+        "=leaf\nleaf\nrecognition",
+    );
+    normal_names(
+        select(
+            "verify-normal-graph",
+            &[
+                "client",
+                "package",
+                "client",
+                "outside-client",
+                "",
+                "node",
+                "client",
+                "",
+                "",
+            ],
+        ),
+        "=",
+    );
+}
+
+#[test]
+fn normal_dependencies_require_declared_public_packages_with_no_duplicates() {
+    let diagnostic = "The selected normal graph differs from the declared public SDK packages";
+    rejected(
+        normal_graph(&[], &[["require-package", "rendering", "", ""]]),
+        diagnostic,
+    );
+    for unexpected in ["recognition", "rendering"] {
+        rejected(
+            normal_graph(
+                &[("unexpected", unexpected)],
+                &[["edge", "recognition", "unexpected", ""]],
+            ),
+            diagnostic,
+        );
+    }
+}
+
+#[test]
+fn normal_dependencies_enforce_raster_features_and_packages_independently() {
+    let fixture = [
+        ["edge", "client", "rendering", ""],
+        ["require-package", "rendering", "", ""],
+    ];
+    let require_raster = ["require-feature", "rendering", "raster", ""];
+    let require_skia = ["require-package", "tiny-skia", "", ""];
+    let exclude_raster = ["exclude-feature", "rendering", "raster", ""];
+    let exclude_skia = ["exclude-package", "tiny-skia", "", ""];
+    let enable_raster = ["feature", "rendering", "raster", ""];
+    let enable_skia = ["edge", "rendering", "skia", ""];
+    let check = |extra: &[[&str; 4]]| {
+        normal_graph(
+            &[("rendering", "rendering"), ("skia", "tiny-skia")],
+            &[fixture.as_slice(), extra].concat(),
+        )
+    };
+    normal_names(
+        check(&[exclude_raster, exclude_skia]),
+        "=recognition\nrendering",
+    );
+    normal_names(
+        check(&[enable_raster, enable_skia, require_raster, require_skia]),
+        "=recognition\nrendering\ntiny-skia",
+    );
+    rejected(
+        check(&[enable_skia, require_raster, require_skia]),
+        "The selected normal graph is missing required Cargo feature \"rendering\"/\"raster\"",
+    );
+    rejected(
+        check(&[enable_raster, require_raster, require_skia]),
+        "The selected normal graph is missing required Cargo package \"tiny-skia\"",
+    );
+    rejected(
+        check(&[enable_raster, exclude_raster, exclude_skia]),
+        "The selected normal graph contains excluded Cargo feature \"rendering\"/\"raster\"",
+    );
+    rejected(
+        check(&[enable_skia, exclude_raster, exclude_skia]),
+        "The selected normal graph contains excluded Cargo package \"tiny-skia\"",
+    );
+}
+
+#[test]
+fn normal_dependency_affixes_match_a_prefix_and_suffix_together() {
+    let check = |name| {
+        normal_graph(
+            &[("dependency", name)],
+            &[
+                ["edge", "recognition", "dependency", ""],
+                ["exclude-package-affixes", "gesture-", "-ffi", ""],
+                ["exclude-package-affixes", "gesture-", "-windows", ""],
+            ],
+        )
+    };
+    normal_names(check("gesture-utils"), "=gesture-utils\nrecognition");
+    normal_names(check("other-ffi"), "=other-ffi\nrecognition");
+    for name in ["gesture-client-ffi", "gesture-client-windows"] {
+        rejected(
+            check(name),
+            &format!("The selected normal graph contains excluded Cargo package {name:?}"),
+        );
+    }
+}
+
+#[test]
+fn malformed_normal_dependency_evidence_fails_without_a_result() {
+    rejected(
+        select("verify-normal-graph", &["client", "node", "client", ""]),
+        "Incomplete Cargo normal graph record",
+    );
+    rejected(
+        select("verify-normal-graph", &["unknown"]),
+        "The Cargo normal graph must identify the client and every resolved package",
+    );
+    rejected(
+        normal_graph(&[], &[["edge", "client", "unlisted", "dev"]]),
+        "A Cargo dependency edge refers to an unknown resolve node",
+    );
+    for record in [
+        ["edge", "client", "recognition", "runtime"],
+        ["exclude-package-affixes", "gesture-", "", ""],
+        ["require-feature", "recognition", "", ""],
+        ["package", "leaf", "leaf\nextra", ""],
+    ] {
+        rejected(
+            normal_graph(&[], &[record]),
+            "Invalid Cargo normal graph record",
+        );
+    }
+}

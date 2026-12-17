@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import sys
 from contextlib import nullcontext
 from pathlib import Path
@@ -62,7 +61,6 @@ def check_installed(
     args=None,
     rust_git_dependencies=None,
     rust_modes=None,
-    rust_mode_check=None,
     rust_registry_dependencies=None,
 ):
     """Run the SDK's own Rust/C API assertions using only independently delivered inputs.
@@ -99,22 +97,7 @@ def check_installed(
         rust_options["windows_architecture"] = args.windows_architecture
     if registry_dependencies:
         rust_options["registry_dependencies"] = registry_dependencies
-    if rust_modes is not None:
-        if (
-            not rust_modes
-            or not callable(rust_mode_check)
-            or any(
-                not re.fullmatch(r"[a-z][a-z0-9-]*", label)
-                or any(not re.fullmatch(r"[A-Za-z0-9_+.-]+", feature) for feature in features)
-                or not active
-                or set(active) - set(packages)
-                for label, (features, active) in rust_modes.items()
-            )
-            or set().union(*(set(active) for _, active in rust_modes.values())) != set(packages)
-        ):
-            raise ValueError(
-                "Rust modes must name valid features and cover the public SDK packages"
-            )
+    if rust_modes:
         rust_options["modes"] = rust_modes
     if args.git_dependency_source or args.git_dependencies_from_lock:
         if not dependencies or "rust" not in selected:
@@ -164,7 +147,16 @@ def check_installed(
             report.truncate()
             report.flush()
 
-    def resolved(mirror_tree, git_identity, lock, metadata, *, mode=None, windows_host=None):
+    def resolved(
+        mirror_tree,
+        git_identity,
+        lock,
+        metadata,
+        *,
+        mode=None,
+        normal_dependencies=None,
+        windows_host=None,
+    ):
         first_resolution = "rust" not in evidence
         rust = evidence.setdefault(
             "rust",
@@ -205,9 +197,9 @@ def check_installed(
                     retained_lock.write(lock)
             with metadata_paths[mode].open("x", encoding="utf-8") as retained_metadata:
                 retained_metadata.write(json.dumps(metadata, indent=2) + "\n")
-        if mode:
+        if normal_dependencies is not None:
             mode_evidence = rust["modes"][mode]
-            mode_evidence["checks"] = rust_mode_check(metadata, mode)
+            mode_evidence["checks"] = {"normalDependencies": normal_dependencies}
             mode_evidence["state"] = "checked"
         save()
 

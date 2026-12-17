@@ -945,13 +945,21 @@ metadata must record the selected version from crates.io. This uses the same
 fresh client cache, initial fetch and locked offline execution as the other Rust
 fixtures.
 
-Omit the C framework and header for a Rust-only check. A feature fixture may
-declare `rust_modes` as named pairs of enabled client features and required SDK
-packages. The gate prepares one mirror, cache and lockfile, then verifies and
-runs each mode with locked offline Cargo commands. The SDK's `rust_mode_check`
-owns feature-specific assertions on the selected target's metadata. Optional packages
-remain pinned in the common lockfile; metadata and assertion results are retained
-separately for each mode.
+Omit the C framework and header for a Rust-only check. Use
+`[checks.rust_c.rust_modes.<name>]` to declare each fixture feature selection.
+Set `features` to the enabled fixture features (empty by default) and `packages`
+to the exact subset of `rust_packages` expected in the normal dependency graph.
+Declare additional `required_packages` or `excluded_packages` by name and
+`required_features` or `excluded_features` as tables of package names to feature
+lists. `rust_excluded_package_affixes` in `[checks.rust_c]` applies to all modes.
+Each entry excludes any package matching both its `prefix` and `suffix`.
+
+The gate prepares one mirror, cache and lockfile, then verifies and runs each
+mode with locked offline Cargo commands and `--no-default-features`. The Rust
+verifier walks normal dependencies for the selected target and checks declarations
+against the active graph. Optional packages remain pinned in the common lockfile.
+With `--evidence`, the gate retains metadata, normal dependency names and runtime
+output separately for each mode.
 
 On a native Windows worker, pass `--windows-architecture arm64` or
 `--windows-architecture x64` to the SDK's installed consumer command to run the

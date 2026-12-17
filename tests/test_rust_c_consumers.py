@@ -765,13 +765,24 @@ class InstalledConsumersTests(unittest.TestCase):
             f'[[package]]\nname = "{name}"\nsource = "{identity}"\n' for name in packages
         ).encode()
         modes = {
-            "recognition": ((), packages[:1]),
-            "geometry": (("geometry",), packages),
-            "raster": (("raster",), packages),
+            "recognition": rust_git.ConsumerMode((), packages[:1]),
+            "geometry": rust_git.ConsumerMode(
+                ("geometry",), packages, excluded_features=(("rendering", "raster"),)
+            ),
+            "raster": rust_git.ConsumerMode(
+                ("raster",),
+                packages,
+                required_packages=("paint",),
+                required_features=(("rendering", "raster"),),
+            ),
         }
         report = self.work / "features.json"
-        actions, caches, inspected = [], set(), []
+        actions, caches = [], set()
+        enable_raster_in_geometry = False
         original = rust_git._run_rust
+
+        def edge(name, kind=None):
+            return {"pkg": name, "dep_kinds": [{"kind": kind}]}
 
         def fake_cargo(command, *, cwd, env):
             action = command[1]
@@ -799,6 +810,7 @@ class InstalledConsumersTests(unittest.TestCase):
             if action in {"metadata", "run"}:
                 self.assertIn("--locked", command)
                 self.assertIn("--offline", command)
+                self.assertIn("--no-default-features", command)
                 mode = (
                     command[command.index("--features") + 1]
                     if "--features" in command
@@ -809,24 +821,44 @@ class InstalledConsumersTests(unittest.TestCase):
                     self.assertTrue(report.with_suffix(f".{mode}.cargo-metadata.json").exists())
                     return SimpleNamespace(stdout=mode + " passed\n")
                 self.assertIn("--filter-platform", command)
-                entries = []
-                for name in modes[mode][1]:
+                active = modes[mode].packages
+                raster = mode == "raster" or (mode == "geometry" and enable_raster_in_geometry)
+                entries = [
+                    {"id": "client", "name": "client", "manifest_path": str(cwd / "Cargo.toml")}
+                ]
+                nodes = [{"id": "client", "features": [], "deps": [edge(name) for name in active]}]
+                for name in (*active, "paint"):
                     manifest = cache / name / "Cargo.toml"
                     manifest.parent.mkdir(exist_ok=True)
                     manifest.touch()
                     entries.append(
-                        {"name": name, "source": identity, "manifest_path": str(manifest)}
+                        {
+                            "id": name,
+                            "name": name,
+                            "source": identity if name in packages else rust_git.PUBLIC_REGISTRY,
+                            "manifest_path": str(manifest),
+                        }
                     )
-                return SimpleNamespace(stdout=json.dumps({"packages": entries}))
+                    draws = name == "rendering" and raster
+                    nodes.append(
+                        {
+                            "id": name,
+                            "features": ["raster"] if draws else [],
+                            "deps": [edge("paint", None if draws else "dev")]
+                            if name == "rendering"
+                            else [],
+                        }
+                    )
+                return SimpleNamespace(
+                    stdout=json.dumps(
+                        {"packages": entries, "resolve": {"root": "client", "nodes": nodes}}
+                    )
+                )
             return SimpleNamespace(stdout="")
 
         def rust(*args, **kwargs):
             return original(*args, runner=fake_cargo, **kwargs)
 
-        def check(_metadata, mode):
-            inspected.append(mode)
-            return {"mode": mode}
-
         with (
             patch.object(rust_git, "_run_rust", side_effect=rust),
             patch.object(shutil, "which", return_value="prepared-cargo"),
@@ -836,41 +868,38 @@ class InstalledConsumersTests(unittest.TestCase):
                 git_url=GIT_URL,
                 rust_packages=packages,
                 rust_modes=modes,
-                rust_mode_check=check,
                 argv=["--evidence", str(report)],
             )
         self.assertEqual(actions.count("fetch"), 1)
-        self.assertEqual(inspected, list(modes))
         self.assertEqual(len(caches), 1)
         self.assertTrue(not any(cache.exists() for cache in caches))
         evidence = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(evidence["state"], "passed")
         self.assertEqual(report.with_suffix(".Cargo.lock").read_bytes(), lock)
-        for mode in modes:
+        for mode, normal in {
+            "recognition": ["recognition"],
+            "geometry": ["recognition", "rendering"],
+            "raster": ["paint", "recognition", "rendering"],
+        }.items():
             result = evidence["rust"]["modes"][mode]
             self.assertEqual(result["state"], "passed")
-            self.assertEqual(result["checks"], {"mode": mode})
+            self.assertEqual(result["checks"], {"normalDependencies": normal})
             self.assertEqual(result["runtimeOutput"], mode + " passed\n")
 
         report = self.work / "rejected-feature.json"
         actions.clear()
 
-        def reject_geometry(metadata, mode):
-            if mode == "geometry":
-                raise ValueError("A default raster dependency leaked into geometry")
-            return check(metadata, mode)
-
+        enable_raster_in_geometry = True
         with (
             patch.object(rust_git, "_run_rust", side_effect=rust),
             patch.object(shutil, "which", return_value="prepared-cargo"),
-            self.assertRaisesRegex(ValueError, "leaked into geometry"),
+            self.assertRaisesRegex(ValueError, "raster"),
         ):
             rust_c.check_installed(
                 root=root,
                 git_url=GIT_URL,
                 rust_packages=packages,
                 rust_modes=modes,
-                rust_mode_check=reject_geometry,
                 argv=["--evidence", str(report)],
             )
         self.assertEqual(actions.count("run"), 1)
@@ -968,8 +997,9 @@ class InstalledConsumersTests(unittest.TestCase):
             output.symlink_to(sentinel)
             modes = (
                 {
-                    "rust_modes": {"geometry": (("geometry",), ("configuration-storage",))},
-                    "rust_mode_check": lambda *_: {},
+                    "rust_modes": {
+                        "geometry": rust_git.ConsumerMode(("geometry",), ("configuration-storage",))
+                    },
                 }
                 if suffix == ".geometry.cargo-metadata.json"
                 else {}

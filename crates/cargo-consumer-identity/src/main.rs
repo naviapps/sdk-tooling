@@ -328,6 +328,144 @@ fn select_executable(input: &str) -> Result<&str, String> {
     Ok(executable)
 }
 
+fn verify_normal_graph(input: &str) -> Result<String, String> {
+    let mut fields = input.split('\0');
+    let root = fields.next().unwrap_or_default();
+    let fields: Vec<_> = fields.collect();
+    let (records, remainder) = fields.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err("Incomplete Cargo normal graph record".into());
+    }
+
+    let mut packages = BTreeMap::new();
+    let mut nodes = BTreeMap::<_, Vec<_>>::new();
+    let mut features = Vec::new();
+    let mut edges = Vec::new();
+    let mut public_packages = BTreeSet::new();
+    let mut required_packages = BTreeSet::new();
+    let mut excluded_packages = BTreeSet::new();
+    let mut excluded_affixes = BTreeSet::new();
+    let mut required_features = BTreeSet::new();
+    let mut excluded_features = BTreeSet::new();
+    for &[record, first, second, third] in records {
+        if first.is_empty() {
+            return Err("Invalid Cargo normal graph record".into());
+        }
+        match (record, second, third) {
+            ("package", name, "")
+                if !name.is_empty()
+                    && !name
+                        .chars()
+                        .any(|character| character.is_whitespace() || character.is_control()) =>
+            {
+                if packages.insert(first, name).is_some() {
+                    return Err("Duplicate package ID in the Cargo normal graph".into());
+                }
+            }
+            ("node", "", "") => {
+                if nodes.insert(first, Vec::new()).is_some() {
+                    return Err("Duplicate resolve node in the Cargo normal graph".into());
+                }
+            }
+            ("feature", feature, "") if !feature.is_empty() => features.push((first, feature)),
+            ("edge", target, kind @ ("" | "dev" | "build")) if !target.is_empty() => {
+                edges.push((first, target, kind));
+            }
+            ("public-package", "", "") => {
+                public_packages.insert(first);
+            }
+            ("require-package", "", "") => {
+                required_packages.insert(first);
+            }
+            ("exclude-package", "", "") => {
+                excluded_packages.insert(first);
+            }
+            ("exclude-package-affixes", suffix, "") if !suffix.is_empty() => {
+                excluded_affixes.insert((first, suffix));
+            }
+            ("require-feature", feature, "") if !feature.is_empty() => {
+                required_features.insert((first, feature));
+            }
+            ("exclude-feature", feature, "") if !feature.is_empty() => {
+                excluded_features.insert((first, feature));
+            }
+            _ => return Err("Invalid Cargo normal graph record".into()),
+        }
+    }
+
+    if !nodes.contains_key(root) || !nodes.keys().all(|id| packages.contains_key(id)) {
+        return Err(
+            "The Cargo normal graph must identify the client and every resolved package".into(),
+        );
+    }
+    let unknown_edge = "A Cargo dependency edge refers to an unknown resolve node";
+    for (source, target, kind) in edges {
+        if !nodes.contains_key(target) {
+            return Err(unknown_edge.into());
+        }
+        let targets = nodes.get_mut(source).ok_or(unknown_edge)?;
+        if kind.is_empty() {
+            targets.push(target);
+        }
+    }
+
+    let mut selected = BTreeSet::new();
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if selected.insert(id) {
+            pending.extend(&nodes[id]);
+        }
+    }
+    selected.remove(root);
+    let mut names: Vec<_> = selected.iter().map(|id| packages[id]).collect();
+    names.sort_unstable();
+    let mut enabled = BTreeSet::new();
+    for (id, feature) in features {
+        if !nodes.contains_key(id) {
+            return Err("An enabled Cargo feature refers to an unknown resolve node".into());
+        }
+        if selected.contains(id) {
+            enabled.insert((packages[id], feature));
+        }
+    }
+
+    let public_selected = names.iter().filter(|name| public_packages.contains(*name));
+    if !public_selected.eq(public_packages.intersection(&required_packages)) {
+        return Err(
+            "The selected normal graph differs from the declared public SDK packages".into(),
+        );
+    }
+    for name in required_packages {
+        if names.binary_search(&name).is_err() {
+            return Err(format!(
+                "The selected normal graph is missing required Cargo package {name:?}"
+            ));
+        }
+    }
+    for name in &names {
+        if excluded_packages.contains(name)
+            || excluded_affixes
+                .iter()
+                .any(|(prefix, suffix)| name.starts_with(prefix) && name.ends_with(suffix))
+        {
+            return Err(format!(
+                "The selected normal graph contains excluded Cargo package {name:?}"
+            ));
+        }
+    }
+    if let Some((name, feature)) = required_features.difference(&enabled).next() {
+        return Err(format!(
+            "The selected normal graph is missing required Cargo feature {name:?}/{feature:?}"
+        ));
+    }
+    if let Some((name, feature)) = excluded_features.intersection(&enabled).next() {
+        return Err(format!(
+            "The selected normal graph contains excluded Cargo feature {name:?}/{feature:?}"
+        ));
+    }
+    Ok(format!("={}", names.join("\n")))
+}
+
 fn run() -> Result<(), String> {
     let operation = env::args().nth(1).ok_or("Missing Cargo evidence label")?;
     let mut input = String::new();
@@ -346,12 +484,16 @@ fn run() -> Result<(), String> {
             rendered = fixture_dependencies(&input)?;
             &rendered
         }
+        "verify-normal-graph" => {
+            rendered = verify_normal_graph(&input)?;
+            &rendered
+        }
         _ => return verify(&operation, &input).map(|_| ()),
     };
     io::stdout()
         .lock()
         .write_all(selected.as_bytes())
-        .map_err(|_| "Cannot write Cargo fixture selection".into())
+        .map_err(|_| "Cannot write Cargo verifier result".into())
 }
 
 fn main() -> ExitCode {

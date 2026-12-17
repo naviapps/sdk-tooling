@@ -150,6 +150,49 @@ class SDKChecksTests(unittest.TestCase):
             {"path": f"{owned}/document.preset", "maximumByteCount": 4096},
         )
 
+    def test_installed_consumer_reads_mode_selection_and_policy(self):
+        manifest = self.write(
+            "sdk-tooling.toml",
+            """
+            [checks.rust_c]
+            git_url = "https://github.com/sdk-team/example-sdk.git"
+            rust_packages = ["example-sdk", "example-codec"]
+            rust_excluded_package_affixes = [{prefix = "example-", suffix = "-ffi"}]
+
+            [checks.rust_c.rust_modes.base]
+            packages = ["example-sdk"]
+            excluded_packages = ["compression"]
+            excluded_features = {example-codec = ["compress"]}
+
+            [checks.rust_c.rust_modes.compressed]
+            features = ["compressed"]
+            packages = ["example-sdk", "example-codec"]
+            required_packages = ["compression"]
+            required_features = {example-codec = ["compress"]}
+            """,
+        )
+        with patch("sdk_tooling.consumers.rust_c.check_installed") as check_installed:
+            self.check("rust-c-consumers", "--language", "rust")
+        modes = check_installed.call_args.kwargs["rust_modes"]
+        self.assertEqual(tuple(modes), ("base", "compressed"))
+        self.assertEqual(modes["base"].features, ())
+        self.assertEqual(modes["base"].packages, ("example-sdk",))
+        self.assertEqual(modes["base"].excluded_packages, ("compression",))
+        self.assertEqual(modes["base"].excluded_features, (("example-codec", "compress"),))
+        self.assertEqual(modes["compressed"].features, ("compressed",))
+        self.assertEqual(modes["compressed"].required_packages, ("compression",))
+        self.assertEqual(modes["compressed"].required_features, (("example-codec", "compress"),))
+        self.assertTrue(
+            all(mode.excluded_package_affixes == (("example-", "-ffi"),) for mode in modes.values())
+        )
+        without_codec = manifest.read_text(encoding="utf-8").replace(
+            'packages = ["example-sdk", "example-codec"]\nrequired',
+            'packages = ["example-sdk"]\nrequired',
+        )
+        manifest.write_text(without_codec, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must cover the public SDK packages"):
+            self.check("rust-c-consumers", "--language", "rust")
+
 
 if __name__ == "__main__":
     unittest.main()
