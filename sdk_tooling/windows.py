@@ -23,7 +23,7 @@ from .artifacts import (
     stage_native,
     write_json,
 )
-from .cargo_build import compile_units, rustflags, verify_units
+from .cargo_build import CargoBuildReceipt, compile_units, rustflags, verify_units
 from .ffi import CARGO_BUILD_RECEIPT, cargo_build_receipt, tool_input_hashes
 from .registry_sources import RegistryArchiveIndex, RegistryInputs
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
@@ -34,6 +34,14 @@ PE_INSPECTOR = Path("crates/windows-pe/src/lib.rs")
 class PEContract(NamedTuple):
     inspection: dict
     abi_versions: dict[str, int]
+
+
+class _PublishedBuild(NamedTuple):
+    path: Path
+    receipt: dict
+    receipt_sha256: str
+    receipt_tool: CargoBuildReceipt
+    contract: PEContract
 
 
 class _PEInspector:
@@ -262,10 +270,15 @@ def verify_artifact(
     Reusing an archive index still verifies the current registry and source bytes.
     This never executes a DLL or claims runtime acceptance.
     """
-    destination, receipt, _ = _verify_artifact(
+    destination, _ = _output(builder, architecture, output_root)
+    receipt_bytes = (destination / "native-build.json").read_bytes()
+    receipt = json.loads(receipt_bytes.decode("utf-8"))
+    _verify_receipt(
         builder,
+        destination,
         architecture,
-        output_root=output_root,
+        receipt,
+        expected_receipt_sha256=hashlib.sha256(receipt_bytes).hexdigest(),
         receipt_tool=receipt_tool,
         source_inputs=source_inputs,
         inspect=inspect,
@@ -275,39 +288,19 @@ def verify_artifact(
     return destination, receipt
 
 
-def _verify_artifact(
-    builder, architecture, *, output_root, expected_receipt_sha256=None, **receipt_options
-):
-    destination, _ = _output(builder, architecture, output_root)
-    receipt_bytes = (destination / "native-build.json").read_bytes()
-    receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
-    if expected_receipt_sha256 is not None and receipt_sha256 != expected_receipt_sha256:
-        raise ValueError("The Windows native build changed during acceptance")
-    receipt = json.loads(receipt_bytes.decode("utf-8"))
-    _verify_receipt(
-        builder,
-        destination,
-        architecture,
-        receipt,
-        expected_receipt_sha256=expected_receipt_sha256,
-        **receipt_options,
-    )
-    return destination, receipt, receipt_sha256
-
-
 def _verify_receipt(
     builder,
     destination,
     architecture,
     receipt,
     *,
+    expected_receipt_sha256,
     receipt_tool=None,
     source_inputs=None,
     inspect=None,
     environment=None,
     archive_index=None,
     registry_inputs=None,
-    expected_receipt_sha256=None,
     verified_contract=None,
 ):
     target = MSVC_TARGETS[architecture]
@@ -335,20 +328,11 @@ def _verify_receipt(
             builder.library,
             receipt_tool=tool,
         )
-    paths = files(destination)
-    if expected_receipt_sha256 is None:
-        paths = [path for path in paths if path != receipt_path]
-    outputs = hashes(paths, destination)
-    receipt_matches = (
-        expected_receipt_sha256 is None
-        or outputs.pop(receipt_path.name, None) == expected_receipt_sha256
-    )
-    if not receipt_matches or receipt.get("outputs") != outputs:
-        raise ValueError(
-            "Windows native artifact differs from its receipt"
-            if expected_receipt_sha256 is None
-            else "The Windows native build changed during acceptance"
-        )
+    outputs = hashes(files(destination), destination)
+    if outputs.pop(receipt_path.name, None) != expected_receipt_sha256:
+        raise ValueError("The Windows native receipt changed during verification")
+    if receipt.get("outputs") != outputs:
+        raise ValueError("Windows native artifact differs from its receipt")
     if verified_contract is None:
         library = destination / (builder.library + ".dll")
         if inspect is not None:
@@ -457,8 +441,8 @@ def build_library(
         inspect=inspect,
         stage_extra=stage_extra,
         archive_index=archive_index,
-    ) as (destination, _, _):
-        return destination
+    ) as build:
+        return build.path
 
 
 @contextmanager
@@ -682,12 +666,11 @@ def _built_artifact(
                 receipt_bytes = receipt_path.read_bytes()
                 if json.loads(receipt_bytes) != receipt:
                     raise ValueError("Staged Windows native receipt changed")
+                receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
 
                 def verify_publication():
                     installed_receipt = destination / receipt_path.name
                     _native_file_identity(installed_receipt)
-                    if installed_receipt.read_bytes() != receipt_bytes:
-                        raise ValueError("Installed Windows native receipt changed")
                     _verify_receipt(
                         builder,
                         destination,
@@ -697,6 +680,7 @@ def _built_artifact(
                         source_inputs=inputs_for,
                         environment=env,
                         registry_inputs=registry_inputs,
+                        expected_receipt_sha256=receipt_sha256,
                         verified_contract=contract,
                     )
                     # Cover both dependency and notice inputs after checking the installed graph.
@@ -708,4 +692,4 @@ def _built_artifact(
                         raise ValueError("Installed Windows DLL or import library changed identity")
 
                 publish(stage, destination, verify_publication)
-        yield destination, receipt_tool, contract
+        yield _PublishedBuild(destination, receipt, receipt_sha256, receipt_tool, contract)

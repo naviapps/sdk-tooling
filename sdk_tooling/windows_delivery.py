@@ -463,22 +463,20 @@ def _accept_product(
     root, host, env, tools = session.root, session.host, session.env, session.tools
     support = session.support
     product = acceptance.product
-    artifact_options = {
-        "output_root": root / ".native-build/windows" / product if product is not None else None,
-        "source_inputs": acceptance.source_inputs,
-        "archive_index": session.archive_index,
-    }
+    output_root = root / ".native-build/windows" / product if product is not None else None
     with windows._built_artifact(
         native,
         env,
         tools,
         "x64",
         native_host=host,
+        output_root=output_root,
+        source_inputs=acceptance.source_inputs,
         inspect=inspect,
         stage_extra=acceptance.stage_extra,
-        **artifact_options,
+        archive_index=session.archive_index,
         **(helper_options or {}),
-    ) as (built, receipt_tool, verified_contract):
+    ) as build:
         if build_only:
             if support_inputs(root) != support:
                 raise ValueError("SDK inputs changed during the Windows build")
@@ -489,21 +487,34 @@ def _accept_product(
             session.run("cargo", "clippy", *workspace, "--all-targets", "--", "-D", "warnings")
             session.run("cargo", "test", *workspace)
 
+        built, native_receipt = build.path, build.receipt
+
+        def verify_build():
+            destination, _ = windows._output(native, "x64", output_root)
+            if destination != built:
+                raise ValueError("The Windows native build changed during acceptance")
+            # Only this publication's receipt can authorize reuse of its PE inspection.
+            windows._verify_receipt(
+                native,
+                destination,
+                "x64",
+                native_receipt,
+                environment=env,
+                source_inputs=acceptance.source_inputs,
+                archive_index=session.archive_index,
+                receipt_tool=build.receipt_tool,
+                expected_receipt_sha256=build.receipt_sha256,
+                verified_contract=build.contract,
+            )
+
         output_dir = root / ".native-build"
         with (
             artifacts.build_lock(output_dir),
             temporary_workspace(output_dir, prefix="windows-x64-") as candidate,
         ):
-            verified, native_receipt, native_receipt_digest = windows._verify_artifact(
-                native,
-                "x64",
-                environment=env,
-                receipt_tool=receipt_tool,
-                verified_contract=verified_contract,
-                **artifact_options,
-            )
+            verify_build()
             toolchain = {"backend": "msvc", "host": windows.MSVC_TARGETS[host], "target": TARGET}
-            if verified != built or native_receipt.get("toolchain") != toolchain:
+            if native_receipt.get("toolchain") != toolchain:
                 raise ValueError("Windows x64 library differs from the selected host build")
 
             dll, import_library = stage_verified_library(native, built, candidate, native_receipt)
@@ -511,7 +522,7 @@ def _accept_product(
             outputs = native_receipt["outputs"]
             staged = {path.name: outputs[path.name] for path in (dll, import_library)}
             staged.update(_stage_c_headers(native, built, candidate, native_receipt["inputs"]))
-            inventory = outputs | {"native-build.json": native_receipt_digest}
+            inventory = outputs | {"native-build.json": build.receipt_sha256}
 
             def verify_source_and_staging():
                 if (
@@ -550,18 +561,7 @@ def _accept_product(
                 verify_inputs()
                 extras = acceptance.sdk_fixture(candidate, session.run)
             verify_source_and_staging()
-            # Bind the final inventory to the raw receipt verified before the fixtures.
-            final_build, _, _ = windows._verify_artifact(
-                native,
-                "x64",
-                environment=env,
-                receipt_tool=receipt_tool,
-                expected_receipt_sha256=native_receipt_digest,
-                verified_contract=verified_contract,
-                **artifact_options,
-            )
-            if final_build != built:
-                raise ValueError("The Windows native build changed during acceptance")
+            verify_build()
             if verify_product_inputs is not None:
                 verify_product_inputs()
 
@@ -578,7 +578,7 @@ def _accept_product(
                     "exports": native_receipt["exports"],
                     "run": env.get("GITHUB_RUN_ID"),
                     "attempt": env.get("GITHUB_RUN_ATTEMPT"),
-                    "nativeBuildSha256": native_receipt_digest,
+                    "nativeBuildSha256": build.receipt_sha256,
                     "dllSha256": staged[dll.name],
                 }
                 if not isinstance(extras, dict) or receipt.keys() & extras.keys():

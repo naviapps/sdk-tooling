@@ -642,9 +642,10 @@ layout. Shared code checks compiler pins, static CRT flags, source/dependency dr
 owned output membership and transactional publication. It inspects the staged DLL
 after arranging the package and matches the DLL and import library to the build
 outputs before running the ABI probe. The PE inspector parses the C headers and
-supplies the version macros to the single runtime ABI probe. Publication and
-acceptance reuse that inspection when the files, headers and receipt still
-match. `native-build.json` records the backend. Windows runtime acceptance
+supplies the version macros to the single runtime ABI probe. Acceptance checks
+the installed bytes and receipt against that publication before and after its
+fixtures, reusing the same PE inspection. `native-build.json` records the
+backend. Windows runtime acceptance
 is a separate check. `verify_artifact` rechecks retained bytes, source/tool
 policy and DLL metadata. Pass `inspect` for SDK-specific import rules and
 `environment` for dependency-source verification.

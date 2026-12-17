@@ -286,15 +286,14 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 verify_units=DEFAULT,
             )
         )
-        verify_artifact = windows_delivery.windows._verify_artifact
-        self.verify_artifact = stack.enter_context(
-            patch.object(windows_delivery.windows, "_verify_artifact", wraps=verify_artifact)
+        self.verify_receipt = stack.enter_context(
+            patch.object(windows, "_verify_receipt", wraps=windows._verify_receipt)
         )
         self.windows["tool_inputs"].return_value = {}
         self.windows["native_msvc_environment"].return_value = self.env, self.tools
         self.windows["host_architecture"].return_value = "arm64"
-        self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: nullcontext(
-            (self.built, sentinel.receipt_tool, self.native_contract)
+        self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: self.published_build(
+            self.built, sentinel.receipt_tool, self.native_contract
         )
         self.native = SimpleNamespace(
             library="fixture",
@@ -317,6 +316,18 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
         self.command = stack.enter_context(patch.object(windows_delivery, "subprocess")).run
         self.compile_c = stack.enter_context(patch.object(windows_delivery.c_compiler, "compile_c"))
+
+    def published_build(self, path, receipt_tool, contract):
+        receipt = path / "native-build.json"
+        return nullcontext(
+            windows._PublishedBuild(
+                path,
+                json.loads(receipt.read_bytes()),
+                artifacts.file_sha256(receipt),
+                receipt_tool,
+                contract,
+            )
+        )
 
     def accept(self, **kwargs):
         return windows_delivery.accept_x64(
@@ -435,12 +446,12 @@ class WindowsAcceptanceTests(unittest.TestCase):
         indices = []
         for product in ("recognition", "rendering"):
             with self.subTest(product=product):
-                self.verify_artifact.reset_mock()
+                self.verify_receipt.reset_mock()
                 output_root = self.output / "windows" / product
                 built = output_root / windows_delivery.RID
                 shutil.copytree(self.built, built)
-                self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: nullcontext(
-                    (built, sentinel.receipt_tool, self.native_contract)
+                self.windows["_built_artifact"].side_effect = lambda *args, **kwargs: (
+                    self.published_build(built, sentinel.receipt_tool, self.native_contract)
                 )
                 receipt_name = f"fixture-{product}-windows.json"
                 self.accept(
@@ -474,28 +485,19 @@ class WindowsAcceptanceTests(unittest.TestCase):
                         **options,
                     ),
                 )
-                self.assertEqual(
-                    self.verify_artifact.call_args_list,
-                    [
-                        call(
-                            self.native,
-                            "x64",
-                            environment=self.env,
-                            receipt_tool=sentinel.receipt_tool,
-                            verified_contract=self.native_contract,
-                            **options,
-                        ),
-                        call(
-                            self.native,
-                            "x64",
-                            environment=self.env,
-                            receipt_tool=sentinel.receipt_tool,
-                            expected_receipt_sha256=artifacts.file_sha256(self.native_record),
-                            verified_contract=self.native_contract,
-                            **options,
-                        ),
-                    ],
+                verification = call(
+                    self.native,
+                    built,
+                    "x64",
+                    self.native_receipt,
+                    environment=self.env,
+                    source_inputs=source_inputs,
+                    archive_index=index,
+                    receipt_tool=sentinel.receipt_tool,
+                    expected_receipt_sha256=artifacts.file_sha256(self.native_record),
+                    verified_contract=self.native_contract,
                 )
+                self.assertEqual(self.verify_receipt.call_args_list, [verification, verification])
                 exported = self.evidence / "sdk-windows" / product / windows_delivery.RID
                 self.assertEqual((exported / self.dll.name).read_bytes(), self.dll.read_bytes())
                 self.assertTrue((self.evidence / receipt_name).is_file())
@@ -587,7 +589,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 "toolInputs": inputs,
             }
             artifacts.write_json(built / "native-build.json", receipt)
-            return nullcontext((built, receipt_tool, product.contract))
+            return self.published_build(built, receipt_tool, product.contract)
 
         self.product.side_effect = lambda _root, kind: products[kind].native
         self.windows["_built_artifact"].side_effect = build
@@ -697,7 +699,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         del self.env["VM_RUNNER_SOURCE_FINGERPRINT"]
         self.assertEqual(self.accept(c_fixture=None, build_only=True), "arm64")
         self.windows["_built_artifact"].assert_called_once()
-        self.verify_artifact.assert_not_called()
+        self.verify_receipt.assert_not_called()
         self.compile_c.assert_not_called()
         self.command.assert_called_once()
         self.assertFalse(self.evidence.exists())
@@ -848,8 +850,36 @@ class WindowsAcceptanceTests(unittest.TestCase):
             self.dll.write_bytes(b"different installed DLL")
             return {}
 
-        with self.assertRaisesRegex(ValueError, "Windows native build changed"):
+        with self.assertRaisesRegex(ValueError, "artifact differs from its receipt"):
             self.accept(receipt_name="fixture-windows.json", sdk_fixture=change_dll)
+        self.assertFalse(self.evidence.exists())
+
+    def test_rejects_replaced_build_and_receipt_before_first_c_fixture(self):
+        def replace_build(command, **_):
+            if command[:2] == ("cargo", "test"):
+                self.dll.write_bytes(b"different installed DLL")
+                outputs = artifacts.hashes((self.dll, self.imports), self.built)
+                artifacts.write_json(self.native_record, self.native_receipt | {"outputs": outputs})
+
+        self.command.side_effect = replace_build
+        with self.assertRaisesRegex(ValueError, "Windows native receipt changed"):
+            self.accept(receipt_name="fixture-windows.json")
+        self.compile_c.assert_not_called()
+        self.assertFalse(self.evidence.exists())
+
+    @unittest.skipIf(os.name == "nt", "creating symlinks on Windows can require privileges")
+    def test_rejects_output_directory_linked_outside_the_build_root(self):
+        def move_build(command, **_):
+            if command[:2] == ("cargo", "test"):
+                parent = self.built.parent
+                outside = self.root / "other-build"
+                parent.rename(outside)
+                parent.symlink_to(outside, target_is_directory=True)
+
+        self.command.side_effect = move_build
+        with self.assertRaisesRegex(ValueError, "output must stay in the SDK native build"):
+            self.accept(receipt_name="fixture-windows.json")
+        self.compile_c.assert_not_called()
         self.assertFalse(self.evidence.exists())
 
     def test_rejects_raw_native_receipt_mutation_even_without_export(self):
@@ -858,7 +888,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 output.write(b"\n")
             return {}
 
-        with self.assertRaisesRegex(ValueError, "Windows native build changed"):
+        with self.assertRaisesRegex(ValueError, "Windows native receipt changed"):
             self.accept(sdk_fixture=change_receipt)
         self.assertFalse(self.evidence.exists())
 
@@ -871,7 +901,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                     output.write(b"\n")
 
         verify_units.side_effect = change_receipt
-        with self.assertRaisesRegex(ValueError, "Windows native build changed"):
+        with self.assertRaisesRegex(ValueError, "Windows native receipt changed"):
             self.accept(receipt_name="fixture-windows.json")
         self.assertFalse(self.evidence.exists())
 
