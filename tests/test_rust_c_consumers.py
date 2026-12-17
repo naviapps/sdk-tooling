@@ -1150,7 +1150,7 @@ class InstalledConsumersTests(unittest.TestCase):
             receipt=root / c_receipt,
             _verify_receipt=Mock(side_effect=self.verify_c_receipt),
             _input_snapshot=Mock(
-                side_effect=lambda *, receipt: (hashes(files(root / "ThirdParty"), root), [])
+                side_effect=lambda *, receipt, **_: (hashes(files(root / "ThirdParty"), root), [])
             ),
         )
         self.enterContext(
@@ -1349,8 +1349,11 @@ class InstalledConsumersTests(unittest.TestCase):
         evidence = c_framework._run_c(root, task, FRAMEWORK, HEADER, None, run)
         prepare.assert_called_with(root, product="fixture", verify=True)
         self.assertEqual(product._verify_receipt.call_count, 2)
+        record = json.loads((root / C_RECEIPT).read_bytes())
         product._input_snapshot.assert_called_once_with(
-            receipt=json.loads((root / C_RECEIPT).read_bytes())
+            receipt=record,
+            inspector=product._verify_receipt.call_args.kwargs["inspector"],
+            tool_inputs=record["toolInputs"],
         )
         self.assertEqual(evidence["runtimeOutput"], "fixture passed")
 
