@@ -16,6 +16,11 @@ FRAMEWORK_RECEIPT_SCHEMA = 3
 
 def framework_members(bundle):
     """Yield validated paths, ZIP names, modes, and literal symlink bytes."""
+    for path, name, info, link in _framework_members(bundle):
+        yield path, name, info.st_mode, link
+
+
+def _framework_members(bundle):
     bundle = Path(bundle).absolute()
     if not bundle.is_dir() or bundle.resolve(strict=True) != bundle:
         raise ValueError(f"Expected an ordinary XCFramework directory: {bundle}")
@@ -32,7 +37,8 @@ def framework_members(bundle):
         ):
             raise ValueError(f"Invalid or aliased framework input: {name!r}")
         seen.add(key)
-        mode = path.lstat().st_mode
+        info = path.lstat()
+        mode = info.st_mode
         if mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX):
             raise ValueError(f"Unexpected framework permissions: {name!r}")
         link = None
@@ -51,7 +57,7 @@ def framework_members(bundle):
             link = os.fsencode(target)
         elif not stat.S_ISREG(mode):
             raise ValueError(f"Unexpected framework input: {name!r}")
-        yield path, name, mode, link
+        yield path, name, info, link
 
 
 def framework_link_sha256(link):
@@ -60,16 +66,50 @@ def framework_link_sha256(link):
 
 def framework_inventory(bundle, *, relative_to):
     """Hash file bytes and literal links with keys relative to the caller's receipt root."""
+    return _member_inventory(_framework_members(bundle), relative_to=relative_to)
+
+
+def _member_inventory(members, *, relative_to):
     relative_to = Path(relative_to).absolute()
     inventory = {}
-    for path, _, mode, link in framework_members(bundle):
+    for path, _, info, link in members:
         name = path.relative_to(relative_to).as_posix()
         if link is not None:
             inventory[name] = framework_link_sha256(link)
-        elif stat.S_ISREG(mode):
+        elif stat.S_ISREG(info.st_mode):
             with path.open("rb") as stream:
                 inventory[name] = hashlib.file_digest(stream, "sha256").hexdigest()
     return inventory
+
+
+class FrameworkSnapshot:
+    """Capture validated framework members for identity checks and receipt hashing."""
+
+    def __init__(self, bundle):
+        self._bundle = Path(bundle).absolute()
+        self._members = tuple(_framework_members(self._bundle))
+
+    def placement(self, *, allow_bundle_rename=False):
+        placement = {}
+        for path, name, info, _ in self._members:
+            # A rename can change the bundle's ctime. Descendant ctime catches
+            # extended-attribute changes; mtime also detects edits on Windows.
+            change_time = None if allow_bundle_rename and path == self._bundle else info.st_ctime_ns
+            placement[name] = (
+                info.st_dev,
+                info.st_ino,
+                info.st_mode,
+                info.st_size,
+                info.st_mtime_ns,
+                change_time,
+            )
+        return placement
+
+    def inventory(self, *, relative_to, excluding=None):
+        members = self._members
+        if excluding is not None:
+            members = (member for member in members if not member[0].is_relative_to(excluding))
+        return _member_inventory(members, relative_to=relative_to)
 
 
 def framework_receipt_configuration(record):

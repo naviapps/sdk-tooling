@@ -1143,10 +1143,13 @@ class InstalledConsumersTests(unittest.TestCase):
         calls = []
         hashed_binaries = []
 
-        def inventory(paths, base):
-            paths = list(paths)
-            hashed_binaries.extend(path for path in paths if path.name == FRAMEWORK.stem)
-            return hashes(paths, base)
+        file_digest = hashlib.file_digest
+
+        def inventory(stream, digest):
+            path = Path(stream.name)
+            if path.name == FRAMEWORK.stem:
+                hashed_binaries.append(path)
+            return file_digest(stream, digest)
 
         def fake_clang(command, *, cwd, env):
             calls.append(command)
@@ -1168,7 +1171,7 @@ class InstalledConsumersTests(unittest.TestCase):
             patch.dict(
                 os.environ, {"GITHUB_TOKEN": "fixture", "CPATH": str(root), "RUSTFLAGS": "fixture"}
             ),
-            patch.object(c_framework, "hashes", side_effect=inventory),
+            patch.object(hashlib, "file_digest", side_effect=inventory),
         ):
             evidence = c_framework._run_c(root, task, FRAMEWORK, HEADER, None, fake_clang)
         self.assertEqual(len(calls), 2)

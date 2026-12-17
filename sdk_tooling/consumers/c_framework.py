@@ -11,6 +11,7 @@ from pathlib import Path
 from ..artifacts import build_lock, files, hashes
 from ..c_compiler import compile_c
 from ..c_headers import prepare_generated
+from ..macos_framework import FrameworkSnapshot
 from ..rust_tools import C_HEADER_SOURCE
 from ..xcframework import (
     MACHO_INSPECTOR,
@@ -65,14 +66,14 @@ def _stage_c(root, work, framework, record):
     install.mkdir()
     copied = install / framework.name
     shutil.copytree(root / framework, copied, symlinks=True)
-    placement = _framework_placement(copied)
-    installed = hashes(files(copied), install)
+    snapshot = FrameworkSnapshot(copied)
+    installed = snapshot.inventory(relative_to=install)
     info = plistlib.loads((copied / "Resources/Info.plist").read_bytes())
     if info.get("MinimumOSVersion") != minimum_macos:
         raise ValueError(
             "The copied framework and its receipt declare different minimum macOS versions"
         )
-    return install, installed, minimum_macos, placement
+    return install, installed, minimum_macos, snapshot.placement()
 
 
 def _stage_generated_c(root, work, framework, receipt, inspector, receipt_session=None):
@@ -88,7 +89,9 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
             prepare_generated(root, product=name, verify=True)
             raw = receipt.read_bytes()
             record = json.loads(raw.decode("utf-8"))
-            placement = _framework_placement(product.artifact)
+            artifact_parent = product.artifact.parent
+            source = FrameworkSnapshot(product.artifact)
+            placement = source.placement()
             staged = None
 
             def require_unchanged_framework():
@@ -101,22 +104,18 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
                 _, installed, _, _ = staged
                 # Verify the copied framework bytes and the rest of the producer inventory
                 # together, before the native probe loads the original library.
-                members = {
-                    product.artifact.parent / relative
-                    for relative, (_, _, mode, *_) in placement.items()
-                    if not stat.S_ISDIR(mode)
-                }
                 copied = {
                     (framework.parent / relative).as_posix(): digest
                     for relative, digest in installed.items()
                 }
                 if copied.keys() != {
-                    path.relative_to(root).as_posix()
-                    for path in members
-                    if path.is_relative_to(bundle)
+                    (artifact_parent / relative).relative_to(root).as_posix()
+                    for relative, (_, _, mode, *_) in placement.items()
+                    if not stat.S_ISDIR(mode)
+                    and (artifact_parent / relative).is_relative_to(bundle)
                 }:
                     raise ValueError("The copied framework differs from the source inventory")
-                other = hashes((path for path in members if not path.is_relative_to(bundle)), root)
+                other = source.inventory(relative_to=root, excluding=bundle)
                 require_unchanged_framework()
                 return copied | other
 
