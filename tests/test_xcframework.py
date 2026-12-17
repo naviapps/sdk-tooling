@@ -846,6 +846,8 @@ class NativeInputsTests(unittest.TestCase):
         inspector = tooling / windows.PE_INSPECTOR
         inspector.parent.mkdir(parents=True)
         inspector.write_text("inspector", encoding="utf-8")
+        pe_header = tooling / rust_tools.PE_HEADER_SOURCE
+        pe_header.write_text("PE header parser", encoding="utf-8")
         cargo_receipt = tooling / ffi.CARGO_BUILD_RECEIPT
         cargo_receipt.parent.mkdir(parents=True)
         cargo_receipt.write_text("Cargo build receipt verifier", encoding="utf-8")
@@ -898,7 +900,9 @@ class NativeInputsTests(unittest.TestCase):
             mac_inputs = self.builder.tool_inputs()
             self.assertEqual(
                 set(windows_inputs),
-                expected_shared | windows_sources | {windows.PE_INSPECTOR.as_posix()},
+                expected_shared
+                | windows_sources
+                | {windows.PE_INSPECTOR.as_posix(), rust_tools.PE_HEADER_SOURCE.as_posix()},
             )
             self.assertEqual(
                 set(mac_inputs),
@@ -961,6 +965,11 @@ class NativeInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
                 verify_windows()
             (package / "workspaces.py").write_text("workspaces.py", encoding="utf-8")
+            pe_header.write_text("new PE header parser", encoding="utf-8")
+            self.assertEqual(self.builder.tool_inputs(), mac_inputs)
+            with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                verify_windows()
+            pe_header.write_text("PE header parser", encoding="utf-8")
             cargo_receipt.write_text("new Cargo build receipt verifier", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):

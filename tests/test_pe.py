@@ -124,7 +124,7 @@ class PEInspection(unittest.TestCase):
             self.assertFalse(executable.exists())
 
     def test_pe_inspector_rejects_drift_before_or_during_a_later_scan(self):
-        for file in ("source", "shared C header source", "executable"):
+        for file in ("source", "shared C header source", "shared PE header source", "executable"):
             for during_scan in (False, True):
                 with self.subTest(file=file, during_scan=during_scan):
                     self._check_inspector_drift(file, during_scan)
@@ -134,14 +134,24 @@ class PEInspection(unittest.TestCase):
             root = Path(directory).resolve()
             source = root / "windows-pe/src/lib.rs"
             source.parent.mkdir(parents=True)
-            source.write_bytes(b'#[path = "../../c_header.rs"]\nmod c_header;\nfn main() {}\n')
-            shared = root / "c_header.rs"
-            shared.write_bytes(b"fn shared_fixture() {}\n")
-            paths = {"source": source, "shared C header source": shared}
+            source.write_bytes(
+                b'#[path = "../../c_header.rs"]\nmod c_header;\n'
+                b'#[path = "../../pe_header.rs"]\nmod pe_header;\nfn main() {}\n'
+            )
+            c_header = root / "c_header.rs"
+            c_header.write_bytes(b"fn c_header_fixture() {}\n")
+            pe_header = root / "pe_header.rs"
+            pe_header.write_bytes(b"fn pe_header_fixture() {}\n")
+            paths = {
+                "source": source,
+                "shared C header source": c_header,
+                "shared PE header source": pe_header,
+            }
 
             def run(command, **options):
                 if "-o" in command:
-                    self.assertIn(shared.read_bytes(), options["input"])
+                    self.assertIn(c_header.read_bytes(), options["input"])
+                    self.assertIn(pe_header.read_bytes(), options["input"])
                     executable = command[command.index("-o") + 1]
                     executable.write_bytes(b"compiled tool")
                     paths["executable"] = executable
@@ -152,7 +162,8 @@ class PEInspection(unittest.TestCase):
 
             with (
                 patch.object(sdk, "PE_INSPECTOR", source),
-                patch.object(rust_tools, "C_HEADER_SOURCE", shared),
+                patch.object(rust_tools, "C_HEADER_SOURCE", c_header),
+                patch.object(rust_tools, "PE_HEADER_SOURCE", pe_header),
                 patch.object(sdk.subprocess, "run", side_effect=run) as launch,
                 sdk.pe_inspector() as inspect,
             ):

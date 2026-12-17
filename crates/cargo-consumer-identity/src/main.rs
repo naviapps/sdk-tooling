@@ -1,10 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
+    fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
+
+#[path = "../../pe_header.rs"]
+mod pe_header;
 
 const PUBLIC_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const WINDOWS_METADATA: &str = "Windows Cargo metadata";
@@ -328,11 +332,12 @@ fn select_executable(input: &str) -> Result<&str, String> {
     let target_directory = Path::new(target_directory);
     let executable_path = Path::new(executable);
     let boundary_error = "The Windows Rust fixture must be inside the fresh target directory";
+    let (architecture, machine) = match *target {
+        "x86_64-pc-windows-msvc" => ("x64", 0x8664),
+        "aarch64-pc-windows-msvc" => ("arm64", 0xaa64),
+        _ => return Err(boundary_error.into()),
+    };
     if !target_directory.is_absolute()
-        || !matches!(
-            *target,
-            "x86_64-pc-windows-msvc" | "aarch64-pc-windows-msvc"
-        )
         || !executable_path.is_absolute()
         || !executable_path
             .extension()
@@ -356,7 +361,21 @@ fn select_executable(input: &str) -> Result<&str, String> {
     {
         return Err(boundary_error.into());
     }
+    verify_executable_machine(executable_path, architecture, machine)?;
     Ok(executable)
+}
+
+fn verify_executable_machine(path: &Path, architecture: &str, machine: u16) -> Result<(), String> {
+    let path_display = path.display();
+    let read_error = |error| format!("Cannot read Windows PE image {path_display}: {error}");
+    let file = File::open(path).map_err(read_error)?;
+    let (_, actual_machine) = pe_header::read_executable_header(file).map_err(read_error)?;
+    if actual_machine != machine {
+        return Err(format!(
+            "Expected target-native {architecture} PE image: {path_display}"
+        ));
+    }
+    Ok(())
 }
 
 fn verify_normal_graph<'a>(

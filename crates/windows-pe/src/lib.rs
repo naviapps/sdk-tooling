@@ -13,8 +13,11 @@ use std::{
 
 #[path = "../../c_header.rs"]
 mod c_header;
+#[path = "../../pe_header.rs"]
+mod pe_header;
 
 use c_header::CHeader;
+use pe_header::{PE_COFF_HEADER_LEN, coff_machine, pe_offset};
 
 type Parsed<T> = Result<T, &'static str>;
 type ReadResult<T> = Result<T, Box<dyn Error>>;
@@ -55,27 +58,6 @@ fn read_at<const N: usize>(reader: &mut (impl Read + Seek), offset: u64) -> Read
     Ok(bytes)
 }
 
-fn pe_offset(dos: &[u8; 64]) -> Parsed<u64> {
-    if !dos.starts_with(b"MZ") {
-        return Err("Missing DOS signature");
-    }
-    let offset = dword(dos, 0x3c)?;
-    if offset < dos.len() as u64 {
-        return Err("Invalid PE header offset");
-    }
-    Ok(offset)
-}
-
-fn coff_header(pe: u64, header: &[u8; 6]) -> Parsed<ExecutableHeader> {
-    if !header.starts_with(b"PE\0\0") {
-        return Err("Missing PE signature");
-    }
-    Ok(ExecutableHeader {
-        machine: word(header, 4)?,
-        optional_header_offset: pe + 24,
-    })
-}
-
 /// The COFF machine and the location where the optional header would begin.
 pub struct ExecutableHeader {
     pub machine: u16,
@@ -84,15 +66,12 @@ pub struct ExecutableHeader {
 
 /// Read the PE signature and machine without reading or requiring the optional header.
 /// The reader must start at the beginning of the image.
-pub fn executable_header(mut reader: impl Read + Seek) -> io::Result<ExecutableHeader> {
-    let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
-    let mut dos = [0; 64];
-    reader.read_exact(&mut dos)?;
-    let pe = pe_offset(&dos).map_err(invalid)?;
-    reader.seek(SeekFrom::Start(pe))?;
-    let mut header = [0; 6];
-    reader.read_exact(&mut header)?;
-    coff_header(pe, &header).map_err(invalid)
+pub fn executable_header(reader: impl Read + Seek) -> io::Result<ExecutableHeader> {
+    let (optional_header_offset, machine) = pe_header::read_executable_header(reader)?;
+    Ok(ExecutableHeader {
+        machine,
+        optional_header_offset,
+    })
 }
 
 /// Read the raw COFF machine from the beginning of a PE image.
@@ -250,18 +229,18 @@ fn inspect(
     expected: &[&str],
 ) -> ReadResult<BTreeSet<String>> {
     let pe = pe_offset(&read_at(&mut reader, 0)?)?;
-    let coff = read_at::<24>(&mut reader, pe)?;
-    let header = coff_header(pe, &field(&coff, 0)?)?;
+    let coff = read_at::<PE_COFF_HEADER_LEN>(&mut reader, pe)?;
+    let actual_machine = coff_machine(&field(&coff, 0)?)?;
     let section_count = u64::from(word(&coff, 6)?);
     let optional_size = u64::from(word(&coff, 20)?);
     let flags = word(&coff, 22)?;
-    let optional = header.optional_header_offset;
+    let optional = pe + PE_COFF_HEADER_LEN as u64;
     let table = optional + optional_size;
     if optional_size < 128 || table + section_count * 40 > length {
         return Err("Truncated PE headers".into());
     }
     let directories_header = read_at::<128>(&mut reader, optional)?;
-    if header.machine != machine || flags & 0x2000 == 0 || word(&directories_header, 0)? != 0x20b {
+    if actual_machine != machine || flags & 0x2000 == 0 || word(&directories_header, 0)? != 0x20b {
         return Err("Expected a target-native 64-bit DLL".into());
     }
     let directories = dword(&directories_header, 108)?;

@@ -726,6 +726,25 @@ class InstalledConsumersTests(unittest.TestCase):
             ):
                 select(path)
 
+        valid = executable.read_bytes()
+        for image in (
+            valid[:63],
+            b"NZ" + valid[2:],
+            valid[:60] + b"\x3f" + valid[61:],
+            valid[:60] + b"\xff" * 4 + valid[64:],
+            valid[:69],
+            valid[:64] + b"PX" + valid[66:],
+        ):
+            with (
+                self.subTest(image=image),
+                self.assertRaisesRegex(ValueError, r"Cannot read Windows PE image .*検証\.EXE"),
+            ):
+                executable.write_bytes(image)
+                select(executable)
+        write_pe(executable, windows.MSVC_MACHINES["arm64"])
+        with self.assertRaisesRegex(ValueError, "Expected target-native x64 PE image"):
+            select(executable)
+
     def test_windows_fixture_executable_rejects_a_redirected_target_root(self):
         target = windows.MSVC_TARGETS["x64"]
         target_directory = self.directory("target")

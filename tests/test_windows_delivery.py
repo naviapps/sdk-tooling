@@ -591,6 +591,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         inputs = {
             windows.PE_INSPECTOR.as_posix(): "pe digest",
             windows_delivery.rust_tools.C_HEADER_SOURCE.as_posix(): "header tool digest",
+            windows_delivery.rust_tools.PE_HEADER_SOURCE.as_posix(): "pe header tool digest",
             windows_delivery.CARGO_BUILD_RECEIPT.as_posix(): "receipt tool digest",
         }
         self.windows["tool_inputs"].return_value = inputs

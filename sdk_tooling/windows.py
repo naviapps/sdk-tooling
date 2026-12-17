@@ -147,7 +147,9 @@ def supports_target(host, target):
 
 
 @contextmanager
-def pe_inspector(*, cwd=None, env=None, target=None, digest=None, header_digest=None):
+def pe_inspector(
+    *, cwd=None, env=None, target=None, digest=None, header_digest=None, pe_header_digest=None
+):
     """Compile the pinned PE inspector on demand for one acceptance transaction."""
     root = cargo_tools.source_root()
     rustc = env.get("RUSTC", "rustc") if env else "rustc"
@@ -164,10 +166,13 @@ def pe_inspector(*, cwd=None, env=None, target=None, digest=None, header_digest=
                 require_pe_machine(path, architecture)
                 print(f"Compiled PE inspector for {target}.", flush=True)
 
-        tool, (source_sha256, header_sha256) = rust_tools.c_header_tool(
+        tool, digests = rust_tools.standalone_tool_with_modules(
             root / PE_INSPECTOR,
-            root / rust_tools.C_HEADER_SOURCE,
             executable,
+            (
+                ("c_header", root / rust_tools.C_HEADER_SOURCE),
+                ("pe_header", root / rust_tools.PE_HEADER_SOURCE),
+            ),
             label="Windows PE inspector",
             cwd=cwd,
             env=env,
@@ -175,8 +180,11 @@ def pe_inspector(*, cwd=None, env=None, target=None, digest=None, header_digest=
             target=target,
             validate_executable=validate_executable,
         )
-        if (digest is not None and digest != source_sha256) or (
-            header_digest is not None and header_digest != header_sha256
+        if any(
+            expected is not None and expected != actual
+            for expected, actual in zip(
+                (digest, header_digest, pe_header_digest), digests, strict=True
+            )
         ):
             raise ValueError("The Windows PE inspector differs from its build input")
         yield _PEInspector(tool, executable, target)
@@ -220,7 +228,12 @@ def tool_inputs():
         source.with_name("windows_msvc.py"),
     )
     return tool_input_hashes(source, *support) | hashes(
-        [root / PE_INSPECTOR, root / rust_tools.C_HEADER_SOURCE], root
+        [
+            root / PE_INSPECTOR,
+            root / rust_tools.C_HEADER_SOURCE,
+            root / rust_tools.PE_HEADER_SOURCE,
+        ],
+        root,
     )
 
 
@@ -343,6 +356,7 @@ def _verify_receipt(
                 env=environment,
                 digest=tools[PE_INSPECTOR.as_posix()],
                 header_digest=tools[rust_tools.C_HEADER_SOURCE.as_posix()],
+                pe_header_digest=tools[rust_tools.PE_HEADER_SOURCE.as_posix()],
             ) as scanner:
                 verified_contract = _inspect_library(builder, library, architecture, scanner)
     versions = receipt.get("abiVersions")
@@ -638,6 +652,7 @@ def _built_artifact(
                         target=target,
                         digest=tools_before[PE_INSPECTOR.as_posix()],
                         header_digest=tools_before[rust_tools.C_HEADER_SOURCE.as_posix()],
+                        pe_header_digest=tools_before[rust_tools.PE_HEADER_SOURCE.as_posix()],
                     ) as scanner:
                         contract = _inspect_library(builder, staged_dll, architecture, scanner)
                 verify_staged_image_identities()

@@ -923,6 +923,9 @@ class WindowsPublicationTests(unittest.TestCase):
             self.assertEqual(
                 invocation.kwargs["header_digest"], tools[rust_tools.C_HEADER_SOURCE.as_posix()]
             )
+            self.assertEqual(
+                invocation.kwargs["pe_header_digest"], tools[rust_tools.PE_HEADER_SOURCE.as_posix()]
+            )
         for env in [
             selected_environment,
             builder.prepare_dependencies.call_args.args[0],

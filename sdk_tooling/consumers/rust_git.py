@@ -15,7 +15,7 @@ from ..cargo_build import completed_artifacts
 from ..git_context import source_url
 from ..git_sources import verify_inherited_notice_tree
 from ..registry_sources import inspection_runner
-from ..rust_tools import StandaloneTool
+from ..rust_tools import PE_HEADER_SOURCE, standalone_tool_with_modules
 from .workspace import _environment, _git, _run
 
 _REVISION = re.compile(r"[a-f0-9]{40}")
@@ -220,7 +220,8 @@ def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verifi
         version = _run([rustc, "-vV"], cwd=work, env=env).stdout.splitlines()
         if f"release: {env['RUSTUP_TOOLCHAIN']}" not in version:
             raise ValueError("The prepared Rust compiler differs from the SDK pin")
-    source = cargo_tools.source_root() / "crates/cargo-consumer-identity/src/main.rs"
+    source_root = cargo_tools.source_root()
+    source = source_root / "crates/cargo-consumer-identity/src/main.rs"
     executable = work / (
         "sdk-cargo-consumer-identity.exe" if os.name == "nt" else "sdk-cargo-consumer-identity"
     )
@@ -232,9 +233,10 @@ def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verifi
             )
             windows.require_pe_machine(path, architecture)
 
-    tool = StandaloneTool(
+    tool, _ = standalone_tool_with_modules(
         source,
         executable,
+        (("pe_header", source_root / PE_HEADER_SOURCE),),
         label="installed-consumer identity verifier",
         cwd=work,
         env=env,
@@ -399,7 +401,6 @@ def _run_windows_rust_client(
             )
         )
     executable = Path(verifier("select-executable", fields, selects=True))
-    windows.require_pe_machine(executable, architecture)
     return run([str(executable), str(runtime_dir)], cwd=cwd, env=env).stdout
 
 

@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 C_HEADER_SOURCE = Path("crates/c_header.rs")
-_C_HEADER_MODULE = b'#[path = "../../c_header.rs"]\nmod c_header;'
+PE_HEADER_SOURCE = Path("crates/pe_header.rs")
 
 
 def select_build_rustc(root, env, *, compiler=None):
@@ -144,29 +144,40 @@ class StandaloneTool:
         return result
 
 
-def c_header_tool(source, header_source, executable, **options):
-    """Compile an inspector from the two in-tree modules as one checked stdin input."""
+def standalone_tool_with_modules(source, executable, modules, **options):
+    """Compile checked in-tree modules together in one stdin input."""
     checked_sources = []
-    snapshots = []
-    digests = []
-    for item in (source, header_source):
+
+    def snapshot(item):
         raw = (
             StandaloneTool._ordinary_file(item, "inspection source").read_bytes()
             if isinstance(item, Path)
             else item
         )
         sha = hashlib.sha256(raw).hexdigest()
-        snapshots.append(raw)
-        digests.append(sha)
         if isinstance(item, Path):
             checked_sources.append((item, sha))
-    primary, header = snapshots
-    if primary.count(_C_HEADER_MODULE) != 1:
-        raise ValueError("Expected one Rust C header module declaration")
-    assembled = primary.replace(_C_HEADER_MODULE, b"mod c_header {\n" + header + b"\n}", 1)
+        return raw, sha
+
+    assembled, primary_sha = snapshot(source)
+    digests = [primary_sha]
+    for name, module_source in modules:
+        declaration = f'#[path = "../../{name}.rs"]\nmod {name};'.encode()
+        if assembled.count(declaration) != 1:
+            raise ValueError(f"Expected one Rust {name} module declaration")
+        raw, digest = snapshot(module_source)
+        assembled = assembled.replace(declaration, f"mod {name} {{\n".encode() + raw + b"\n}", 1)
+        digests.append(digest)
     return StandaloneTool(
         assembled, executable, checked_sources=checked_sources, **options
     ), digests
+
+
+def c_header_tool(source, header_source, executable, **options):
+    """Compile an inspector and its C header module."""
+    return standalone_tool_with_modules(
+        source, executable, (("c_header", header_source),), **options
+    )
 
 
 class _MacOSInspector:

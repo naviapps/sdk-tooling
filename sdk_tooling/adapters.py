@@ -124,6 +124,7 @@ def support_inputs(root=None):
         "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
         "crates/c_header.rs",
         "crates/macos-inspector/src/lib.rs",
+        "crates/pe_header.rs",
         "crates/windows-pe/src/lib.rs",
     )
     inputs = {

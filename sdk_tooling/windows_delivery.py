@@ -403,6 +403,7 @@ def accept_x64_batch(root, acceptances, *, environment=None):
             target=TARGET,
             digest=tooling[windows.PE_INSPECTOR.as_posix()],
             header_digest=tooling[rust_tools.C_HEADER_SOURCE.as_posix()],
+            pe_header_digest=tooling[rust_tools.PE_HEADER_SOURCE.as_posix()],
         ) as scan,
         windows._cargo_receipt(
             root,

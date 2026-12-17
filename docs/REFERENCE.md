@@ -334,7 +334,8 @@ Applications with product-owned receipts can use the standalone native helpers
 from a pinned SDK Tooling revision. The [native source catalog](../sdk_tooling/native-sources.json)
 maps stable roles to source paths in that revision. Each Python source loads
 independently with the standard library. The `cargo-build-receipt`, `macos-inspector`
-and `windows-pe` roles supply standalone Rust source for the caller to compile.
+and `windows-pe` roles supply Rust helpers for the caller to compile, with the
+`c-header` and `pe-header` roles supplying their shared modules.
 The `rust-copyright`, `rust-license-apache` and `rust-license-mit` roles supply
 original notice bytes from the [runtime catalog][runtime snapshots]. Check these
 bytes against the provenance for the application's pinned Rust release.
@@ -964,8 +965,8 @@ tooling checkout with the pinned Rust compiler before creating the fresh Cargo
 home. The verifier uses the Rust standard library to generate the dependency
 table, check resolved identities and confirm package manifests are inside the
 client or its cache. On Windows it selects the executable reported by Cargo and
-checks it against the fresh target directory. The launcher verifies the PE
-machine before running it and retains the client's lock and metadata. The SDK
+checks its path and PE machine against the selected target. The launcher runs
+the verified executable and retains the client's lock and metadata. The SDK
 fixture owns its API and feature assertions.
 
 For a client that needs one public registry library, declare its exact version
@@ -998,8 +999,8 @@ C++ tools with the Windows SDK. On Windows ARM64, `--windows-architecture x64`
 uses ARM64-hosted MSVC and the pinned x64 Rust standard library. Cargo resolves
 metadata for x64 and produces the fixture executable. The Rust verifier selects
 the root package's `default-run` target or its sole binary and identifies the
-unique matching Cargo build artifact. The launcher checks the executable's path
-and PE machine before running it. The report records the Rust host and target
+unique matching Cargo build artifact. It checks the executable's path and PE
+machine before the launcher runs it. The report records the Rust host and target
 triples and adds the execution mode after the fixture passes.
 
 #### Copied macOS C framework
