@@ -5,7 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sdk_tooling.git_sources import git_notice_files, pinned_checkout_root, verify_checkout
+from sdk_tooling.git_sources import (
+    git_notice_files,
+    pinned_checkout_root,
+    verify_checkout,
+    verify_inherited_notice_tree,
+)
 from sdk_tooling.registry_sources import inspection_runner
 from tests.git_fixtures import fixture_git
 
@@ -111,3 +116,90 @@ class GitSourceTests(unittest.TestCase):
             self.assertEqual(fixture_git(repository, "status", "--porcelain=v1"), "")
             with self.assertRaisesRegex(ValueError, "bytes differ from the pinned commit"):
                 git_notice_files(crate, revision, "../../legal/project.txt", git=git)
+
+
+class InheritedNoticeTests(unittest.TestCase):
+    directory = "ThirdParty/LicenseKit"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.producer = self.root / "producer"
+        self.upstream = self.root / "upstream"
+        for repository in (self.producer, self.upstream):
+            notice = repository / self.directory
+            (notice / "nested").mkdir(parents=True)
+            (notice / "LICENSE").write_bytes(b"Original license\r\n")
+            (notice / "nested/NOTICE").write_bytes(b"Original attribution\r\n")
+            (repository / ".gitattributes").write_bytes(b"ThirdParty/** -text\n")
+            (repository / "README.md").write_text(f"{repository.name}\n", encoding="utf-8")
+            fixture_git(repository, "init", "--quiet", "--object-format=sha1")
+            self.commit(repository)
+        self.upstream_revision = fixture_git(self.upstream, "rev-parse", "HEAD")
+
+    def commit(self, repository):
+        fixture_git(repository, "add", "--all")
+        fixture_git(repository, "commit", "--quiet", "-m", "Fixture")
+
+    def verify(self, *, upstream=None):
+        def git(cwd, operation, *arguments):
+            return inspection_runner(cwd, os.environ)(operation, *arguments)
+
+        verify_inherited_notice_tree(
+            self.producer,
+            fixture_git(self.producer, "rev-parse", "HEAD"),
+            upstream or self.upstream,
+            self.upstream_revision,
+            self.directory,
+            git=git,
+        )
+
+    def test_matching_notice_tree_uses_the_pinned_bare_source_revision(self):
+        (self.upstream / self.directory / "nested/NOTICE").write_bytes(b"Later attribution\n")
+        self.commit(self.upstream)
+        self.verify()
+        mirror = self.root / "upstream.git"
+        fixture_git(
+            self.root,
+            "clone",
+            "--quiet",
+            "--bare",
+            "--no-local",
+            "--",
+            str(self.upstream),
+            str(mirror),
+        )
+        self.verify(upstream=mirror)
+
+    def test_matching_notice_tree_requires_a_nonempty_license(self):
+        for license_bytes in (None, b""):
+            with self.subTest(license_bytes=license_bytes):
+                for repository in (self.producer, self.upstream):
+                    license_path = repository / self.directory / "LICENSE"
+                    if license_bytes is None:
+                        license_path.unlink()
+                    else:
+                        license_path.write_bytes(license_bytes)
+                    self.commit(repository)
+                self.upstream_revision = fixture_git(self.upstream, "rev-parse", "HEAD")
+                with self.assertRaisesRegex(ValueError, "nonempty LICENSE"):
+                    self.verify()
+
+    def test_different_nested_notice_bytes_fail_in_a_clean_checkout(self):
+        (self.producer / self.directory / "nested/NOTICE").write_bytes(b"Original attribution\n")
+        self.commit(self.producer)
+        with self.assertRaisesRegex(ValueError, "notice tree differs"):
+            self.verify()
+
+    def test_extra_committed_notice_fails(self):
+        (self.producer / self.directory / "EXTRA").write_bytes(b"Extra attribution\n")
+        self.commit(self.producer)
+        with self.assertRaisesRegex(ValueError, "notice tree differs"):
+            self.verify()
+
+    def test_modified_notice_bytes_fail_even_when_git_status_is_clean(self):
+        relative = f"{self.directory}/nested/NOTICE"
+        fixture_git(self.producer, "update-index", "--assume-unchanged", relative)
+        (self.producer / relative).write_bytes(b"Modified attribution\n")
+        self.assertEqual(fixture_git(self.producer, "status", "--porcelain=v1"), "")
+        with self.assertRaisesRegex(ValueError, "bytes differ from the pinned commit"):
+            self.verify()

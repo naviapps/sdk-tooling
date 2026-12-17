@@ -62,6 +62,7 @@ def check_installed(
     rust_git_dependencies=None,
     rust_modes=None,
     rust_registry_dependencies=None,
+    rust_inherited_notice=None,
 ):
     """Run the SDK's own Rust/C API assertions using only independently delivered inputs.
 
@@ -99,6 +100,10 @@ def check_installed(
         rust_options["registry_dependencies"] = registry_dependencies
     if rust_modes:
         rust_options["modes"] = rust_modes
+    if rust_inherited_notice is not None:
+        if rust_inherited_notice[0] not in dependencies:
+            raise ValueError("The inherited Git notice must select a declared Rust Git dependency")
+        rust_options["inherited_notice"] = rust_inherited_notice
     if args.git_dependency_source or args.git_dependencies_from_lock:
         if not dependencies or "rust" not in selected:
             raise ValueError("Select the installed Rust consumer and declare its SDK Git sources")

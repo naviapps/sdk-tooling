@@ -13,6 +13,8 @@ from .. import cargo_tools, windows
 from ..cargo import git_package_identity, locked_git_checkouts
 from ..cargo_build import completed_artifacts
 from ..git_context import source_url
+from ..git_sources import verify_inherited_notice_tree
+from ..registry_sources import inspection_runner
 from ..rust_tools import StandaloneTool
 from .workspace import _environment, _git, _run
 
@@ -399,6 +401,7 @@ def _run_rust(
     dependencies=None,
     dependency_sources=None,
     git_dependencies_from_lock=False,
+    inherited_notice=None,
     modes=None,
     mode_completed=None,
     registry_dependencies=None,
@@ -499,7 +502,7 @@ def _run_rust(
             if any(source.samefile(path) for path in used):
                 raise ValueError("Each SDK Git repository requires a distinct delivery")
             used.append(source)
-            _prepare_git_delivery(
+            mirror = _prepare_git_delivery(
                 source,
                 work,
                 env,
@@ -509,6 +512,20 @@ def _run_rust(
                 name=f"dependency-{index}.git",
                 require_head=require_dependency_head,
             )
+            if inherited_notice is not None:
+                package, directory = inherited_notice
+                if url == dependencies[package]["git"]:
+                    verify_inherited_notice_tree(
+                        root,
+                        revision,
+                        mirror,
+                        pin,
+                        directory,
+                        git=lambda cwd, operation, *args: inspection_runner(cwd, env)(
+                            operation, *args
+                        ),
+                    )
+                    print(f"Inherited Git notice {directory} matches {package} at {pin}.")
     target_flags = ["--target", target] if target else []
     # The fresh consumer has no lockfile. Fetch resolves it before downloading;
     # metadata and execution below use the resulting lockfile offline.

@@ -213,6 +213,15 @@ def rust_c_command(args, *, root):
     root = Path(root).resolve(strict=True)
     config = _section(root, "rust_c")
     packages = _strings(config.get("rust_packages"), "rust_c.rust_packages")
+    inherited_notice = None
+    if "rust_inherited_notice" in config:
+        notice = _table(config["rust_inherited_notice"], "rust_c.rust_inherited_notice")
+        if notice.keys() != {"package", "directory"}:
+            raise ValueError("rust_c.rust_inherited_notice requires a package and directory")
+        inherited_notice = (
+            _string(notice["package"], "rust_c.rust_inherited_notice.package"),
+            _relative(notice["directory"], "rust_c.rust_inherited_notice.directory"),
+        )
     rust_c.check_installed(
         root=root,
         git_url=_string(config.get("git_url"), "rust_c.git_url"),
@@ -220,6 +229,7 @@ def rust_c_command(args, *, root):
         rust_modes=_rust_modes(config, packages),
         rust_git_dependencies=_git_dependencies(root, config),
         rust_registry_dependencies=_registry_dependencies(root, config),
+        rust_inherited_notice=inherited_notice,
         args=args,
         **_c_fixture(config),
     )

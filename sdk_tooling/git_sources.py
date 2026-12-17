@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import tomllib
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 _CARGO_MARKER = PurePosixPath(".cargo-ok")
@@ -140,6 +141,43 @@ def verify_checkout(
     ):
         raise ValueError("Git source includes uncommitted build inputs")
     return repository, {path.as_posix(): data for path, data in verified.items()}
+
+
+def verify_inherited_notice_tree(root, revision, upstream, upstream_revision, directory, *, git):
+    """Verify a retained notice tree against an independently delivered Git dependency."""
+    relative = _relative(directory)
+    notice = root / relative
+    if not notice.is_dir():
+        raise ValueError("The inherited Git notice directory is missing")
+    _, files = verify_checkout(notice, revision, partial(git, notice), extra_paths=lambda _: ())
+    if not files.get((relative / "LICENSE").as_posix()):
+        raise ValueError("The inherited Git notice directory requires a nonempty LICENSE")
+
+    def tree(repository, commit):
+        return git(
+            repository,
+            "Git inherited notice tree",
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            commit,
+            "--",
+            directory,
+        )
+
+    if tree(root, revision) != tree(upstream, upstream_revision) or any(
+        data
+        != git(
+            upstream,
+            "Git inherited notice bytes",
+            "cat-file",
+            "blob",
+            f"{upstream_revision}:{name}",
+        )
+        for name, data in files.items()
+    ):
+        raise ValueError("The inherited Git notice tree differs from the pinned dependency")
 
 
 def git_notice_files(

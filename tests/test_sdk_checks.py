@@ -109,6 +109,7 @@ class SDKChecksTests(unittest.TestCase):
             rust_packages = ["example-sdk"]
             rust_git_dependencies = ["support-crate"]
             rust_registry_dependencies = {tokio = ["rt"]}
+            rust_inherited_notice = {package = "support-crate", directory = "ThirdParty/Example"}
 
             [checks.rust_c.c]
             framework = "Artifacts/CExample.framework"
@@ -138,6 +139,7 @@ class SDKChecksTests(unittest.TestCase):
             options["rust_registry_dependencies"],
             {"tokio": {"version": "=1.49.0", "features": ["rt"]}},
         )
+        self.assertEqual(options["rust_inherited_notice"], ("support-crate", "ThirdParty/Example"))
         self.assertEqual(options["framework"], "Artifacts/CExample.framework")
         self.assertEqual(options["header"], "example.h")
         client, owned = self.root / "client", self.root / "owned"

@@ -921,6 +921,12 @@ package identities and checkout revisions offline before building the independen
 fixture with a fresh Cargo home. Explicit source arguments and VM Runner's captured
 mirrors take precedence.
 
+An SDK that retains a notice directory from one of those same Git packages can
+declare `rust_inherited_notice = {package = "support-crate", directory = "ThirdParty/Example"}`
+under `[checks.rust_c]`. The Rust gate checks the retained files against the same
+directory in the dependency's verified Git mirror. Both sides must contain the
+same tree with a nonempty `LICENSE`.
+
 On Windows, if the consumer reports a long checkout path, use short writable
 `TEMP` and `TMP` paths. The verifier creates its own Cargo home in temporary
 storage. A separate `cargo fetch` uses `CARGO_HOME`, which may also need a short
