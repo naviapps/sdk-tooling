@@ -20,13 +20,13 @@ run = [
 
 [tasks.lint]
 run = [
-  "python -B -m sdk_tooling quality check --language python --language data",
+  "cargo run --quiet --locked -p sdk-quality -- check --language python --language data",
   "cargo fmt --all -- --check",
 ]
 
 [tasks.format]
 run = [
-  "python -B -m sdk_tooling quality format --language python --language data",
+  "cargo run --quiet --locked -p sdk-quality -- format --language python --language data",
   "cargo fmt --all",
 ]
 

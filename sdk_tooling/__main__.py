@@ -123,6 +123,11 @@ def _prepare_macos_source(args, *, root):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["quality"]:
+        from .quality import run_quality
+
+        return run_quality(Path.cwd(), argv[1:])
+
     if argv[:1] == ["windows"] and argv[1:] not in (["-h"], ["--help"]):
         from .hosted_windows import run
 
@@ -141,16 +146,13 @@ def main(argv=None):
         c_headers,
         clean,
         distribution,
-        quality,
         sdk_checks,
         xcframework_archive,
     )
 
-    command = commands.add_parser(
+    commands.add_parser(
         "quality", help="Check or format first-party source without building the product"
     )
-    quality.add_arguments(command)
-    command.set_defaults(handler=quality.run_operation)
     command = commands.add_parser("clean", help="Remove declared local SDK build directories")
     command.add_argument("paths", nargs="+", help="Checkout-relative ignored build directories")
     command.set_defaults(handler=clean.clean)

@@ -23,7 +23,15 @@ select = ["E4", "E7", "E9", "F", "I", "RUF100", "B006"]
 ignore = ["E731"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/sdk_tooling", "/ci/run_sdk_tooling.py", "/.dprint.json", "/.swiftlint.yml"]
+include = [
+  "/sdk_tooling",
+  "/ci/run_sdk_tooling.py",
+  "/Cargo.toml",
+  "/Cargo.lock",
+  "/crates",
+  "/.dprint.json",
+  "/.swiftlint.yml",
+]
 
 [tool.hatch.build.targets.wheel]
 include = [
@@ -35,8 +43,12 @@ include = [
 ]
 
 [tool.hatch.build.targets.wheel.force-include]
-".dprint.json" = "sdk_tooling/policies/dprint.json"
-".swiftlint.yml" = "sdk_tooling/policies/swiftlint.yml"
+".dprint.json" = "sdk_tooling/quality-source/.dprint.json"
+".swiftlint.yml" = "sdk_tooling/quality-source/.swiftlint.yml"
+"sdk_tooling/source-excludes.txt" = "sdk_tooling/quality-source/sdk_tooling/source-excludes.txt"
+"Cargo.lock" = "sdk_tooling/quality-source/crates/quality/Cargo.lock"
+"crates/quality/Cargo.toml" = "sdk_tooling/quality-source/crates/quality/Cargo.toml"
+"crates/quality/src" = "sdk_tooling/quality-source/crates/quality/src"
 
 [tool.hatch.build.force-include]
 "crates/c_header.rs" = "crates/c_header.rs"

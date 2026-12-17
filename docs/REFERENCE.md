@@ -18,13 +18,15 @@ mise run lint
 mise run format
 ```
 
-To run the Markdown, structured data and workflow gate:
+To run the Markdown, structured data and workflow gate from this checkout:
 
 ```sh
-mise exec python -- python3 -B -m sdk_tooling quality check --language data
+mise exec -- cargo run --locked -p sdk-quality -- check --language data
 ```
 
-Source CI runs the same checks for source and documentation changes.
+Source CI uses the same Rust driver. Existing distribution plans can call
+`sdk-tooling quality`. That command builds the same driver from the pinned
+producer sources with Cargo and reuses the build under `target/sdk-quality`.
 
 ### Source selection
 
@@ -774,11 +776,9 @@ uses its selected platform checks.
 Use a distinct concurrency group for each push so each pushed revision completes
 its checks. Pull request runs can supersede each other.
 
-Hosts that already carry a verified native tooling bundle can use its
-`quality-core` role to run the same language checks. The standard-library
-module takes the host's source inventory or Git environment, developer tool
-resolver, and formatter configuration. The host still owns its workflow lint
-policy and chooses when to run the checks.
+Hosts can pin `sdk-quality` as a Git dependency and call `sdk_quality::run`
+from their development command. The Rust policy selects the tool resolver,
+workflow linter, and the repository's data include rules.
 
 Run the relevant checks locally while iterating. For shared changes, verify the
 affected SDKs with the updated Tooling checkout before pushing the related

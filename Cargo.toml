@@ -2,6 +2,7 @@
 members = [
   "crates/cargo-consumer-identity",
   "crates/macos-inspector",
+  "crates/quality",
   "crates/windows-pe",
 ]
 resolver = "3"

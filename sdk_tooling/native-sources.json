@@ -11,7 +11,6 @@
   "macos-inspector": "crates/macos-inspector/src/lib.rs",
   "macos-source": "sdk_tooling/macos_source.py",
   "manifest": "sdk_tooling/manifest.py",
-  "quality-core": "sdk_tooling/quality_core.py",
   "registry-sources": "sdk_tooling/registry_sources.py",
   "runtime-notices": "sdk_tooling/runtime_notices.py",
   "rust-copyright": "sdk_tooling/rust-notices/1.100.0/COPYRIGHT",

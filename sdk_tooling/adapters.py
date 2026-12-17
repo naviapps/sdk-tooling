@@ -11,9 +11,11 @@ from pathlib import Path
 from .artifacts import hashes
 from .git_context import repository_environment
 from .manifest import MANIFEST
-from .quality_core import EXCLUDED
 
 _TOOLING_ROOT = Path(__file__).resolve().parents[1]
+_EXCLUDED = frozenset(
+    Path(__file__).with_name("source-excludes.txt").read_text(encoding="utf-8").splitlines()
+)
 _FIXTURE_SOURCE_EXTENSIONS = {
     ".c",
     ".h",
@@ -111,13 +113,14 @@ def support_inputs(root=None):
         *(
             path
             for path in package.rglob("*.py")
-            if not EXCLUDED.intersection(path.relative_to(package).parts[:-1])
+            if not _EXCLUDED.intersection(path.relative_to(package).parts[:-1])
         ),
         _TOOLING_ROOT / "crates/cargo-consumer-identity/src/main.rs",
         _TOOLING_ROOT / "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
         _TOOLING_ROOT / "crates/c_header.rs",
         _TOOLING_ROOT / "crates/macos-inspector/src/lib.rs",
         _TOOLING_ROOT / "crates/windows-pe/src/lib.rs",
+        package / "source-excludes.txt",
     ]
     inputs = {"@sdk-tooling/" + key: value for key, value in hashes(tooling, _TOOLING_ROOT).items()}
     declarations = [root / name for name in (MANIFEST, "mise.toml") if (root / name).is_file()]
@@ -125,7 +128,7 @@ def support_inputs(root=None):
     fixture_inputs = []
     for fixture in (root / "fixtures/consumers", root / "fixtures/acceptance"):
         for directory, subdirectories, filenames in fixture.walk():
-            subdirectories[:] = [name for name in subdirectories if name not in EXCLUDED]
+            subdirectories[:] = [name for name in subdirectories if name not in _EXCLUDED]
             fixture_inputs.extend(
                 directory / name
                 for name in filenames

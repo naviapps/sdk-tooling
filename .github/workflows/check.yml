@@ -51,6 +51,7 @@ jobs:
       - name: Check formatting, lint and workflows
         if: runner.os == 'macOS'
         env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
           MISE_DISABLE_TOOLS: python,rust
           MISE_AUTO_INSTALL: "0"
         shell: bash

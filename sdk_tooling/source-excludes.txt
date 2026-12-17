@@ -1,0 +1,15 @@
+.git
+.jj
+.build
+.native-build
+.vercel
+Artifacts
+ThirdParty
+vendor
+node_modules
+target
+bin
+obj
+build
+DerivedData
+dist
