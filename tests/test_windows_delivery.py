@@ -434,7 +434,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             artifacts.hashes(artifacts.files(self.built), self.built),
         )
 
-    def test_reuses_the_staging_source_digests_for_initial_inventory(self):
+    def test_hashes_the_published_inventory_once_before_the_first_c_fixture(self):
         sidecar = self.built / "fixture.pdb"
         sidecar.write_bytes(b"owned sidecar")
         self.native_receipt["outputs"][sidecar.name] = artifacts.file_sha256(sidecar)
@@ -444,12 +444,12 @@ class WindowsAcceptanceTests(unittest.TestCase):
 
             def compile_c(*_args, **_options):
                 for path in (self.dll, self.imports, sidecar):
-                    self.assertEqual(digest.call_args_list.count(call(path)), 2, path.name)
+                    self.assertEqual(digest.call_args_list.count(call(path)), 1, path.name)
 
             self.compile_c.side_effect = compile_c
             self.accept(workspace_checks=False)
             for path in (self.dll, self.imports, sidecar):
-                self.assertEqual(digest.call_args_list.count(call(path)), 3, path.name)
+                self.assertEqual(digest.call_args_list.count(call(path)), 2, path.name)
         self.compile_c.assert_called_once()
 
     def test_rejects_a_link_to_accepted_dll_bytes_before_running_c(self):
@@ -462,19 +462,45 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.compile_c.assert_not_called()
 
     def test_rejects_a_changed_copy_before_running_c(self):
-        copyfile = shutil.copyfile
+        copyfileobj = shutil.copyfileobj
 
         def corrupt(source, target):
-            copyfile(source, target)
-            if source == self.dll:
-                target.write_bytes(b"x" * target.stat().st_size)
+            copyfileobj(source, target)
+            if Path(source.name) == self.dll:
+                target.seek(0)
+                target.write(b"unverified DLL")
 
         with (
-            patch.object(artifacts.shutil, "copyfile", side_effect=corrupt),
-            self.assertRaisesRegex(ValueError, "Native staging changed"),
+            patch.object(windows.shutil, "copyfileobj", side_effect=corrupt),
+            self.assertRaisesRegex(ValueError, "Staged Windows files changed"),
         ):
             self.accept(workspace_checks=False)
         self.compile_c.assert_not_called()
+
+    def test_rechecks_outputs_after_dependency_proof_and_both_image_copies(self):
+        native_bytes = self.dll.read_bytes()
+        copyfileobj = shutil.copyfileobj
+
+        def change_after_dependency_proof(*_args, **_options):
+            self.dll.write_bytes(b"different installed DLL")
+            return {}
+
+        def change_during_copy(source, target):
+            copyfileobj(source, target)
+            if Path(source.name) == self.imports:
+                self.dll.write_bytes(b"different installed DLL")
+
+        for mutation in (
+            patch.object(self.native, "dependency_provenance", change_after_dependency_proof),
+            patch.object(windows.shutil, "copyfileobj", side_effect=change_during_copy),
+        ):
+            with (
+                mutation,
+                self.assertRaisesRegex(ValueError, "Windows native artifact differs"),
+            ):
+                self.accept(workspace_checks=False)
+            self.compile_c.assert_not_called()
+            self.dll.write_bytes(native_bytes)
 
     def test_selected_products_keep_independent_builds_and_hosted_exports(self):
         def source_inputs():
@@ -550,8 +576,9 @@ class WindowsAcceptanceTests(unittest.TestCase):
                             *verification_args,
                             **verification_options,
                             stage_images=(candidate / self.dll.name, candidate / self.imports.name),
+                            before_staging=ANY,
                         ),
-                        call(*verification_args, **verification_options, stage_images=()),
+                        call(*verification_args, **verification_options),
                     ],
                 )
                 exported = self.evidence / "sdk-windows" / product / windows_delivery.RID

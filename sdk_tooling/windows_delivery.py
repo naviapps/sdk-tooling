@@ -151,12 +151,13 @@ def _run_c_fixtures(
     flags=(),
     arguments=None,
 ):
-    """Check inputs before each x64 C caller. The caller checks the final result."""
+    """Run x64 C callers, rechecking inputs between them."""
     candidate = dll.parent
     import_library = dll.with_suffix(".dll.lib")
     separate_work = len(fixtures) > 1 or arguments is not None
     for index, fixture in enumerate(fixtures, start=1):
-        verify_inputs()
+        if index > 1:
+            verify_inputs()
         work = candidate
         if separate_work:
             work = candidate / f"c-{index}"
@@ -489,7 +490,7 @@ def _accept_product(
 
         built, native_receipt = build.path, build.receipt
 
-        def verify_build(*, stage_images=()):
+        def verify_build(**options):
             destination, _ = windows._output(native, "x64", output_root)
             if destination != built:
                 raise ValueError("The Windows native build changed during acceptance")
@@ -505,7 +506,7 @@ def _accept_product(
                 receipt_tool=build.receipt_tool,
                 expected_receipt_sha256=build.receipt_sha256,
                 verified_contract=build.contract,
-                stage_images=stage_images,
+                **options,
             )
 
         output_dir = root / ".native-build"
@@ -515,7 +516,6 @@ def _accept_product(
         ):
             dll = candidate / (native.library + ".dll")
             import_library = dll.with_suffix(".dll.lib")
-            verify_build(stage_images=(dll, import_library))
             toolchain = {"backend": "msvc", "host": windows.MSVC_TARGETS[host], "target": TARGET}
             if native_receipt.get("toolchain") != toolchain:
                 raise ValueError("Windows x64 library differs from the selected host build")
@@ -526,13 +526,15 @@ def _accept_product(
             staged.update(_stage_c_headers(native, built, candidate, native_receipt["inputs"]))
             inventory = outputs | {"native-build.json": build.receipt_sha256}
 
-            def verify_source_and_staging():
+            def verify_source():
                 if (
                     session.source_identity() != session.source
                     or support_inputs(root) != support
                     or _fixture_inputs(root, acceptance) != fixture_inputs
                 ):
                     raise ValueError("SDK inputs changed during Windows acceptance")
+
+            def verify_staging():
                 if (
                     not _ordinary_path(include_dir)
                     or artifacts.hashes(
@@ -543,10 +545,13 @@ def _accept_product(
                     raise ValueError("Staged Windows files changed during acceptance")
 
             def verify_inputs():
-                verify_source_and_staging()
+                verify_source()
+                verify_staging()
                 if artifacts.hashes(artifacts.files(built), built) != inventory:
                     raise ValueError("The Windows native build changed during acceptance")
 
+            verify_build(stage_images=(dll, import_library), before_staging=verify_source)
+            verify_staging()
             _run_c_fixtures(
                 dll,
                 fixture_inputs,
@@ -562,7 +567,8 @@ def _accept_product(
             if acceptance.sdk_fixture is not None:
                 verify_inputs()
                 extras = acceptance.sdk_fixture(candidate, session.run)
-            verify_source_and_staging()
+            verify_source()
+            verify_staging()
             verify_build()
             if verify_product_inputs is not None:
                 verify_product_inputs()

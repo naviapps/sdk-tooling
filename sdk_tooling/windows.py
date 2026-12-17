@@ -20,7 +20,6 @@ from .artifacts import (
     files,
     hashes,
     publish,
-    stage_file,
     stage_native,
     write_json,
 )
@@ -304,7 +303,10 @@ def _verify_receipt(
     registry_inputs=None,
     verified_contract=None,
     stage_images=(),
+    before_staging=None,
 ):
+    if stage_images and verified_contract is None:
+        raise ValueError("Staging requires the accepted Windows PE contract")
     target = MSVC_TARGETS[architecture]
     tools = tool_inputs()
     if (
@@ -329,9 +331,8 @@ def _verify_receipt(
             builder.library,
             receipt_tool=tool,
         )
-    _verify_output_hashes(
-        destination, receipt.get("outputs"), expected_receipt_sha256, stage_images
-    )
+    if not stage_images:
+        _verify_output_hashes(destination, receipt.get("outputs"), expected_receipt_sha256)
     if verified_contract is None:
         library = destination / (builder.library + ".dll")
         if inspect is not None:
@@ -365,33 +366,34 @@ def _verify_receipt(
             environment, targets=[target], **options
         ):
             raise ValueError("Windows native dependency source differs from its receipt")
+    if stage_images:
+        # Verify the published files after Cargo and the caller's source checks,
+        # so the C fixture can use the verified copy without rescanning the build.
+        if before_staging is not None:
+            before_staging()
+        _verify_output_hashes(
+            destination, receipt.get("outputs"), expected_receipt_sha256, stage_images
+        )
 
 
-def _verify_output_hashes(destination, expected, expected_receipt_sha256, stage_images):
-    paths = files(destination)
-    staged = {path.name: path for path in stage_images}
-    sources = {
-        path.name: path for path in paths if path.parent == destination and path.name in staged
-    }
-    outputs = hashes(set(paths).difference(sources.values()), destination)
+def _verify_output_hashes(destination, expected, expected_receipt_sha256, stage_images=()):
+    identities = {}
+    for staged in stage_images:
+        source = destination / staged.name
+        if not source.is_file() and not source.is_symlink():
+            raise ValueError("Windows native artifact differs from its receipt")
+        identities[source] = _native_file_identity(source)
+        with source.open("rb") as original, staged.open("xb") as target:
+            shutil.copyfileobj(original, target)
+
+    # Check the complete published inventory once all image copies have finished.
+    # Acceptance checks the private candidate's own inventory before compiling.
+    outputs = hashes(files(destination), destination)
     if outputs.pop("native-build.json", None) != expected_receipt_sha256:
         raise ValueError("The Windows native receipt changed during verification")
-    if (
-        not isinstance(expected, dict)
-        or sources.keys() != staged.keys()
-        or outputs.keys() & staged.keys()
-    ):
-        raise ValueError("Windows native artifact differs from its receipt")
-
-    for name, source in sources.items():
-        digest = expected.get(name)
-        if not isinstance(digest, str):
-            raise ValueError("Windows native artifact differs from its receipt")
-        identity = _native_file_identity(source)
-        # Staging hashes both the completed copy and its original before installing it.
-        outputs[name] = stage_file(source, staged[name], expected_sha256=digest)
+    for source, identity in identities.items():
         if _native_file_identity(source) != identity:
-            raise ValueError(f"Windows native file changed during staging: {name}")
+            raise ValueError(f"Windows native file changed during staging: {source.name}")
     if expected != outputs:
         raise ValueError("Windows native artifact differs from its receipt")
 
