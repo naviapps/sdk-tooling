@@ -209,7 +209,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
             cache = Path(env["CARGO_HOME"])
             self.assertNotEqual(cache, producer_cache)
-            if command[1] == "fetch":
+            if command[1] == "metadata":
                 self.assertFalse(cwd.is_relative_to(root))
                 self.assertEqual(list(cache.iterdir()), [])
                 self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
@@ -233,7 +233,6 @@ class InstalledConsumersTests(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-            if command[1] == "metadata":
                 marker = cache / "Cargo.toml"
                 marker.write_text("", encoding="utf-8")
                 return SimpleNamespace(
@@ -363,7 +362,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
             calls.append(command[1])
             marker = Path(env["CARGO_HOME"]) / "Cargo.toml"
-            if command[1] == "fetch":
+            if command[1] == "metadata":
                 self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
                 config = Path(env["GIT_CONFIG_GLOBAL"]).read_text(encoding="utf-8")
                 self.assertEqual(config.count("insteadOf = "), 3)
@@ -381,7 +380,6 @@ class InstalledConsumersTests(unittest.TestCase):
                     ),
                     encoding="utf-8",
                 )
-            if command[1] == "metadata":
                 marker.touch()
                 return SimpleNamespace(
                     stdout=json.dumps(
@@ -429,7 +427,7 @@ class InstalledConsumersTests(unittest.TestCase):
                         ],
                         rust_git_dependencies=dependencies,
                     )
-                    self.assertEqual(calls, ["fetch", "metadata", "run"])
+                    self.assertEqual(calls, ["metadata", "run"])
                     calls.clear()
                     summary = json.loads(evidence.read_text(encoding="utf-8"))
                     self.assertEqual(summary["state"], "passed")
@@ -973,7 +971,8 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.assertNotIn("CARGO_HOME", env)
                 self.assertNotIn("RUSTUP_AUTO_INSTALL", env)
                 return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
-            if action == "fetch":
+            if action == "metadata":
+                self.assertEqual(command[2:], ["--format-version", "1"])
                 self.prepare_verifier.assert_called_once()
                 self.assertNotIn("CARGO_HOME", self.prepare_verifier.call_args.args[2])
                 self.assertNotIn("CARGO_TARGET_DIR", self.prepare_verifier.call_args.args[2])
@@ -988,7 +987,6 @@ class InstalledConsumersTests(unittest.TestCase):
                 for key in ("RUSTFLAGS", "GITHUB_TOKEN", "VM_RUNNER_SOURCE_MANIFEST"):
                     self.assertNotIn(key, env)
                 (cwd / "Cargo.lock").write_bytes(lock)
-            if action == "metadata":
                 selected = []
                 for name in packages:
                     manifest = Path(env["CARGO_HOME"]) / "git/checkouts/sdk" / name / "Cargo.toml"
@@ -1021,7 +1019,7 @@ class InstalledConsumersTests(unittest.TestCase):
         self.assertEqual(evidence["state"], "failed")
         self.assertEqual(evidence["rust"]["gitIdentity"], identity)
         self.assertEqual(evidence["rust"]["cargoLockSHA256"], hashlib.sha256(lock).hexdigest())
-        self.assertEqual(events, ["-vV", "fetch", "metadata", "run"])
+        self.assertEqual(events, ["-vV", "metadata", "run"])
         self.assertTrue(work_dirs and not any(path.exists() for path in work_dirs))
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")

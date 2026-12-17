@@ -537,9 +537,14 @@ def _run_rust(
                     )
                     print(f"Inherited Git notice {directory} matches {package} at {pin}.")
     target_flags = ["--target", target] if target else []
-    # The fresh consumer has no lockfile. Fetch resolves it before downloading;
-    # metadata and execution below use the resulting lockfile offline.
-    run([cargo, "fetch", *target_flags], cwd=client, env=env)
+    metadata_command = [cargo, "metadata", "--format-version", "1"]
+    default_metadata = None
+    if modes or target:
+        # Resolve one lockfile that covers the later filtered metadata queries.
+        run([cargo, "fetch", *target_flags], cwd=client, env=env)
+    else:
+        # With one unfiltered graph, metadata also writes the fresh lockfile and downloads sources.
+        default_metadata = run(metadata_command, cwd=client, env=env).stdout
     lock = (client / "Cargo.lock").read_bytes()
     locked_packages = tomllib.loads(lock.decode())["package"]
     _verify_packages(
@@ -559,22 +564,20 @@ def _run_rust(
         flags = ["--no-default-features"] if mode else []
         if selection.features:
             flags.extend(("--features", ",".join(selection.features)))
-        metadata = json.loads(
-            run(
+        metadata_output = default_metadata
+        if metadata_output is None:
+            metadata_output = run(
                 [
-                    cargo,
-                    "metadata",
+                    *metadata_command,
                     "--locked",
                     "--offline",
-                    "--format-version",
-                    "1",
                     *(["--filter-platform", platform] if platform else []),
                     *flags,
                 ],
                 cwd=client,
                 env=env,
             ).stdout
-        )
+        metadata = json.loads(metadata_output)
         graph = ()
         if mode:
             try:

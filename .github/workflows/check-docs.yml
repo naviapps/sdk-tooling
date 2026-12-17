@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   docs:
-    name: Markdown format and links
+    name: ${{ inputs.format && 'Markdown format and links' || 'Markdown links' }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:

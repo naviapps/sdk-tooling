@@ -13,6 +13,8 @@ jobs:
   docs:
     if: github.event_name != 'workflow_dispatch'
     uses: ./.github/workflows/check-docs.yml
+    with:
+      format: false
   check:
     strategy:
       fail-fast: false
