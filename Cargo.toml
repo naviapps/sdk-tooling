@@ -5,6 +5,7 @@ members = [
   "crates/cargo-registry",
   "crates/macos-inspector",
   "crates/quality",
+  "crates/rust-runtime",
   "crates/windows-pe",
 ]
 resolver = "3"

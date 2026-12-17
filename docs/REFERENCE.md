@@ -605,6 +605,9 @@ Place its `version`, `git-commit-hash`, `COPYRIGHT`, `LICENSE-APACHE`,
 `LICENSE-MIT` and `COPYRIGHT-library.html` in the selected source directory.
 The library notice is in the archive's `rustc/share/doc/rust` directory.
 The catalog keeps the original bytes once in the pinned Tooling source and wheel.
+Rust producers can use `sdk-rust-runtime` to read the pinned originals and
+verify the installed library notice against the selected `rustc`. The returned
+compiler identity includes the reported sysroot for build path remapping.
 For a local snapshot, retain the three originals and `ThirdParty/Rust/provenance.json`.
 During packaging, the builder reads `COPYRIGHT-library.html` from the
 selected compiler's `share/doc/rust` directory and verifies its version, commit,
