@@ -147,6 +147,7 @@ def main(argv=None):
         clean,
         distribution,
         sdk_checks,
+        windows_rust_acceptance,
         xcframework_archive,
     )
 
@@ -196,6 +197,11 @@ def main(argv=None):
         help="Run declared Windows x64 acceptance or an SDK-owned fixture",
         usage="sdk-tooling windows {accept | SCRIPT [ARGS ...]}",
     )
+    command = commands.add_parser(
+        "windows-rust", help="Run declared Rust SDK acceptance on Windows x64"
+    )
+    command.add_argument("--desktop", action="store_true", help="Run the optional owned fixture")
+    command.set_defaults(handler=windows_rust_acceptance.accept_command)
     commands.add_parser("python", help="Run an SDK-owned Python fixture or -m module")
     args = parser.parse_args(argv)
     if handler := getattr(args, "handler", None):

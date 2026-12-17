@@ -11,6 +11,9 @@ from sdk_tooling import windows_rust_acceptance as driver
 COMMIT = "a" * 40
 FINGERPRINT = "b" * 64
 TARGET = "x86_64-pc-windows-msvc"
+CONTROLLER = "controller.exe"
+CHILD = "owned-window.exe"
+REPORT = b'{"status":"passed","steps":["geometry","lifecycle"]}'
 
 
 class WindowsRustAcceptanceTests(unittest.TestCase):
@@ -170,3 +173,132 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires its own directory"):
             acceptance.output("test-")
         self.assertEqual(list(outside.iterdir()), [])
+
+    def declare(self, *, report=False):
+        (self.root / "sdk-tooling.toml").write_text(
+            f"""
+            [checks.windows_rust]
+            name = "fixture-windows"
+            check = ["-p", "fixture"]
+            build = ["-p", "fixture", "--examples"]
+            controller = "debug/examples/{CONTROLLER}"
+            target = "debug/examples/{CHILD}"
+            """
+            + (
+                "desktop_report = true\n"
+                if report
+                else """
+                disable_incremental = true
+                input_packages = ["crates/fixture"]
+                acceptance = ["owned lifecycle"]
+                """
+            ),
+            encoding="utf-8",
+        )
+        for path in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "crates/fixture/Cargo.toml",
+        ):
+            file = self.root / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+        source = self.root / "crates/fixture/src/lib.rs"
+        source.parent.mkdir(exist_ok=True)
+        source.write_text("// owned fixture\n", encoding="utf-8")
+        return source
+
+    def simulate_fixture(self, *, before_run=None, after_run=None, report=REPORT):
+        commands = []
+
+        def run(command, *, cwd, env, check):
+            self.assertEqual(cwd, self.root)
+            self.assertTrue(check)
+            self.assertNotIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", env)
+            commands.append(command)
+            if command[:2] == ("cargo", "build"):
+                build = command[command.index("--target-dir") + 1] / TARGET / "debug/examples"
+                build.mkdir(parents=True)
+                header = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
+                for name in (CONTROLLER, CHILD):
+                    (build / name).write_bytes(header)
+                if before_run:
+                    before_run()
+            elif command[0] != "cargo":
+                controller, child, *evidence = command
+                self.assertEqual((controller.name, child.name), (CONTROLLER, CHILD))
+                if evidence and report is not None:
+                    (output,) = evidence
+                    output.mkdir()
+                    (output / "result.json").write_bytes(report)
+                if after_run:
+                    after_run(child)
+
+        self.enterContext(patch.object(driver.subprocess, "run", side_effect=run))
+        self.enterContext(patch("builtins.print"))
+        return commands
+
+    def test_manifest_runs_owned_lifecycle_and_records_rust_inputs(self):
+        source = self.declare()
+        commands = self.simulate_fixture()
+        with self.assertRaisesRegex(ValueError, "--desktop requires"):
+            driver.accept_manifest(self.root, self.environment, desktop=True)
+        receipt = driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(
+            [command[1] for command in commands[:4]], ["fetch", "clippy", "test", "build"]
+        )
+        self.assertEqual(commands[1][2:4], ("-p", "fixture"))
+        self.assertEqual(commands[3][2:5], ("-p", "fixture", "--examples"))
+        controller, target = commands[4]
+        self.assertFalse(controller.exists())
+        self.assertFalse(target.exists())
+        evidence = json.loads(receipt.read_bytes())
+        self.assertEqual(evidence["source"], COMMIT)
+        self.assertEqual(evidence["acceptance"], ["owned lifecycle"])
+        self.assertEqual(set(evidence["desktopExecutables"]), {CONTROLLER, CHILD})
+        self.assertEqual(
+            evidence["rustInputs"]["crates/fixture/src/lib.rs"],
+            driver.artifacts.file_sha256(source),
+        )
+
+    def test_manifest_skips_or_records_the_optional_desktop_report(self):
+        self.declare(report=True)
+        commands = self.simulate_fixture()
+        skipped = driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(len(commands), 4)
+        self.assertIsNone(json.loads(skipped.read_bytes())["desktopFixture"])
+        receipt = driver.accept_manifest(self.root, self.environment, desktop=True)
+        self.assertEqual(len(commands), 9)
+        self.assertEqual(receipt.name, "fixture-windows.json")
+        report = receipt.parent / "desktop" / "result.json"
+        self.assertEqual(commands[-1][-1], report.parent)
+        self.assertEqual(report.read_bytes(), REPORT)
+        self.assertEqual(
+            json.loads(receipt.read_bytes())["desktopFixture"],
+            {"result": json.loads(REPORT), "sha256": driver.artifacts.file_sha256(report)},
+        )
+
+    def test_manifest_rejects_a_failed_desktop_report(self):
+        self.declare(report=True)
+        self.simulate_fixture(report=b'{"status":"failed"}')
+        with self.assertRaisesRegex(ValueError, "Owned window acceptance did not pass"):
+            driver.accept_manifest(self.root, self.environment, desktop=True)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def test_manifest_rechecks_inputs_before_running_the_fixture(self):
+        source = self.declare()
+        commands = self.simulate_fixture(
+            before_run=lambda: source.write_text("// changed\n", encoding="utf-8")
+        )
+        with self.assertRaisesRegex(ValueError, "sources or tools changed"):
+            driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def test_manifest_rechecks_executables_after_running_the_fixture(self):
+        self.declare()
+        self.simulate_fixture(after_run=lambda child: child.write_bytes(b"replaced"))
+        with self.assertRaisesRegex(ValueError, "fixture executables changed"):
+            driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])

@@ -703,18 +703,33 @@ Custom x64 drivers can use `windows_delivery.locked_fetch_args` to select locked
 dependencies, `stage_verified_library` to stage the DLL and MSVC import library,
 and `export_native` to copy the verified inventory to an evidence directory.
 
-Rust-only Windows drivers can use `windows_rust_acceptance.RustAcceptance` for
-the native x64 environment, locked Cargo checks, source verification and receipt
-provenance. The driver selects its Cargo packages and owns the fixture commands,
-desktop restrictions and fixture evidence. `fetch`, `check`, `build` and `run`
-accept an explicit `cwd` for staged source checkouts. `build` accepts the
-driver's Cargo selection and profile and requires an explicit target directory.
-`verify_source` rechecks the original checkout or captured source and support
-inputs before publishing a receipt.
-Use `fixture_executable` to select an ordinary x64 PE executable from the build
-output and `FixtureInventory` to capture the executable hashes for the receipt.
-Call `verify_unchanged` on the inventory after fixture execution and before
-publishing the receipt.
+Run `sdk-tooling windows-rust` from a clean SDK checkout or an exact source
+capture on an owned Windows worker. The `[checks.windows_rust]` declaration in
+`sdk-tooling.toml` gives the receipt `name`, Cargo `check` and `build` argument
+arrays, and the `controller` and `target` executable paths relative to Cargo's
+x64 target directory. Both executables must be in the same directory. The gate
+fetches the locked graph, runs offline Clippy and tests, then builds the declared
+fixture in a fresh target directory and verifies both x64 executables.
+
+By default the gate runs the controller with the target executable as its
+argument. Set `desktop_report = true` when the owned desktop is optional. In that
+mode, pass `--desktop` on an owned graphical worker to run the controller with
+the target executable and an evidence directory. The controller writes
+`desktop/result.json` in the receipt directory. The gate requires
+`"status": "passed"` and records the result and its SHA-256. With the optional
+fixture skipped, the receipt records `desktopFixture` as null.
+
+Set `input_packages` to record the workspace lockfile, manifest and toolchain
+file, plus each selected package manifest and Rust files under its `src` and
+`tests` directories. `acceptance` records SDK-defined check descriptions.
+`disable_incremental = true` sets `CARGO_INCREMENTAL=0`. The gate rechecks source,
+support inputs and fixture hashes before publishing the named receipt.
+
+Custom Rust drivers that need a separate staged checkout can use
+`windows_rust_acceptance.RustAcceptance` directly. Its Cargo and fixture
+methods accept an explicit `cwd`. Use `fixture_executable` and
+`FixtureInventory` to validate and bind the built executables. Call
+`verify_source` and `FixtureInventory.verify_unchanged` before publishing.
 
 Run the [isolated CLI at the producer revision](../README.md#use-a-pinned-revision)
 declared in the SDK's `sdk-tooling.toml` on each build host.
