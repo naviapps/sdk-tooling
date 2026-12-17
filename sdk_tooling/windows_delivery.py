@@ -489,7 +489,7 @@ def _accept_product(
 
         built, native_receipt = build.path, build.receipt
 
-        def verify_build():
+        def verify_build(*, stage_images=()):
             destination, _ = windows._output(native, "x64", output_root)
             if destination != built:
                 raise ValueError("The Windows native build changed during acceptance")
@@ -505,6 +505,7 @@ def _accept_product(
                 receipt_tool=build.receipt_tool,
                 expected_receipt_sha256=build.receipt_sha256,
                 verified_contract=build.contract,
+                stage_images=stage_images,
             )
 
         output_dir = root / ".native-build"
@@ -512,12 +513,13 @@ def _accept_product(
             artifacts.build_lock(output_dir),
             temporary_workspace(output_dir, prefix="windows-x64-") as candidate,
         ):
-            verify_build()
+            dll = candidate / (native.library + ".dll")
+            import_library = dll.with_suffix(".dll.lib")
+            verify_build(stage_images=(dll, import_library))
             toolchain = {"backend": "msvc", "host": windows.MSVC_TARGETS[host], "target": TARGET}
             if native_receipt.get("toolchain") != toolchain:
                 raise ValueError("Windows x64 library differs from the selected host build")
 
-            dll, import_library = stage_verified_library(native, built, candidate, native_receipt)
             include_dir = candidate / "include"
             outputs = native_receipt["outputs"]
             staged = {path.name: outputs[path.name] for path in (dll, import_library)}

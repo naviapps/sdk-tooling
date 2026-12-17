@@ -12,6 +12,7 @@ from unittest.mock import ANY, DEFAULT, call, patch, sentinel
 
 from sdk_tooling import artifacts, windows, windows_delivery
 from sdk_tooling.registry_sources import RegistryArchiveIndex
+from tests.filesystem_fixtures import symlink_or_skip
 
 
 class WindowsDeliveryTests(unittest.TestCase):
@@ -433,6 +434,48 @@ class WindowsAcceptanceTests(unittest.TestCase):
             artifacts.hashes(artifacts.files(self.built), self.built),
         )
 
+    def test_reuses_the_staging_source_digests_for_initial_inventory(self):
+        sidecar = self.built / "fixture.pdb"
+        sidecar.write_bytes(b"owned sidecar")
+        self.native_receipt["outputs"][sidecar.name] = artifacts.file_sha256(sidecar)
+        artifacts.write_json(self.native_record, self.native_receipt)
+
+        with patch.object(artifacts, "file_sha256", wraps=artifacts.file_sha256) as digest:
+
+            def compile_c(*_args, **_options):
+                for path in (self.dll, self.imports, sidecar):
+                    self.assertEqual(digest.call_args_list.count(call(path)), 2, path.name)
+
+            self.compile_c.side_effect = compile_c
+            self.accept(workspace_checks=False)
+            for path in (self.dll, self.imports, sidecar):
+                self.assertEqual(digest.call_args_list.count(call(path)), 3, path.name)
+        self.compile_c.assert_called_once()
+
+    def test_rejects_a_link_to_accepted_dll_bytes_before_running_c(self):
+        other = self.root / self.dll.name
+        self.dll.rename(other)
+        symlink_or_skip(self, self.dll, other)
+
+        with self.assertRaisesRegex(ValueError, "ordinary Windows native file"):
+            self.accept(workspace_checks=False)
+        self.compile_c.assert_not_called()
+
+    def test_rejects_a_changed_copy_before_running_c(self):
+        copyfile = shutil.copyfile
+
+        def corrupt(source, target):
+            copyfile(source, target)
+            if source == self.dll:
+                target.write_bytes(b"x" * target.stat().st_size)
+
+        with (
+            patch.object(artifacts.shutil, "copyfile", side_effect=corrupt),
+            self.assertRaisesRegex(ValueError, "Native staging changed"),
+        ):
+            self.accept(workspace_checks=False)
+        self.compile_c.assert_not_called()
+
     def test_selected_products_keep_independent_builds_and_hosted_exports(self):
         def source_inputs():
             return self.native_receipt["inputs"]
@@ -485,19 +528,32 @@ class WindowsAcceptanceTests(unittest.TestCase):
                         **options,
                     ),
                 )
-                verification = call(
+                verification_args = (
                     self.native,
                     built,
                     "x64",
                     self.native_receipt,
-                    environment=self.env,
-                    source_inputs=source_inputs,
-                    archive_index=index,
-                    receipt_tool=sentinel.receipt_tool,
-                    expected_receipt_sha256=artifacts.file_sha256(self.native_record),
-                    verified_contract=self.native_contract,
                 )
-                self.assertEqual(self.verify_receipt.call_args_list, [verification, verification])
+                verification_options = {
+                    "environment": self.env,
+                    "source_inputs": source_inputs,
+                    "archive_index": index,
+                    "receipt_tool": sentinel.receipt_tool,
+                    "expected_receipt_sha256": artifacts.file_sha256(self.native_record),
+                    "verified_contract": self.native_contract,
+                }
+                candidate = self.compile_c.call_args.kwargs["cwd"]
+                self.assertEqual(
+                    self.verify_receipt.call_args_list,
+                    [
+                        call(
+                            *verification_args,
+                            **verification_options,
+                            stage_images=(candidate / self.dll.name, candidate / self.imports.name),
+                        ),
+                        call(*verification_args, **verification_options, stage_images=()),
+                    ],
+                )
                 exported = self.evidence / "sdk-windows" / product / windows_delivery.RID
                 self.assertEqual((exported / self.dll.name).read_bytes(), self.dll.read_bytes())
                 self.assertTrue((self.evidence / receipt_name).is_file())

@@ -20,6 +20,7 @@ from .artifacts import (
     files,
     hashes,
     publish,
+    stage_file,
     stage_native,
     write_json,
 )
@@ -302,9 +303,9 @@ def _verify_receipt(
     archive_index=None,
     registry_inputs=None,
     verified_contract=None,
+    stage_images=(),
 ):
     target = MSVC_TARGETS[architecture]
-    receipt_path = destination / "native-build.json"
     tools = tool_inputs()
     if (
         receipt.get("schema") != 2
@@ -328,11 +329,9 @@ def _verify_receipt(
             builder.library,
             receipt_tool=tool,
         )
-    outputs = hashes(files(destination), destination)
-    if outputs.pop(receipt_path.name, None) != expected_receipt_sha256:
-        raise ValueError("The Windows native receipt changed during verification")
-    if receipt.get("outputs") != outputs:
-        raise ValueError("Windows native artifact differs from its receipt")
+    _verify_output_hashes(
+        destination, receipt.get("outputs"), expected_receipt_sha256, stage_images
+    )
     if verified_contract is None:
         library = destination / (builder.library + ".dll")
         if inspect is not None:
@@ -366,6 +365,35 @@ def _verify_receipt(
             environment, targets=[target], **options
         ):
             raise ValueError("Windows native dependency source differs from its receipt")
+
+
+def _verify_output_hashes(destination, expected, expected_receipt_sha256, stage_images):
+    paths = files(destination)
+    staged = {path.name: path for path in stage_images}
+    sources = {
+        path.name: path for path in paths if path.parent == destination and path.name in staged
+    }
+    outputs = hashes(set(paths).difference(sources.values()), destination)
+    if outputs.pop("native-build.json", None) != expected_receipt_sha256:
+        raise ValueError("The Windows native receipt changed during verification")
+    if (
+        not isinstance(expected, dict)
+        or sources.keys() != staged.keys()
+        or outputs.keys() & staged.keys()
+    ):
+        raise ValueError("Windows native artifact differs from its receipt")
+
+    for name, source in sources.items():
+        digest = expected.get(name)
+        if not isinstance(digest, str):
+            raise ValueError("Windows native artifact differs from its receipt")
+        identity = _native_file_identity(source)
+        # Staging hashes both the completed copy and its original before installing it.
+        outputs[name] = stage_file(source, staged[name], expected_sha256=digest)
+        if _native_file_identity(source) != identity:
+            raise ValueError(f"Windows native file changed during staging: {name}")
+    if expected != outputs:
+        raise ValueError("Windows native artifact differs from its receipt")
 
 
 def _native_file_identity(path):
