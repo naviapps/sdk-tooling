@@ -1103,10 +1103,11 @@ class InstalledConsumersTests(unittest.TestCase):
         if capture_outputs() != record["outputs"]:
             raise ValueError("Native artifact differs from its receipt")
 
-    def c_product(self, root, c_receipt=C_RECEIPT):
+    def c_product(self, root, c_receipt=C_RECEIPT, *, minimum_macos="26.0"):
         product = SimpleNamespace(
             artifact=root / FRAMEWORK.parent.parent,
-            module=FRAMEWORK.stem,
+            framework_member=FRAMEWORK.relative_to(FRAMEWORK.parent.parent),
+            minimum_macos=minimum_macos,
             receipt=root / c_receipt,
             _verify_receipt=Mock(side_effect=self.verify_c_receipt),
             _input_snapshot=Mock(
@@ -1183,7 +1184,7 @@ class InstalledConsumersTests(unittest.TestCase):
         fixture = "fixtures/consumers/c/product.c"
         receipt = "Artifacts/CFixture.build.json"
         root = self.c_sdk(self.repository(), minimum_macos="27.1", c_receipt=receipt)
-        product, _ = self.c_product(root, receipt)
+        product, _ = self.c_product(root, receipt, minimum_macos="27.1")
         (root / "fixtures/consumers/c/main.c").rename(root / fixture)
         self.commit(root)
         report = self.work / "product.json"
@@ -1431,16 +1432,6 @@ class InstalledConsumersTests(unittest.TestCase):
         xcframework.symlink_to(external, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, "inside its declared SDK path"):
             self.stage_c(root, "redirected")
-
-    def test_c_receipt_requires_the_frameworks_minimum_macos(self):
-        root = self.c_sdk()
-        for name, version, error in (
-            ("invalid", "26.0 extra", "must declare a minimum macOS"),
-            ("different", "27.1", "different minimum macOS"),
-        ):
-            with self.subTest(version=version), self.assertRaisesRegex(ValueError, error):
-                self.receipt(root, minimum_macos=version)
-                self.stage_c(root, name)
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX framework symlinks")
     def test_c_keeps_relative_framework_links_but_rejects_escape(self):

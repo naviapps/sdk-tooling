@@ -1,8 +1,6 @@
 """Build and run a C client against a copied framework and its retained receipt."""
 
 import json
-import plistlib
-import re
 import shutil
 import stat
 from contextlib import contextmanager, nullcontext
@@ -57,28 +55,9 @@ def _c_file(root, name, suffix, *, directory="."):
     return resolved
 
 
-def _stage_c(root, work, framework, record):
-    configuration = record.get("configuration")
-    minimum_macos = configuration.get("minimumMacOS") if isinstance(configuration, dict) else None
-    if not isinstance(minimum_macos, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", minimum_macos):
-        raise ValueError("The native receipt must declare a minimum macOS version")
-    install = work / "install"
-    install.mkdir()
-    copied = install / framework.name
-    shutil.copytree(root / framework, copied, symlinks=True)
-    snapshot = FrameworkSnapshot(copied)
-    installed = snapshot.inventory(relative_to=install)
-    info = plistlib.loads((copied / "Resources/Info.plist").read_bytes())
-    if info.get("MinimumOSVersion") != minimum_macos:
-        raise ValueError(
-            "The copied framework and its receipt declare different minimum macOS versions"
-        )
-    return install, installed, minimum_macos, snapshot.placement()
-
-
 def _stage_generated_c(root, work, framework, receipt, inspector, receipt_session=None):
     for name, product in xcframeworks(root).items():
-        bundle = product.artifact / "macos-arm64_x86_64" / (product.module + ".framework")
+        bundle = product.artifact / product.framework_member
         if receipt != product.receipt or root / framework != bundle:
             continue
         with build_lock(root / ".native-build"):
@@ -92,6 +71,8 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
             artifact_parent = product.artifact.parent
             source = FrameworkSnapshot(product.artifact)
             placement = source.placement()
+            install = work / "install"
+            copied_framework = install / framework.name
             staged = None
 
             def require_unchanged_framework():
@@ -100,10 +81,13 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
 
             def capture_outputs():
                 nonlocal staged
-                staged = _stage_c(root, work, framework, record)
-                _, installed, _, _ = staged
+                install.mkdir()
+                shutil.copytree(bundle, copied_framework, symlinks=True)
+                snapshot = FrameworkSnapshot(copied_framework)
+                installed = snapshot.inventory(relative_to=install)
+                staged = installed, snapshot.placement()
                 # Verify the copied framework bytes and the rest of the producer inventory
-                # together, before the native probe loads the original library.
+                # together, before the native probe loads the copied library.
                 copied = {
                     (framework.parent / relative).as_posix(): digest
                     for relative, digest in installed.items()
@@ -124,6 +108,7 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
                 inspector=inspector,
                 receipt_session=receipt_session,
                 capture_outputs=capture_outputs,
+                copied_framework=copied_framework,
             )
             # Native inspection runs an ABI probe. Recheck producer inputs afterward.
             if (
@@ -131,7 +116,7 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
                 record.get("buildScriptInputDirectories"),
             ) != product._input_snapshot(receipt=record):
                 raise ValueError("The accepted native input bytes differ from their receipt")
-            install, installed, minimum_macos, installed_placement = staged
+            installed, installed_placement = staged
             notices = []
             third_party = root / "ThirdParty"
             if third_party.exists() or third_party.is_symlink():
@@ -146,7 +131,7 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
                 raise ValueError("An installed C payload symlink escapes its copied tree")
             installed.update(hashes(notices, install))
             require_unchanged_framework()
-            if _framework_placement(install / framework.name) != installed_placement:
+            if _framework_placement(copied_framework) != installed_placement:
                 raise ValueError("The installed C payload changed before compilation")
             if (
                 receipt.resolve(strict=True) != receipt
@@ -157,7 +142,7 @@ def _stage_generated_c(root, work, framework, receipt, inspector, receipt_sessio
             return (
                 install,
                 installed,
-                minimum_macos,
+                product.minimum_macos,
                 record["toolInputs"][MACHO_INSPECTOR.as_posix()],
                 record["toolInputs"][C_HEADER_SOURCE.as_posix()],
             )

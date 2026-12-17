@@ -999,9 +999,9 @@ triples and adds the execution mode after the fixture passes.
 #### Copied macOS C framework
 
 Prepare the SDK's declared XCFramework before running the macOS C gate. The gate
-verifies the selected product's generated receipt and declarations, then copies
-the framework and notices. It checks the copied framework against the verified
-receipt and compiles at the minimum macOS version recorded in both. The Rust
+verifies the selected product's generated receipt and declarations, then checks
+the copied framework's bytes, Mach-O slices, signature and ABI. It compiles at
+the minimum macOS version recorded in the framework and receipt. The Rust
 inspector resolves the Clang dependency trace, requires the copied header and
 rejects unavailable dependencies or paths within the producer checkout. The
 installed payload must stay intact through compilation and execution.

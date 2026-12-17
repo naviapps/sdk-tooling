@@ -312,22 +312,25 @@ class NativeInputsTests(unittest.TestCase):
         self.assertNotEqual(windows_inputs, self.builder.build_sources())
 
     def stage_installed_c(self, *, change_during_probe=None):
-        framework = (self.builder.artifact / "macos-arm64_x86_64/CFixture.framework").relative_to(
-            self.root
-        )
+        framework = (self.builder.artifact / self.builder.framework_member).relative_to(self.root)
+        inspect = self.framework_inspection()
         with (
             tempfile.TemporaryDirectory() as work,
             patch.object(c_framework, "prepare_generated") as generate,
-            patch.object(macos_framework, "verify_signature"),
-            patch.object(XcframeworkBuilder, "probe_abi", side_effect=change_during_probe),
+            patch.object(macos_framework, "verify_signature") as signature,
+            patch.object(XcframeworkBuilder, "probe_abi", side_effect=change_during_probe) as probe,
         ):
+            work = Path(work).resolve()
             c_framework._stage_generated_c(
-                self.root,
-                Path(work).resolve(),
-                framework,
-                self.builder.receipt,
-                self.framework_inspection(),
+                self.root, work, framework, self.builder.receipt, inspect
             )
+            copied = work / "install" / framework.name
+            inspect.inspect_c_header.assert_called_once()
+            self.assertEqual(inspect.inspect_c_header.call_args.args[0], copied / "CFixture")
+            signature.assert_called_once()
+            self.assertEqual(signature.call_args.args[0], copied)
+            probe.assert_called_once()
+            self.assertEqual(probe.call_args.args[0], copied / "CFixture")
         generate.assert_called_once_with(self.root, product="fixture", verify=True)
 
     def test_installed_c_accepts_the_same_manifest_inputs_as_the_producer(self):
@@ -387,6 +390,16 @@ class NativeInputsTests(unittest.TestCase):
                 change_during_probe=lambda *_a, **_kw: replacement.replace(outer)
             )
 
+    def test_installed_c_rejects_copy_edits_during_native_inspection(self):
+        self.builder = xcframework.xcframework(self.root)
+        self.accept([])
+
+        def change_copied_framework(library, *_args, **_kwargs):
+            (library.parent / "Resources/Info.plist").write_bytes(b"changed during the probe")
+
+        with self.assertRaisesRegex(ValueError, "installed C payload changed before compilation"):
+            self.stage_installed_c(change_during_probe=change_copied_framework)
+
     def test_installed_c_checks_copied_bytes_before_running_the_native_probe(self):
         self.builder = xcframework.xcframework(self.root)
         self.accept([])
@@ -406,6 +419,31 @@ class NativeInputsTests(unittest.TestCase):
         ):
             self.stage_installed_c(change_during_probe=probe)
         probe.assert_not_called()
+
+    def test_installed_c_checks_the_declared_minimum_macos(self):
+        self.builder = xcframework.xcframework(self.root)
+        accepted = self.accept([])
+        for version in ("26.0 extra", "27.1"):
+            with self.subTest(version=version):
+                record = accepted | {
+                    "configuration": self.builder.configuration | {"minimumMacOS": version}
+                }
+                self.builder.receipt.write_text(json.dumps(record))
+                with self.assertRaisesRegex(ValueError, "Native build contract changed"):
+                    self.stage_installed_c()
+
+        framework = self.builder.artifact / self.builder.framework_member
+        info = framework / "Resources/Info.plist"
+        metadata = plistlib.loads(info.read_bytes())
+        info.write_bytes(plistlib.dumps(metadata | {"MinimumOSVersion": "27.1"}))
+        accepted["outputs"] = macos_framework.framework_inventory(
+            self.builder.artifact, relative_to=self.root
+        )
+        self.builder.receipt.write_text(json.dumps(accepted))
+        with self.assertRaisesRegex(
+            ValueError, "Framework metadata differs from the SDK minimum OS"
+        ):
+            self.stage_installed_c()
 
     def test_framework_verifier_passes_the_receipted_native_contract_once(self):
         receipt = self.accept([])

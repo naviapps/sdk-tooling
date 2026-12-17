@@ -125,7 +125,7 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError(
                 "The XCFramework bundle identifier must use letters, digits, dots or hyphens"
             )
-        if not isinstance(minimum_macos, str) or not re.fullmatch(r"\d+\.\d+", minimum_macos):
+        if not isinstance(minimum_macos, str) or not re.fullmatch(r"[0-9]+\.[0-9]+", minimum_macos):
             raise ValueError("The minimum macOS version must have major.minor form")
         self.minimum_macos = minimum_macos
         self.artifact = self.root / "Artifacts" / (self.module + ".xcframework")
@@ -317,6 +317,10 @@ class XcframeworkBuilder(FfiProduct):
     def _install_name(self):
         return macos_framework.framework_install_name(self.module)
 
+    @property
+    def framework_member(self):
+        return Path("macos-arm64_x86_64") / (self.module + ".framework")
+
     def verify(self, env=None, *, inspector=None, receipt_session=None):
         receipt = json.loads(self.receipt.read_text())
         self._verify_receipt(
@@ -336,6 +340,7 @@ class XcframeworkBuilder(FfiProduct):
         receipt_tool=None,
         receipt_session=None,
         capture_outputs=None,
+        copied_framework=None,
         verified_abi=None,
     ):
         env = env or os.environ.copy()
@@ -376,10 +381,11 @@ class XcframeworkBuilder(FfiProduct):
             "x86_64",
         }:
             raise ValueError("Native ABI receipt differs from the public headers")
+        framework = (self.artifact / self.framework_member).resolve(strict=True)
         self._verify_framework(
-            self.artifact,
+            framework if copied_framework is None else copied_framework,
             receipt,
-            relative_to=self.root,
+            recorded_at=framework.relative_to(self.root),
             env=env,
             inspector=inspector,
             expected_abi=abi_version,
@@ -396,10 +402,10 @@ class XcframeworkBuilder(FfiProduct):
 
     def _verify_framework(
         self,
-        artifact,
+        framework,
         receipt,
         *,
-        relative_to,
+        recorded_at,
         env,
         inspector=None,
         expected_abi=None,
@@ -407,9 +413,8 @@ class XcframeworkBuilder(FfiProduct):
     ):
         if verified_abi is not None and verified_abi != expected_abi:
             raise ValueError("Native ABI receipt differs from the public headers")
-        framework = artifact / "macos-arm64_x86_64" / (self.module + ".framework")
         info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
-        if info["MinimumOSVersion"] != self.minimum_macos:
+        if info.get("MinimumOSVersion") != self.minimum_macos:
             raise ValueError("Framework metadata differs from the SDK minimum OS")
         if info.get("CFBundleIdentifier") != self.bundle_identifier:
             raise ValueError("Framework metadata differs from the SDK bundle identifier")
@@ -418,9 +423,9 @@ class XcframeworkBuilder(FfiProduct):
             return None
         library = framework / self.module
         binary = library.resolve(strict=True)
-        if not binary.is_relative_to(framework.resolve()):
+        if not binary.is_relative_to(framework):
             raise ValueError("Native framework library escapes its bundle")
-        digest = receipt["outputs"].get(binary.relative_to(relative_to).as_posix())
+        digest = receipt["outputs"].get((recorded_at / binary.relative_to(framework)).as_posix())
         if digest is None:
             raise ValueError("Native framework library is missing from its receipt")
         with self._inspection_session(inspector, env) as inspect:
@@ -601,8 +606,13 @@ class XcframeworkBuilder(FfiProduct):
                 inputs=source_inputs,
                 outputs=macos_framework.framework_inventory(output, relative_to=work),
             )
+            framework = output / self.framework_member
             symbols, version = self._verify_framework(
-                output, record, relative_to=work, env=env, inspector=inspector
+                framework,
+                record,
+                recorded_at=framework.relative_to(work),
+                env=env,
+                inspector=inspector,
             )
             record.update(exportedSymbols=symbols, abiVersion=version)
             receipt = stage / self.receipt.name
