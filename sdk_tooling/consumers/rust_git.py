@@ -538,9 +538,9 @@ def _run_rust(
                         mirror,
                         pin,
                         directory,
-                        git=lambda cwd, operation, *args: inspection_runner(cwd, os.environ)(
-                            operation, *args
-                        ),
+                        git=lambda cwd, operation, *args, **options: inspection_runner(
+                            cwd, os.environ
+                        )(operation, *args, **options),
                     )
                     print(f"Inherited Git notice {directory} matches {package} at {pin}.")
     target_flags = ["--target", target] if target else []

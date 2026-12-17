@@ -86,6 +86,13 @@ def verify_checkout(
     and ``extra_paths(repository)`` selects additional repository-relative file names.
     Extra paths are optional unless the caller requires them in the returned inventory.
     """
+    repository, files, _ = _verify_checkout(
+        crate, revision, git, extra_paths=extra_paths, omit=omit
+    )
+    return repository, files
+
+
+def _verify_checkout(crate, revision, git, *, extra_paths, omit=(), include_trees=False):
     if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("Git dependency requires a full immutable commit SHA")
     identity = git("Git checkout identity", "rev-parse", "--show-toplevel", "--verify", "HEAD")
@@ -111,7 +118,7 @@ def verify_checkout(
         "Git source tree",
         "--literal-pathspecs",
         "ls-tree",
-        "-rz",
+        "-rtz" if include_trees else "-rz",
         "--full-tree",
         revision,
         *(scope if crate != repository else ()),
@@ -125,6 +132,8 @@ def verify_checkout(
             not relative.is_relative_to(prefix)
             or omit.intersection(relative.relative_to(prefix).parts)
         ):
+            continue
+        if include_trees and kind == b"tree":
             continue
         if kind != b"blob" or mode not in {b"100644", b"100755"}:
             raise ValueError("Selected Git source contains unsupported links or submodules")
@@ -140,7 +149,32 @@ def verify_checkout(
         for path in extras.difference(verified)
     ):
         raise ValueError("Git source includes uncommitted build inputs")
-    return repository, {path.as_posix(): data for path, data in verified.items()}
+    return repository, {path.as_posix(): data for path, data in verified.items()}, tree
+
+
+def _notice_entries(tree, directory):
+    prefix = directory + b"/"
+    entries = []
+    for entry in tree.split(b"\0"):
+        metadata, _, name = entry.partition(b"\t")
+        if name == directory or name.startswith(prefix):
+            entries.append((name, metadata))
+    return entries
+
+
+def _match_notice_batch(output, blobs):
+    output = memoryview(output)
+    for oid, data in blobs:
+        header = b"%s blob %d\n" % (oid, len(data))
+        end = len(header) + len(data)
+        if (
+            output[: len(header)] != header
+            or output[len(header) : end] != data
+            or (output[end : end + 1] != b"\n")
+        ):
+            return False
+        output = output[end + 1 :]
+    return not output
 
 
 def verify_inherited_notice_tree(root, revision, upstream, upstream_revision, directory, *, git):
@@ -149,35 +183,48 @@ def verify_inherited_notice_tree(root, revision, upstream, upstream_revision, di
     notice = root / relative
     if not notice.is_dir():
         raise ValueError("The inherited Git notice directory is missing")
-    _, files = verify_checkout(notice, revision, partial(git, notice), extra_paths=lambda _: ())
+    repository, files, tree = _verify_checkout(
+        notice, revision, partial(git, notice), extra_paths=lambda _: (), include_trees=True
+    )
+    if repository != root.resolve(strict=True):
+        raise ValueError("The inherited Git notice directory must belong to the producer checkout")
     if not files.get((relative / "LICENSE").as_posix()):
         raise ValueError("The inherited Git notice directory requires a nonempty LICENSE")
 
-    def tree(repository, commit):
-        return git(
-            repository,
-            "Git inherited notice tree",
-            "--literal-pathspecs",
-            "ls-tree",
-            "-z",
-            "--full-tree",
-            commit,
-            "--",
-            directory,
-        )
-
-    if tree(root, revision) != tree(upstream, upstream_revision) or any(
-        data
-        != git(
-            upstream,
-            "Git inherited notice bytes",
-            "cat-file",
-            "blob",
-            f"{upstream_revision}:{name}",
-        )
-        for name, data in files.items()
-    ):
-        raise ValueError("The inherited Git notice tree differs from the pinned dependency")
+    upstream_tree = git(
+        upstream,
+        "Git inherited notice tree",
+        "--literal-pathspecs",
+        "ls-tree",
+        "-rtz",
+        "--full-tree",
+        upstream_revision,
+        "--",
+        directory,
+    )
+    directory_bytes = directory.encode()
+    # Recursive ls-tree also reports ancestors. Their unrelated files are outside the notice.
+    entries = _notice_entries(tree, directory_bytes)
+    mismatch = "The inherited Git notice tree differs from the pinned dependency"
+    if entries != _notice_entries(upstream_tree, directory_bytes):
+        raise ValueError(mismatch)
+    metadata = dict(entries)
+    blobs = []
+    for name, data in files.items():
+        oid = metadata[name.encode()].split()[2]
+        if not re.fullmatch(rb"[a-f0-9]{40}", oid):
+            raise ValueError(mismatch)
+        blobs.append((oid, data))
+    # Send object IDs so filenames never need to be escaped in the batch protocol.
+    output = git(
+        upstream,
+        "Git inherited notice bytes",
+        "cat-file",
+        "--batch",
+        input_bytes=b"".join(oid + b"\n" for oid, _ in blobs),
+    )
+    if not _match_notice_batch(output, blobs):
+        raise ValueError(mismatch)
 
 
 def git_notice_files(

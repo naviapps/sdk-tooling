@@ -1,8 +1,10 @@
 """Verify the standalone Cargo source helper with a real local checkout."""
 
 import os
+import shutil
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 from sdk_tooling.git_sources import (
@@ -141,8 +143,11 @@ class InheritedNoticeTests(unittest.TestCase):
         fixture_git(repository, "commit", "--quiet", "-m", "Fixture")
 
     def verify(self, *, upstream=None):
-        def git(cwd, operation, *arguments):
-            return inspection_runner(cwd, os.environ)(operation, *arguments)
+        commands = []
+
+        def git(cwd, operation, *arguments, **options):
+            commands.append((cwd, arguments))
+            return inspection_runner(cwd, os.environ)(operation, *arguments, **options)
 
         verify_inherited_notice_tree(
             self.producer,
@@ -152,6 +157,7 @@ class InheritedNoticeTests(unittest.TestCase):
             self.directory,
             git=git,
         )
+        return commands
 
     def test_matching_notice_tree_uses_the_pinned_bare_source_revision(self):
         (self.upstream / self.directory / "nested/NOTICE").write_bytes(b"Later attribution\n")
@@ -169,6 +175,45 @@ class InheritedNoticeTests(unittest.TestCase):
             str(mirror),
         )
         self.verify(upstream=mirror)
+
+    def test_batches_binary_notice_bytes_and_ignores_unrelated_siblings(self):
+        for repository in (self.producer, self.upstream):
+            (repository / self.directory / "nested/著作 権#.txt").write_bytes(b"notice\0\xff\r\n")
+            self.commit(repository)
+        (self.upstream / "ThirdParty/OtherLicense").write_bytes(b"Unrelated notice\n")
+        self.commit(self.upstream)
+        self.upstream_revision = fixture_git(self.upstream, "rev-parse", "HEAD")
+
+        commands = self.verify()
+
+        trees = [cwd for cwd, args in commands if "ls-tree" in args]
+        self.assertEqual(trees, [self.producer / self.directory, self.upstream])
+        self.assertEqual(
+            [(cwd, args) for cwd, args in commands if args[0] == "cat-file"],
+            [(self.upstream, ("cat-file", "--batch"))],
+        )
+
+    def test_rejects_upstream_blob_bytes_even_when_the_tree_matches(self):
+        relative = f"{self.directory}/nested/NOTICE"
+        oid = fixture_git(self.upstream, "rev-parse", f"{self.upstream_revision}:{relative}")
+        loose = self.upstream / ".git/objects" / oid[:2] / oid[2:]
+        original = (self.upstream / relative).read_bytes()
+        changed = b"X" + original[1:]
+        loose.chmod(0o600)
+        loose.write_bytes(zlib.compress(b"blob %d\0" % len(changed) + changed))
+
+        with self.assertRaisesRegex(ValueError, "notice tree differs"):
+            self.verify()
+
+    def test_rejects_notice_directory_owned_by_a_nested_checkout(self):
+        notice = self.producer / self.directory
+        shutil.rmtree(notice)
+        fixture_git(
+            self.root, "clone", "--quiet", "--no-local", "--", str(self.producer), str(notice)
+        )
+
+        with self.assertRaisesRegex(ValueError, "must belong to the producer checkout"):
+            self.verify()
 
     def test_matching_notice_tree_requires_a_nonempty_license(self):
         for license_bytes in (None, b""):

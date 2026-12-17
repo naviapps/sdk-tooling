@@ -44,10 +44,11 @@ def locked_package(records, package):
     return record
 
 
-def offline_command(arguments, root, env, *, operation):
+def offline_command(arguments, root, env, *, operation, input_bytes=None):
+    options = {"input": input_bytes} if input_bytes is not None else {}
     try:
         return subprocess.check_output(
-            arguments, cwd=root, env=env, stderr=subprocess.PIPE, timeout=120
+            arguments, cwd=root, env=env, stderr=subprocess.PIPE, timeout=120, **options
         )
     except subprocess.TimeoutExpired:
         failure = "timed out"
@@ -76,9 +77,13 @@ def inspection_runner(crate, env):
         GIT_TERMINAL_PROMPT="0",
     )
 
-    def git(operation, *arguments):
+    def git(operation, *arguments, **options):
         return offline_command(
-            ["git", *_GIT_INSPECTION_OPTIONS, *arguments], crate, environment, operation=operation
+            ["git", *_GIT_INSPECTION_OPTIONS, *arguments],
+            crate,
+            environment,
+            operation=operation,
+            **options,
         )
 
     return git
