@@ -31,6 +31,10 @@ publish = false
 """
 
 
+class _NormalGraphError(ValueError):
+    """The verifier admitted the package identities and rejected the normal graph."""
+
+
 @dataclass(frozen=True)
 class ConsumerMode:
     features: tuple[str, ...]
@@ -247,12 +251,15 @@ def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verifi
             result = tool.run(operation, input_bytes="\0".join(fields).encode("utf-8"))
         except (OSError, subprocess.TimeoutExpired):
             raise ValueError("Cannot run the installed-consumer identity verifier") from None
-        # The verifier reserves exit code 2 for its validated policy diagnostics.
-        if result.returncode == 2 and result.stderr and not result.stdout:
-            raise ValueError(
+        if result.stderr and not result.stdout:
+            diagnostic = (
                 result.stderr.decode("utf-8", errors="replace").strip()
                 or "Cargo package evidence verification failed"
             )
+            if result.returncode == 2:
+                raise ValueError(diagnostic)
+            if result.returncode == 3 and operation.endswith(" mode"):
+                raise _NormalGraphError(diagnostic)
         if (
             result.returncode
             or result.stderr
@@ -298,15 +305,15 @@ def _verify_packages(
     optional=(),
     registry=None,
     binary_root=None,
+    graph=(),
 ):
-    records = [
-        (*record, "")
-        for record in _dependency_records(
-            packages, expected, dependencies=dependencies, optional=optional, registry=registry
-        )
-    ]
+    evidence = list(map(str, roots))
+    for record in _dependency_records(
+        packages, expected, dependencies=dependencies, optional=optional, registry=registry
+    ):
+        evidence.extend((*record, ""))
     for entry in entries:
-        records.append(
+        evidence.extend(
             (
                 "package",
                 entry["name"],
@@ -315,27 +322,40 @@ def _verify_packages(
                 entry["manifest_path"] if roots else "",
             )
         )
-        if binary_root and entry.get("id") == binary_root:
-            records.append(("fixture", entry.get("default_run") or "", "", "", ""))
-            records.extend(
-                ("bin", target["name"], "", "", "")
-                for target in entry.get("targets", ())
-                if "bin" in target["kind"]
+        if graph:
+            package_id = entry.get("id")
+            evidence.append(
+                package_id if isinstance(package_id, str) and "\0" not in package_id else ""
             )
-    evidence = [*map(str, roots), *(field for row in records for field in row)]
-    if binary_root is None:
-        verifier("Cargo metadata" if roots else "Cargo.lock", evidence)
-        return None
-    selection = verifier("Windows Cargo metadata", evidence, selects=True)
+        if binary_root and entry.get("id") == binary_root:
+            evidence.extend(("fixture", entry.get("default_run") or "", "", "", ""))
+            for target in entry.get("targets", ()):
+                if "bin" in target["kind"]:
+                    evidence.extend(("bin", target["name"], "", "", ""))
+    operation = "Cargo metadata" if roots else "Cargo.lock"
+    if binary_root is not None:
+        operation = f"Windows {operation}"
+    if graph:
+        operation += " mode"
+        evidence.extend(graph)
+    if binary_root is None and not graph:
+        verifier(operation, evidence)
+        return None, None
+    selection = verifier(operation, evidence, selects=True)
     if not selection.startswith("="):
         raise ValueError("Unexpected response from the installed-consumer identity verifier")
-    return selection[1:]
+    if not graph:
+        return selection[1:], None
+    dependencies, separator, binary = selection[1:].partition("\n\n")
+    if not separator:
+        raise ValueError("Unexpected response from the installed-consumer identity verifier")
+    return binary, dependencies.splitlines()
 
 
-def _verify_normal_graph(verifier, metadata, public, mode):
-    resolve = metadata["resolve"]
-    records = [("package", entry["id"], entry["name"], "") for entry in metadata["packages"]]
-    for node in resolve["nodes"]:
+def _normal_graph_fields(metadata, public, mode):
+    resolve = metadata.get("resolve") or {}
+    records = []
+    for node in resolve.get("nodes", ()):
         records.append(("node", node["id"], "", ""))
         records.extend(("feature", node["id"], feature, "") for feature in node["features"])
         records.extend(
@@ -358,11 +378,7 @@ def _verify_normal_graph(verifier, metadata, public, mode):
         ("exclude-package-affixes", prefix, suffix, "")
         for prefix, suffix in mode.excluded_package_affixes
     )
-    fields = [resolve["root"], *(value for row in records for value in row)]
-    selection = verifier("verify-normal-graph", fields, selects=True)
-    if not selection.startswith("="):
-        raise ValueError("Unexpected response from the installed-consumer identity verifier")
-    return selection[1:].splitlines()
+    return ["normal-graph", resolve.get("root") or "", *(value for row in records for value in row)]
 
 
 def _run_windows_rust_client(
@@ -566,37 +582,46 @@ def _run_rust(
                 env=env,
             ).stdout
         )
-        package_id = ((metadata.get("resolve") or {}).get("root") or "") if target else None
-        binary = _verify_packages(
-            verifier,
-            metadata["packages"],
-            packages,
-            expected,
-            roots=(client, cargo_home),
-            dependencies=extra_identities,
-            optional=set(packages) - set(selection.packages),
-            registry=registry_dependencies,
-            binary_root=package_id,
-        )
+        graph = ()
         if mode:
-            normal_dependencies = None
             try:
-                normal_dependencies = _verify_normal_graph(verifier, metadata, packages, selection)
-            finally:
-                resolved(
-                    tree,
-                    expected,
-                    lock,
-                    metadata,
-                    mode=mode,
-                    normal_dependencies=normal_dependencies,
-                    **host_evidence,
-                )
-            files_for_mode = owned / mode
+                graph = _normal_graph_fields(metadata, packages, selection)
+                if any(not isinstance(field, str) or "\0" in field for field in graph):
+                    raise ValueError("Invalid Cargo normal graph record")
+            except (AttributeError, KeyError, TypeError, ValueError):
+                # The verifier can still admit identities before rejecting the graph.
+                graph = ("normal-graph", "", "invalid", "", "", "")
+        package_id = None
+        if target:
+            package_id = graph[1] if graph else ((metadata.get("resolve") or {}).get("root") or "")
+        try:
+            binary, normal_dependencies = _verify_packages(
+                verifier,
+                metadata["packages"],
+                packages,
+                expected,
+                roots=(client, cargo_home),
+                dependencies=extra_identities,
+                optional=set(packages) - set(selection.packages),
+                registry=registry_dependencies,
+                binary_root=package_id,
+                graph=graph,
+            )
+        except _NormalGraphError:
+            resolved(tree, expected, lock, metadata, mode=mode, **host_evidence)
+            raise
+        resolved(
+            tree,
+            expected,
+            lock,
+            metadata,
+            mode=mode,
+            normal_dependencies=normal_dependencies,
+            **host_evidence,
+        )
+        files_for_mode = owned / mode if mode else owned
+        if mode:
             files_for_mode.mkdir()
-        else:
-            resolved(tree, expected, lock, metadata, **host_evidence)
-            files_for_mode = owned
         locked = ["--locked", "--offline", *target_flags, *flags]
         if windows_architecture:
             # Keep admitted metadata even when no fixture binary can be selected.

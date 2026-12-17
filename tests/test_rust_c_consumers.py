@@ -778,7 +778,9 @@ class InstalledConsumersTests(unittest.TestCase):
         }
         report = self.work / "features.json"
         actions, caches = [], set()
-        enable_raster_in_geometry = False
+        geometry_issue = None
+        verifier = Mock(wraps=type(self).verifier)
+        self.prepare_verifier.return_value = verifier
         original = rust_git._run_rust
 
         def edge(name, kind=None):
@@ -822,7 +824,7 @@ class InstalledConsumersTests(unittest.TestCase):
                     return SimpleNamespace(stdout=mode + " passed\n")
                 self.assertIn("--filter-platform", command)
                 active = modes[mode].packages
-                raster = mode == "raster" or (mode == "geometry" and enable_raster_in_geometry)
+                raster = mode == "raster" or (mode == "geometry" and geometry_issue is not None)
                 entries = [
                     {"id": "client", "name": "client", "manifest_path": str(cwd / "Cargo.toml")}
                 ]
@@ -831,11 +833,14 @@ class InstalledConsumersTests(unittest.TestCase):
                     manifest = cache / name / "Cargo.toml"
                     manifest.parent.mkdir(exist_ok=True)
                     manifest.touch()
+                    source = identity if name in packages else rust_git.PUBLIC_REGISTRY
+                    if mode == "geometry" and geometry_issue == "identity" and name == "rendering":
+                        source = "wrong-source"
                     entries.append(
                         {
                             "id": name,
                             "name": name,
-                            "source": identity if name in packages else rust_git.PUBLIC_REGISTRY,
+                            "source": source,
                             "manifest_path": str(manifest),
                         }
                     )
@@ -849,6 +854,8 @@ class InstalledConsumersTests(unittest.TestCase):
                             else [],
                         }
                     )
+                if mode == "geometry" and geometry_issue == "malformed-graph":
+                    del nodes[0]["features"]
                 return SimpleNamespace(
                     stdout=json.dumps(
                         {"packages": entries, "resolve": {"root": "client", "nodes": nodes}}
@@ -859,17 +866,24 @@ class InstalledConsumersTests(unittest.TestCase):
         def rust(*args, **kwargs):
             return original(*args, runner=fake_cargo, **kwargs)
 
-        with (
-            patch.object(rust_git, "_run_rust", side_effect=rust),
-            patch.object(shutil, "which", return_value="prepared-cargo"),
-        ):
-            rust_c.check_installed(
-                root=root,
-                git_url=GIT_URL,
-                rust_packages=packages,
-                rust_modes=modes,
-                argv=["--evidence", str(report)],
-            )
+        def check():
+            with (
+                patch.object(rust_git, "_run_rust", side_effect=rust),
+                patch.object(shutil, "which", return_value="prepared-cargo"),
+            ):
+                rust_c.check_installed(
+                    root=root,
+                    git_url=GIT_URL,
+                    rust_packages=packages,
+                    rust_modes=modes,
+                    argv=["--evidence", str(report)],
+                )
+
+        check()
+        self.assertEqual(
+            [call.args[0] for call in verifier.call_args_list],
+            ["fixture-dependencies", "Cargo.lock", *(["Cargo metadata mode"] * len(modes))],
+        )
         self.assertEqual(actions.count("fetch"), 1)
         self.assertEqual(len(caches), 1)
         self.assertTrue(not any(cache.exists() for cache in caches))
@@ -886,34 +900,32 @@ class InstalledConsumersTests(unittest.TestCase):
             self.assertEqual(result["checks"], {"normalDependencies": normal})
             self.assertEqual(result["runtimeOutput"], mode + " passed\n")
 
-        report = self.work / "rejected-feature.json"
-        actions.clear()
-
-        enable_raster_in_geometry = True
-        with (
-            patch.object(rust_git, "_run_rust", side_effect=rust),
-            patch.object(shutil, "which", return_value="prepared-cargo"),
-            self.assertRaisesRegex(ValueError, "raster"),
+        for geometry_issue, diagnostic, admitted in (
+            ("feature", "raster", True),
+            ("malformed-graph", "Invalid Cargo normal graph record", True),
+            ("identity", "must retain the exact public SDK Git identities", False),
         ):
-            rust_c.check_installed(
-                root=root,
-                git_url=GIT_URL,
-                rust_packages=packages,
-                rust_modes=modes,
-                argv=["--evidence", str(report)],
+            report = self.work / f"rejected-{geometry_issue}.json"
+            actions.clear()
+            with self.subTest(issue=geometry_issue), self.assertRaisesRegex(ValueError, diagnostic):
+                check()
+            self.assertEqual(actions.count("run"), 1)
+            self.assertEqual(
+                report.with_suffix(".geometry.cargo-metadata.json").is_file(), admitted
             )
-        self.assertEqual(actions.count("run"), 1)
-        self.assertTrue(report.with_suffix(".geometry.cargo-metadata.json").is_file())
-        self.assertFalse(report.with_suffix(".raster.cargo-metadata.json").exists())
-        failure = json.loads(report.read_text(encoding="utf-8"))
-        self.assertEqual(failure["state"], "failed")
-        self.assertEqual(failure["rust"]["modes"]["recognition"]["state"], "passed")
-        self.assertEqual(
-            failure["rust"]["modes"]["recognition"]["runtimeOutput"], "recognition passed\n"
-        )
-        self.assertEqual(failure["rust"]["modes"]["geometry"]["state"], "resolved")
-        self.assertNotIn("runtimeOutput", failure["rust"]["modes"]["geometry"])
-        self.assertNotIn("raster", failure["rust"]["modes"])
+            self.assertFalse(report.with_suffix(".raster.cargo-metadata.json").exists())
+            failure = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(failure["state"], "failed")
+            mode_evidence = failure["rust"]["modes"]
+            self.assertEqual(mode_evidence["recognition"]["state"], "passed")
+            self.assertEqual(mode_evidence["recognition"]["runtimeOutput"], "recognition passed\n")
+            self.assertNotIn("raster", mode_evidence)
+            if admitted:
+                self.assertEqual(mode_evidence["geometry"]["state"], "resolved")
+                self.assertNotIn("checks", mode_evidence["geometry"])
+                self.assertNotIn("runtimeOutput", mode_evidence["geometry"])
+            else:
+                self.assertNotIn("geometry", mode_evidence)
 
     def test_rust_uses_fresh_cache_and_keeps_own_resolution_when_run_fails(self):
         root = self.repository()

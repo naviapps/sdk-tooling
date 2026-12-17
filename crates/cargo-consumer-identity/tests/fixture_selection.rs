@@ -23,7 +23,15 @@ fn select(operation: &str, fields: &[&str]) -> Output {
 }
 
 fn rejected(output: Output, diagnostic: &str) {
-    assert_eq!(output.status.code(), Some(2));
+    failed(output, 2, diagnostic);
+}
+
+fn rejected_graph(output: Output, diagnostic: &str) {
+    failed(output, 3, diagnostic);
+}
+
+fn failed(output: Output, status: i32, diagnostic: &str) {
+    assert_eq!(output.status.code(), Some(status));
     assert!(output.stdout.is_empty());
     assert_eq!(output.stderr, format!("{diagnostic}\n").as_bytes());
 }
@@ -32,6 +40,7 @@ fn cargo_metadata(operation: &str, source: &str, extra_records: &[[&str; 5]]) ->
     let root = env!("CARGO_MANIFEST_DIR");
     let manifest = Path::new(root).join("Cargo.toml");
     let mut fields = vec![root, root];
+    let mode = operation.ends_with(" mode");
     fields.extend(["git", "sdk", PINNED_SOURCE, "", ""]);
     fields.extend([
         "package",
@@ -40,8 +49,17 @@ fn cargo_metadata(operation: &str, source: &str, extra_records: &[[&str; 5]]) ->
         "1.0.0",
         manifest.to_str().unwrap(),
     ]);
+    if mode {
+        fields.push("sdk");
+    }
     fields.extend(["package", "client", "", "1.0.0", manifest.to_str().unwrap()]);
+    if mode {
+        fields.push("client");
+    }
     fields.extend(extra_records.iter().flatten().copied());
+    if mode {
+        fields.extend(["normal-graph", "client", "node", "client", "", ""]);
+    }
     select(operation, &fields)
 }
 
@@ -50,6 +68,11 @@ fn verified_windows_cargo_metadata_names_a_default_or_one_binary() {
     for (default, binaries, selection) in [
         (Some(""), ["fixture"].as_slice(), "=fixture"),
         (Some("fixture"), &["other", "fixture"], "=fixture"),
+        (
+            Some("line\nbreak"),
+            &["other", "line\nbreak"],
+            "=line\nbreak",
+        ),
         (Some(""), &[], "="),
         (Some(""), &[""], "="),
         (Some(""), &["a", "b"], "="),
@@ -61,10 +84,18 @@ fn verified_windows_cargo_metadata_names_a_default_or_one_binary() {
             records.push(["fixture", default, "", "", ""]);
         }
         records.extend(binaries.iter().map(|&name| ["bin", name, "", "", ""]));
-        let output = cargo_metadata("Windows Cargo metadata", PINNED_SOURCE, &records);
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(output.stdout, selection.as_bytes());
-        assert!(output.stderr.is_empty());
+        for (operation, expected) in [
+            ("Windows Cargo metadata", selection.to_owned()),
+            (
+                "Windows Cargo metadata mode",
+                format!("=\n\n{}", &selection[1..]),
+            ),
+        ] {
+            normal_names(
+                cargo_metadata(operation, PINNED_SOURCE, &records),
+                &expected,
+            );
+        }
     }
 }
 
@@ -139,12 +170,14 @@ fn corrupt_utf8_cannot_select_a_different_artifact_path() {
 }
 
 fn normal_graph(packages: &[(&str, &str)], records: &[[&str; 4]]) -> Output {
-    let mut fields = vec!["client"];
-    for (id, name) in [("client", "outside-client"), ("recognition", "recognition")]
-        .into_iter()
-        .chain(packages.iter().copied())
-    {
-        fields.extend(["package", id, name, "", "node", id, "", ""]);
+    let packages = [
+        &[("client", "outside-client"), ("recognition", "recognition")],
+        packages,
+    ]
+    .concat();
+    let mut graph = vec!["client"];
+    for (id, _) in &packages {
+        graph.extend(["node", id, "", ""]);
     }
     for record in [
         ["edge", "client", "recognition", ""],
@@ -152,10 +185,22 @@ fn normal_graph(packages: &[(&str, &str)], records: &[[&str; 4]]) -> Output {
         ["public-package", "rendering", "", ""],
         ["require-package", "recognition", "", ""],
     ] {
-        fields.extend(record);
+        graph.extend(record);
     }
-    fields.extend(records.iter().flatten().copied());
-    select("verify-normal-graph", &fields)
+    graph.extend(records.iter().flatten().copied());
+    metadata_mode(&packages, &graph)
+}
+
+fn metadata_mode(packages: &[(&str, &str)], graph: &[&str]) -> Output {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let manifest = Path::new(root).join("Cargo.toml");
+    let mut fields = vec![root, root];
+    for &(id, name) in packages {
+        fields.extend(["package", name, "", "1.0.0", manifest.to_str().unwrap(), id]);
+    }
+    fields.push("normal-graph");
+    fields.extend(graph);
+    select("Cargo metadata mode", &fields)
 }
 
 fn normal_names(output: Output, expected: &str) {
@@ -188,36 +233,26 @@ fn normal_dependencies_follow_ids_and_skip_dev_build_and_disconnected_nodes() {
                 ["exclude-package", "inactive", "", ""],
             ],
         ),
-        "=leaf\nleaf\nrecognition",
+        "=leaf\nleaf\nrecognition\n\n",
     );
     normal_names(
-        select(
-            "verify-normal-graph",
-            &[
-                "client",
-                "package",
-                "client",
-                "outside-client",
-                "",
-                "node",
-                "client",
-                "",
-                "",
-            ],
+        metadata_mode(
+            &[("client", "outside-client")],
+            &["client", "node", "client", "", ""],
         ),
-        "=",
+        "=\n\n",
     );
 }
 
 #[test]
 fn normal_dependencies_require_declared_public_packages_with_no_duplicates() {
     let diagnostic = "The selected normal graph differs from the declared public SDK packages";
-    rejected(
+    rejected_graph(
         normal_graph(&[], &[["require-package", "rendering", "", ""]]),
         diagnostic,
     );
     for unexpected in ["recognition", "rendering"] {
-        rejected(
+        rejected_graph(
             normal_graph(
                 &[("unexpected", unexpected)],
                 &[["edge", "recognition", "unexpected", ""]],
@@ -247,25 +282,25 @@ fn normal_dependencies_enforce_raster_features_and_packages_independently() {
     };
     normal_names(
         check(&[exclude_raster, exclude_skia]),
-        "=recognition\nrendering",
+        "=recognition\nrendering\n\n",
     );
     normal_names(
         check(&[enable_raster, enable_skia, require_raster, require_skia]),
-        "=recognition\nrendering\ntiny-skia",
+        "=recognition\nrendering\ntiny-skia\n\n",
     );
-    rejected(
+    rejected_graph(
         check(&[enable_skia, require_raster, require_skia]),
         "The selected normal graph is missing required Cargo feature \"rendering\"/\"raster\"",
     );
-    rejected(
+    rejected_graph(
         check(&[enable_raster, require_raster, require_skia]),
         "The selected normal graph is missing required Cargo package \"tiny-skia\"",
     );
-    rejected(
+    rejected_graph(
         check(&[enable_raster, exclude_raster, exclude_skia]),
         "The selected normal graph contains excluded Cargo feature \"rendering\"/\"raster\"",
     );
-    rejected(
+    rejected_graph(
         check(&[enable_skia, exclude_raster, exclude_skia]),
         "The selected normal graph contains excluded Cargo package \"tiny-skia\"",
     );
@@ -283,10 +318,10 @@ fn normal_dependency_affixes_match_a_prefix_and_suffix_together() {
             ],
         )
     };
-    normal_names(check("gesture-utils"), "=gesture-utils\nrecognition");
-    normal_names(check("other-ffi"), "=other-ffi\nrecognition");
+    normal_names(check("gesture-utils"), "=gesture-utils\nrecognition\n\n");
+    normal_names(check("other-ffi"), "=other-ffi\nrecognition\n\n");
     for name in ["gesture-client-ffi", "gesture-client-windows"] {
-        rejected(
+        rejected_graph(
             check(name),
             &format!("The selected normal graph contains excluded Cargo package {name:?}"),
         );
@@ -295,15 +330,15 @@ fn normal_dependency_affixes_match_a_prefix_and_suffix_together() {
 
 #[test]
 fn malformed_normal_dependency_evidence_fails_without_a_result() {
-    rejected(
-        select("verify-normal-graph", &["client", "node", "client", ""]),
+    rejected_graph(
+        metadata_mode(&[], &["client", "node", "client", ""]),
         "Incomplete Cargo normal graph record",
     );
-    rejected(
-        select("verify-normal-graph", &["unknown"]),
+    rejected_graph(
+        metadata_mode(&[], &["unknown"]),
         "The Cargo normal graph must identify the client and every resolved package",
     );
-    rejected(
+    rejected_graph(
         normal_graph(&[], &[["edge", "client", "unlisted", "dev"]]),
         "A Cargo dependency edge refers to an unknown resolve node",
     );
@@ -311,11 +346,18 @@ fn malformed_normal_dependency_evidence_fails_without_a_result() {
         ["edge", "client", "recognition", "runtime"],
         ["exclude-package-affixes", "gesture-", "", ""],
         ["require-feature", "recognition", "", ""],
-        ["package", "leaf", "leaf\nextra", ""],
     ] {
-        rejected(
+        rejected_graph(
             normal_graph(&[], &[record]),
             "Invalid Cargo normal graph record",
         );
     }
+    rejected_graph(
+        normal_graph(&[("leaf", "leaf\nextra")], &[]),
+        "Invalid Cargo normal graph record",
+    );
+    rejected_graph(
+        normal_graph(&[("recognition", "duplicate")], &[]),
+        "Duplicate package ID in the Cargo normal graph",
+    );
 }

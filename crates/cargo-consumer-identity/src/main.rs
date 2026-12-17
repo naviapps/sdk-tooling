@@ -10,66 +10,84 @@ const PUBLIC_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-i
 const WINDOWS_METADATA: &str = "Windows Cargo metadata";
 
 struct Package<'a> {
+    id: &'a str,
     name: &'a str,
     source: &'a str,
     version: &'a str,
     manifest: &'a str,
 }
 
-fn verify<'a>(operation: &str, input: &'a str) -> Result<Option<&'a str>, String> {
+#[derive(Debug, PartialEq)]
+enum Verification {
+    Identity,
+    Selection(String),
+    RejectedGraph(String),
+}
+
+fn verify(operation: &str, input: &str) -> Result<Verification, String> {
     // NUL framing preserves paths and Git identities containing whitespace.
     let mut fields = input.split('\0');
+    let mode = operation.strip_suffix(" mode");
+    let operation = mode.unwrap_or(operation);
     let label = if operation == WINDOWS_METADATA {
         "Cargo metadata"
     } else {
         operation
     };
     let roots = match label {
-        "Cargo.lock" => None,
+        "Cargo.lock" if mode.is_none() => None,
         "Cargo metadata" => Some([
             evidence_root(fields.next().unwrap_or_default())?,
             evidence_root(fields.next().unwrap_or_default())?,
         ]),
         _ => return Err("Invalid Cargo evidence label".into()),
     };
-    let fields: Vec<_> = fields.collect();
-    let (records, remainder) = fields.as_chunks::<5>();
-    if !remainder.is_empty() {
-        return Err("Incomplete Cargo package evidence record".into());
-    }
     let mut packages = Vec::new();
     let mut git = BTreeMap::new();
     let mut registry = Vec::new();
     let mut fixture_default = None;
     let mut binaries = Vec::new();
-    for record in records {
-        match *record {
-            ["git", name, source, optional @ ("" | "optional"), ""] => {
+    while let Some(record) = fields.next() {
+        if mode.is_some() && record == "normal-graph" {
+            break;
+        }
+        let [Some(first), Some(second), Some(third), Some(fourth)] =
+            std::array::from_fn(|_| fields.next())
+        else {
+            return Err("Incomplete Cargo package evidence record".into());
+        };
+        match (record, first, second, third, fourth) {
+            ("git", name, source, optional @ ("" | "optional"), "") => {
                 git.insert(name, (source, optional == "optional"));
             }
-            ["registry", name, PUBLIC_REGISTRY, version, ""] => registry.push(Package {
+            ("registry", name, PUBLIC_REGISTRY, version, "") => registry.push((
                 name,
-                source: PUBLIC_REGISTRY,
-                version: exact_registry_version(version)
+                exact_registry_version(version)
                     .ok_or("Invalid pinned Cargo fixture registry version")?,
-                manifest: "",
-            }),
-            ["package", name, source, version, manifest]
+            )),
+            ("package", name, source, version, manifest)
                 if roots.is_none() == manifest.is_empty() =>
             {
+                let id = match mode {
+                    Some(_) => fields
+                        .next()
+                        .ok_or("Incomplete Cargo package evidence record")?,
+                    None => "",
+                };
                 packages.push(Package {
+                    id,
                     name,
                     source,
                     version,
                     manifest,
                 });
             }
-            ["fixture", default, "", "", ""]
+            ("fixture", default, "", "", "")
                 if operation == WINDOWS_METADATA && fixture_default.is_none() =>
             {
                 fixture_default = Some(default);
             }
-            ["bin", name, "", "", ""] if fixture_default.is_some() => binaries.push(name),
+            ("bin", name, "", "", "") if fixture_default.is_some() => binaries.push(name),
             _ => return Err("Invalid Cargo package evidence record".into()),
         }
     }
@@ -92,27 +110,40 @@ fn verify<'a>(operation: &str, input: &'a str) -> Result<Option<&'a str>, String
     if visited.len() != git.len() {
         return Err(invalid_git());
     }
-    for pin in registry {
-        let mut matching = packages.iter().filter(|package| package.name == pin.name);
+    for (name, version) in registry {
+        let mut matching = packages.iter().filter(|package| package.name == name);
         let exact = matching
             .next()
-            .is_some_and(|package| package.version == pin.version && package.source == pin.source);
+            .is_some_and(|package| package.version == version && package.source == PUBLIC_REGISTRY);
         if !exact || matching.next().is_some() {
             return Err(format!(
-                "The client {label} must retain the pinned crates.io dependency {}",
-                pin.name
+                "The client {label} must retain the pinned crates.io dependency {name}"
             ));
         }
     }
     if let Some(roots) = roots {
-        for package in packages {
+        for package in &packages {
             let path = evidence_path(package.manifest)?;
             if !roots.iter().any(|root| path.starts_with(root)) {
                 return Err("A Rust dependency escaped the fresh client/cache tree".into());
             }
         }
     }
-    Ok(fixture_default.and_then(|default| select_binary(default, &binaries)))
+    let binary = fixture_default
+        .and_then(|default| select_binary(default, &binaries))
+        .unwrap_or_default();
+    if mode.is_some() {
+        return Ok(match verify_normal_graph(&packages, fields) {
+            // Cargo target names can contain newlines, so the binary occupies the final field.
+            Ok(names) => Verification::Selection(format!("={names}\n\n{binary}")),
+            Err(message) => Verification::RejectedGraph(message),
+        });
+    }
+    Ok(if operation == WINDOWS_METADATA {
+        Verification::Selection(format!("={binary}"))
+    } else {
+        Verification::Identity
+    })
 }
 
 fn evidence_path(value: &str) -> Result<PathBuf, String> {
@@ -328,8 +359,10 @@ fn select_executable(input: &str) -> Result<&str, String> {
     Ok(executable)
 }
 
-fn verify_normal_graph(input: &str) -> Result<String, String> {
-    let mut fields = input.split('\0');
+fn verify_normal_graph<'a>(
+    packages: &[Package<'a>],
+    mut fields: impl Iterator<Item = &'a str>,
+) -> Result<String, String> {
     let root = fields.next().unwrap_or_default();
     let fields: Vec<_> = fields.collect();
     let (records, remainder) = fields.as_chunks::<4>();
@@ -337,7 +370,20 @@ fn verify_normal_graph(input: &str) -> Result<String, String> {
         return Err("Incomplete Cargo normal graph record".into());
     }
 
-    let mut packages = BTreeMap::new();
+    let mut package_names = BTreeMap::new();
+    for &Package { id, name, .. } in packages {
+        if id.is_empty()
+            || name.is_empty()
+            || name
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err("Invalid Cargo normal graph record".into());
+        }
+        if package_names.insert(id, name).is_some() {
+            return Err("Duplicate package ID in the Cargo normal graph".into());
+        }
+    }
     let mut nodes = BTreeMap::<_, Vec<_>>::new();
     let mut features = Vec::new();
     let mut edges = Vec::new();
@@ -352,16 +398,6 @@ fn verify_normal_graph(input: &str) -> Result<String, String> {
             return Err("Invalid Cargo normal graph record".into());
         }
         match (record, second, third) {
-            ("package", name, "")
-                if !name.is_empty()
-                    && !name
-                        .chars()
-                        .any(|character| character.is_whitespace() || character.is_control()) =>
-            {
-                if packages.insert(first, name).is_some() {
-                    return Err("Duplicate package ID in the Cargo normal graph".into());
-                }
-            }
             ("node", "", "") => {
                 if nodes.insert(first, Vec::new()).is_some() {
                     return Err("Duplicate resolve node in the Cargo normal graph".into());
@@ -393,7 +429,7 @@ fn verify_normal_graph(input: &str) -> Result<String, String> {
         }
     }
 
-    if !nodes.contains_key(root) || !nodes.keys().all(|id| packages.contains_key(id)) {
+    if !nodes.contains_key(root) || !nodes.keys().all(|id| package_names.contains_key(id)) {
         return Err(
             "The Cargo normal graph must identify the client and every resolved package".into(),
         );
@@ -417,7 +453,7 @@ fn verify_normal_graph(input: &str) -> Result<String, String> {
         }
     }
     selected.remove(root);
-    let mut names: Vec<_> = selected.iter().map(|id| packages[id]).collect();
+    let mut names: Vec<_> = selected.iter().map(|id| package_names[id]).collect();
     names.sort_unstable();
     let mut enabled = BTreeSet::new();
     for (id, feature) in features {
@@ -425,7 +461,7 @@ fn verify_normal_graph(input: &str) -> Result<String, String> {
             return Err("An enabled Cargo feature refers to an unknown resolve node".into());
         }
         if selected.contains(id) {
-            enabled.insert((packages[id], feature));
+            enabled.insert((package_names[id], feature));
         }
     }
 
@@ -463,10 +499,10 @@ fn verify_normal_graph(input: &str) -> Result<String, String> {
             "The selected normal graph contains excluded Cargo feature {name:?}/{feature:?}"
         ));
     }
-    Ok(format!("={}", names.join("\n")))
+    Ok(names.join("\n"))
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<ExitCode, String> {
     let operation = env::args().nth(1).ok_or("Missing Cargo evidence label")?;
     let mut input = String::new();
     io::stdin()
@@ -474,31 +510,34 @@ fn run() -> Result<(), String> {
         .map_err(|_| "Cannot read Cargo package evidence")?;
     let rendered;
     let selected = match operation.as_str() {
-        WINDOWS_METADATA => {
-            let binary = verify(&operation, &input)?.unwrap_or_default();
-            rendered = format!("={binary}");
-            &rendered
-        }
         "select-executable" => select_executable(&input)?,
         "fixture-dependencies" => {
             rendered = fixture_dependencies(&input)?;
             &rendered
         }
-        "verify-normal-graph" => {
-            rendered = verify_normal_graph(&input)?;
-            &rendered
-        }
-        _ => return verify(&operation, &input).map(|_| ()),
+        _ => match verify(&operation, &input)? {
+            Verification::Identity => return Ok(ExitCode::SUCCESS),
+            Verification::Selection(selection) => {
+                rendered = selection;
+                &rendered
+            }
+            Verification::RejectedGraph(message) => {
+                eprintln!("{message}");
+                // Package identity and manifest paths were already verified.
+                return Ok(ExitCode::from(3));
+            }
+        },
     };
     io::stdout()
         .lock()
         .write_all(selected.as_bytes())
-        .map_err(|_| "Cannot write Cargo verifier result".into())
+        .map_err(|_| "Cannot write Cargo verifier result")?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(message) => {
             eprintln!("{message}");
             ExitCode::from(2)
