@@ -1,0 +1,441 @@
+use flate2::{Compression, write::GzEncoder};
+use sdk_cargo_registry::{Notice, PackageRequest, verify};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path};
+use tar::{Builder, EntryType, Header};
+use tempfile::TempDir;
+
+const NAME: &str = "fixture-crate";
+const VERSION: &str = "1.2.3";
+const ROOT: &str = "fixture-crate-1.2.3";
+const SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const MANIFEST: &[u8] = b"[package]\nname = 'fixture-crate'\nversion = '1.2.3'\n";
+
+struct Cache {
+    temp: TempDir,
+    name: &'static str,
+}
+
+impl Cache {
+    fn new(name: &'static str, files: &[(&str, &[u8])]) -> Self {
+        let cache = Self {
+            temp: tempfile::tempdir().unwrap(),
+            name,
+        };
+        let root = format!("{name}-{VERSION}");
+        let archive = cache.archive();
+        fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        fs::write(&archive, archive_bytes(&root, files, &[])).unwrap();
+        for (path, bytes) in files {
+            let path = cache.crate_path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        fs::write(cache.crate_path().join(".cargo-ok"), b"marker").unwrap();
+        fs::write(cache.crate_path().join(".cargo-checksum.json"), b"ignored").unwrap();
+        cache
+    }
+
+    fn home(&self) -> &Path {
+        self.temp.path()
+    }
+
+    fn archive(&self) -> std::path::PathBuf {
+        self.home()
+            .join("registry/cache/index-fixture")
+            .join(format!("{}-{VERSION}.crate", self.name))
+    }
+
+    fn crate_path(&self) -> std::path::PathBuf {
+        self.home()
+            .join("registry/src/index-fixture")
+            .join(format!("{}-{VERSION}", self.name))
+    }
+
+    fn lock(&self) -> String {
+        let checksum: String = Sha256::digest(fs::read(self.archive()).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!(
+            "[[package]]\nname = '{}'\nversion = '{VERSION}'\nsource = '{SOURCE}'\nchecksum = '{checksum}'\n",
+            self.name,
+        )
+    }
+
+    fn request<'a>(&'a self, manifest: &'a Path) -> PackageRequest<'a> {
+        PackageRequest {
+            name: self.name,
+            version: VERSION,
+            source: SOURCE,
+            manifest_path: manifest,
+        }
+    }
+
+    fn verify(&self, lock: &str) -> sdk_cargo_registry::Result<Vec<Notice>> {
+        let manifest = self.crate_path().join("Cargo.toml");
+        Ok(verify(lock.as_bytes(), &[self.request(&manifest)])?
+            .remove(0)
+            .notices)
+    }
+}
+
+fn archive_bytes(root: &str, files: &[(&str, &[u8])], extra: &[(&str, EntryType)]) -> Vec<u8> {
+    let gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut tar = Builder::new(gzip);
+    for (path, bytes) in files {
+        append(
+            &mut tar,
+            &format!("{root}/{path}"),
+            EntryType::Regular,
+            bytes,
+        );
+    }
+    for (path, entry_type) in extra {
+        append(&mut tar, path, *entry_type, b"");
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+fn append(tar: &mut Builder<impl std::io::Write>, path: &str, kind: EntryType, bytes: &[u8]) {
+    let mut header = Header::new_gnu();
+    // Preserve the fixture path spelling, including noncanonical components.
+    header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+    header.set_mode(0o644);
+    header.set_size(bytes.len() as u64);
+    header.set_entry_type(kind);
+    header.set_cksum();
+    tar.append(&header, bytes).unwrap();
+}
+
+#[test]
+fn captures_original_top_level_and_declared_notices_from_the_verified_archive() {
+    let cache = Cache::new(
+        NAME,
+        &[
+            (
+                "Cargo.toml",
+                &[MANIFEST, b"license-file = 'legal/terms.txt'\n"].concat(),
+            ),
+            (
+                "Cargo.toml.orig",
+                b"[package]\nlicense-file.workspace = true\n",
+            ),
+            ("LICENSE-MIT", b"Original body\r\n\xff"),
+            ("Licence", b"Original licence\n"),
+            ("legal/terms.txt", b"Inherited terms"),
+            ("src/vendor/COPYING", b"Nested notice"),
+            ("src/lib.rs", b"pub fn example() {}\n"),
+            ("src/.cargo-ok", b"Archived input"),
+        ],
+    );
+    let notices = cache.verify(&cache.lock()).unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .map(|item| (item.path.as_str(), item.contents.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            ("LICENSE-MIT", b"Original body\r\n\xff".as_slice()),
+            ("Licence", b"Original licence\n".as_slice()),
+            ("legal/terms.txt", b"Inherited terms".as_slice()),
+        ],
+    );
+    fs::write(cache.crate_path().join("LICENSE-MIT"), b"later edit").unwrap();
+    assert_eq!(notices[0].contents, b"Original body\r\n\xff");
+}
+
+#[test]
+fn requires_exact_unique_locked_registry_identity_and_checksum() {
+    let cache = Cache::new(NAME, &[("Cargo.toml", MANIFEST)]);
+    let lock = cache.lock();
+    let path = cache.crate_path().join("Cargo.toml");
+    let request = PackageRequest {
+        source: "registry+https://example.com/index",
+        ..cache.request(&path)
+    };
+    assert!(
+        verify(lock.as_bytes(), &[request])
+            .unwrap_err()
+            .to_string()
+            .contains("exact Cargo.lock")
+    );
+    let duplicate = lock.repeat(2);
+    let missing_checksum = lock.lines().take(4).collect::<Vec<_>>().join("\n");
+    let invalid_checksum = format!("{}\nchecksum = 'BAD'\n", missing_checksum);
+    for (input, problem) in [
+        (&duplicate, "unique Cargo.lock"),
+        (&missing_checksum, "locked checksum"),
+        (&invalid_checksum, "locked checksum"),
+    ] {
+        assert!(
+            cache
+                .verify(input)
+                .unwrap_err()
+                .to_string()
+                .contains(problem)
+        );
+    }
+    assert!(cache.verify(&lock).unwrap().is_empty());
+}
+
+#[test]
+fn rejects_archive_changes_and_extra_changed_or_missing_source_files() {
+    let cache = Cache::new(
+        NAME,
+        &[("Cargo.toml", MANIFEST), ("src/lib.rs", b"original")],
+    );
+    let lock = cache.lock();
+    let mut archive = fs::read(cache.archive()).unwrap();
+    archive.push(0);
+    fs::write(cache.archive(), &archive).unwrap();
+    assert!(
+        cache
+            .verify(&lock)
+            .unwrap_err()
+            .to_string()
+            .contains("locked checksum")
+    );
+    archive.pop();
+    fs::write(cache.archive(), &archive).unwrap();
+
+    let source = cache.crate_path().join("src/lib.rs");
+    let extra = cache.crate_path().join("build.rs");
+    fs::write(&extra, b"unexpected").unwrap();
+    assert!(
+        cache
+            .verify(&lock)
+            .unwrap_err()
+            .to_string()
+            .contains("verified locked archive")
+    );
+    fs::remove_file(extra).unwrap();
+    let marker_directory = cache.crate_path().join(".cargo-ok");
+    fs::remove_file(&marker_directory).unwrap();
+    fs::create_dir(&marker_directory).unwrap();
+    fs::write(marker_directory.join("unexpected"), b"not a Cargo marker").unwrap();
+    assert!(
+        cache
+            .verify(&lock)
+            .unwrap_err()
+            .to_string()
+            .contains("verified locked archive")
+    );
+    fs::remove_dir_all(marker_directory).unwrap();
+    fs::write(&source, b"changed").unwrap();
+    assert!(
+        cache
+            .verify(&lock)
+            .unwrap_err()
+            .to_string()
+            .contains("verified locked archive")
+    );
+    fs::remove_file(source).unwrap();
+    assert!(
+        cache
+            .verify(&lock)
+            .unwrap_err()
+            .to_string()
+            .contains("verified locked archive")
+    );
+}
+
+#[test]
+fn rejects_unsafe_archive_entries_even_with_matching_compressed_checksums() {
+    let files = [("Cargo.toml", MANIFEST)];
+    let cache = Cache::new(NAME, &files);
+    for (name, kind, problem) in [
+        (
+            format!("{ROOT}/../escape"),
+            EntryType::Regular,
+            "Unsafe relative",
+        ),
+        (
+            format!("{ROOT}/legal//alias"),
+            EntryType::Regular,
+            "Unsafe relative",
+        ),
+        (
+            format!("{ROOT}/legal\\alias"),
+            EntryType::Regular,
+            "Unsafe relative",
+        ),
+        (
+            format!("{ROOT}/legal:alias"),
+            EntryType::Regular,
+            "Unsafe relative",
+        ),
+        (
+            "another-crate/LICENSE".into(),
+            EntryType::Regular,
+            "unexpected package root",
+        ),
+        (
+            format!("{ROOT}/Cargo.toml"),
+            EntryType::Regular,
+            "duplicate entries",
+        ),
+        (
+            format!("{ROOT}/Cargo.toml/child"),
+            EntryType::Directory,
+            "regular file as a directory",
+        ),
+        (
+            format!("{ROOT}/LICENSE"),
+            EntryType::Symlink,
+            "link or unsupported",
+        ),
+        (
+            format!("{ROOT}/LICENSE"),
+            EntryType::Link,
+            "link or unsupported",
+        ),
+        (
+            format!("{ROOT}/LICENSE"),
+            EntryType::Fifo,
+            "link or unsupported",
+        ),
+    ] {
+        fs::write(
+            cache.archive(),
+            archive_bytes(ROOT, &files, &[(&name, kind)]),
+        )
+        .unwrap();
+        let error = cache.verify(&cache.lock()).unwrap_err().to_string();
+        assert!(error.contains(problem), "{name}: {error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn permits_the_cargo_home_alias_and_rejects_links_in_cache_paths() {
+    use std::os::unix::fs::symlink;
+
+    let cache = Cache::new(
+        NAME,
+        &[("Cargo.toml", MANIFEST), ("src/lib.rs", b"original")],
+    );
+    let lock = cache.lock();
+    let aliases = tempfile::tempdir().unwrap();
+    let alias = aliases.path().join("cargo-home");
+    symlink(cache.home(), &alias).unwrap();
+    let source = cache.crate_path();
+    let manifest = alias
+        .join(source.strip_prefix(cache.home()).unwrap())
+        .join("Cargo.toml");
+    verify(lock.as_bytes(), &[cache.request(&manifest)]).unwrap();
+
+    for path in [
+        cache.archive(),
+        source.parent().unwrap().to_path_buf(),
+        source.join("src/lib.rs"),
+        source.join(".cargo-ok"),
+    ] {
+        let target = aliases.path().join("target");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(
+            cache
+                .verify(&lock)
+                .unwrap_err()
+                .to_string()
+                .contains("link")
+        );
+        fs::remove_file(&path).unwrap();
+        fs::rename(target, path).unwrap();
+    }
+}
+
+#[test]
+fn rejects_bad_manifest_identity_or_license_file_and_empty_notices() {
+    for (manifest, files, problem) in [
+        (
+            b"[package]\nname = 'other'\nversion = '1.2.3'\n".to_vec(),
+            vec![],
+            "identity differs",
+        ),
+        (
+            [MANIFEST, b"license-file = '../LICENSE'\n"].concat(),
+            vec![],
+            "Unsafe relative",
+        ),
+        (
+            [MANIFEST, b"license-file = 'legal/terms'\n"].concat(),
+            vec![],
+            "license-file is missing",
+        ),
+        (
+            MANIFEST.to_vec(),
+            vec![("LICENSE", b"".as_slice())],
+            "Missing upstream license notices",
+        ),
+    ] {
+        let mut entries = vec![("Cargo.toml", manifest.as_slice())];
+        entries.extend(files);
+        let cache = Cache::new(NAME, &entries);
+        assert!(
+            cache
+                .verify(&cache.lock())
+                .unwrap_err()
+                .to_string()
+                .contains(problem)
+        );
+    }
+}
+
+#[test]
+fn preserves_bundled_sqlite_disclaimer_and_declared_notice() {
+    let manifest = b"[package]\nname = 'libsqlite3-sys'\nversion = '1.2.3'\n";
+    let header = b"\r\n/* The author disclaims copyright. */\n#ifndef header";
+    let cache = Cache::new(
+        "libsqlite3-sys",
+        &[("Cargo.toml", manifest), ("sqlite3/sqlite3.h", header)],
+    );
+    let notices = cache.verify(&cache.lock()).unwrap();
+    assert_eq!(notices[0].path, "sqlite3/NOTICE.txt");
+    assert_eq!(
+        notices[0].contents,
+        b"\r\n/* The author disclaims copyright. */\n"
+    );
+
+    let declared = Cache::new(
+        "libsqlite3-sys",
+        &[
+            (
+                "Cargo.toml",
+                &[
+                    manifest.as_slice(),
+                    b"license-file = 'sqlite3/NOTICE.txt'\n",
+                ]
+                .concat(),
+            ),
+            ("sqlite3/sqlite3.h", header),
+            ("sqlite3/NOTICE.txt", b"Original notice\r\n"),
+        ],
+    );
+    assert_eq!(
+        declared.verify(&declared.lock()).unwrap(),
+        [Notice {
+            path: "sqlite3/NOTICE.txt".into(),
+            contents: b"Original notice\r\n".to_vec(),
+        }]
+    );
+}
+
+#[test]
+fn validates_the_complete_gzip_stream() {
+    let cache = Cache::new(NAME, &[("Cargo.toml", MANIFEST)]);
+    let mut archive = fs::read(cache.archive()).unwrap();
+    archive.push(0);
+    fs::write(cache.archive(), &archive).unwrap();
+    assert!(
+        cache
+            .verify(&cache.lock())
+            .unwrap_err()
+            .to_string()
+            .contains("after its gzip stream")
+    );
+    archive.truncate(archive.len() - 2);
+    fs::write(cache.archive(), archive).unwrap();
+    assert!(cache.verify(&cache.lock()).is_err());
+}

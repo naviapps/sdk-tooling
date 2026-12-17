@@ -2,6 +2,7 @@
 members = [
   "crates/c-declarations",
   "crates/cargo-consumer-identity",
+  "crates/cargo-registry",
   "crates/macos-inspector",
   "crates/quality",
   "crates/windows-pe",

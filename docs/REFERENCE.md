@@ -537,6 +537,14 @@ Builds read Cargo's offline cache and write the selected notices to the staged
 artifact. Receipts bind the shipped bytes, and verification uses those hashes
 without needing to populate the Cargo cache.
 
+Rust package producers can pin
+[`sdk-cargo-registry`](../crates/cargo-registry/Cargo.toml) and call `verify()` with
+the original lockfile bytes and the selected Cargo metadata identities and
+manifest paths. It checks the compressed archives and unpacked source trees,
+then returns owned copies of the root notices and any declared license file from
+the same verified archives. The producer selects the dependencies actually
+built and decides how to handle archives with no notices.
+
 Applications with their own notice manifests can use the standalone
 [`registry_sources.py`](../sdk_tooling/registry_sources.py) at a pinned revision.
 It resolves target-specific graphs, looks up exact lock entries, and checks
