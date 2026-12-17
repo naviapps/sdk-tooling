@@ -34,25 +34,12 @@ include = [
 ]
 
 [tool.hatch.build.targets.wheel]
-include = [
-  "/sdk_tooling",
-  "/crates/c_header.rs",
-  "/crates/*/src/main.rs",
-  "/crates/*/src/lib.rs",
-  "/crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
-]
+include = ["/sdk_tooling"]
 
 [tool.hatch.build.targets.wheel.force-include]
-".dprint.json" = "sdk_tooling/quality-source/.dprint.json"
-".swiftlint.yml" = "sdk_tooling/quality-source/.swiftlint.yml"
-"sdk_tooling/source-excludes.txt" = "sdk_tooling/quality-source/sdk_tooling/source-excludes.txt"
-"Cargo.lock" = "sdk_tooling/quality-source/crates/quality/Cargo.lock"
-"crates/quality/Cargo.toml" = "sdk_tooling/quality-source/crates/quality/Cargo.toml"
-"crates/quality/src" = "sdk_tooling/quality-source/crates/quality/src"
-
-[tool.hatch.build.force-include]
-"crates/c_header.rs" = "crates/c_header.rs"
-"crates/cargo-consumer-identity/src/main.rs" = "crates/cargo-consumer-identity/src/main.rs"
-"crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs" = "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs"
-"crates/macos-inspector/src/lib.rs" = "crates/macos-inspector/src/lib.rs"
-"crates/windows-pe/src/lib.rs" = "crates/windows-pe/src/lib.rs"
+".dprint.json" = "sdk_tooling/rust-source/.dprint.json"
+".swiftlint.yml" = "sdk_tooling/rust-source/.swiftlint.yml"
+"sdk_tooling/source-excludes.txt" = "sdk_tooling/rust-source/sdk_tooling/source-excludes.txt"
+"Cargo.toml" = "sdk_tooling/rust-source/Cargo.toml"
+"Cargo.lock" = "sdk_tooling/rust-source/Cargo.lock"
+"crates" = "sdk_tooling/rust-source/crates"

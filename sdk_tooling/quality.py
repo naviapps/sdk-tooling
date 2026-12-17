@@ -4,8 +4,8 @@ import re
 import shutil
 import subprocess
 import tomllib
-from pathlib import Path
 
+from . import cargo_tools
 from .git_context import repository_environment
 
 
@@ -34,26 +34,4 @@ def tool(root, name, configuration=None, *, env=None):
 
 
 def run_quality(root, arguments):
-    package = Path(__file__).resolve().parent
-    relative = Path("crates/quality/Cargo.toml")
-    manifest = package.parent / relative
-    if not manifest.is_file():
-        manifest = package / "quality-source" / relative
-    return subprocess.run(
-        [
-            "cargo",
-            "run",
-            "--quiet",
-            "--locked",
-            "--target",
-            "host-tuple",
-            "--target-dir",
-            root / "target" / "sdk-quality",
-            "--manifest-path",
-            manifest,
-            "--",
-            *arguments,
-        ],
-        cwd=root,
-        env=repository_environment(),
-    ).returncode
+    return cargo_tools.run(root, "quality", arguments, env=repository_environment()).returncode

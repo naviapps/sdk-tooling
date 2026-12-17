@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/c-declarations",
   "crates/cargo-consumer-identity",
   "crates/macos-inspector",
   "crates/quality",

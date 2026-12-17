@@ -12,7 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
-from . import rust_tools, windows_msvc, workspaces
+from . import cargo_tools, rust_tools, windows_msvc, workspaces
 from .artifacts import (
     build_lock,
     copy_sha256,
@@ -141,7 +141,7 @@ def supports_target(host, target):
 @contextmanager
 def pe_inspector(*, cwd=None, env=None, target=None, digest=None, header_digest=None):
     """Compile the pinned PE inspector on demand for one acceptance transaction."""
-    root = Path(__file__).resolve().parents[1]
+    root = cargo_tools.source_root()
     rustc = env.get("RUSTC", "rustc") if env else "rustc"
     env = dict(os.environ if env is None else env)
     cwd = cwd or Path.cwd()
@@ -205,7 +205,7 @@ def _inspect_library(builder, path, architecture, inspector):
 
 def tool_inputs():
     source = Path(__file__).resolve()
-    root = source.parents[1]
+    root = cargo_tools.source_root(package=source.parent)
     support = (
         source.with_name("workspaces.py"),
         source.with_name("rust_tools.py"),

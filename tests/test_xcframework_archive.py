@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
-from sdk_tooling import c_abi, c_headers
+from sdk_tooling import c_headers
 from sdk_tooling.artifacts import copy_sha256, files, hashes
 from sdk_tooling.macos_framework import framework_inventory
 from sdk_tooling.xcframework_archive import archive_xcframeworks
@@ -271,7 +271,9 @@ class XcframeworkArchiveTests(unittest.TestCase):
         module_map = retained / "Modules/module.modulemap"
         header.parent.mkdir(parents=True)
         module_map.parent.mkdir()
-        module_map.write_bytes(c_abi.module_map("CFixture", "fixture.h", umbrella=True))
+        module_map.write_bytes(
+            b'framework module CFixture {\n  umbrella header "fixture.h"\n  export *\n}\n'
+        )
         fresh_header = b"void fixture_current(void);\n"
         header.write_bytes(b"void fixture_stale(void);\n")
         self.record()
@@ -279,17 +281,25 @@ class XcframeworkArchiveTests(unittest.TestCase):
 
         with (
             patch.object(c_headers.quality, "tool", return_value="cbindgen"),
-            patch.object(c_abi, "render_header", return_value=fresh_header),
+            patch.object(
+                c_headers,
+                "_run_generator",
+                side_effect=[ValueError("Generated C headers or module maps differ"), None],
+            ) as declarations,
         ):
             with self.assertRaisesRegex(ValueError, "Generated C headers or module maps differ"):
                 archive_xcframeworks(self.sdk, destination)
             self.product._verify_receipt.assert_not_called()
             self.assertFalse(destination.exists())
             self.assertFalse((ffi / "include/fixture.h").exists())
+            declarations.assert_called_once()
+            self.assertIs(declarations.call_args.kwargs["verify"], True)
 
             header.write_bytes(fresh_header)
             self.record()
             index = archive_xcframeworks(self.sdk, destination)
+        self.assertEqual(declarations.call_count, 2)
+        self.assertIs(declarations.call_args.kwargs["verify"], True)
         self.assertTrue(index.is_file())
         with ZipFile(destination / "CFixture.xcframework.zip") as archive:
             self.assertEqual(

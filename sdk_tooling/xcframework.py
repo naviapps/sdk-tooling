@@ -9,7 +9,7 @@ import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
-from . import macos_framework, rust_tools
+from . import cargo_tools, macos_framework, rust_tools
 from .artifacts import (
     build_lock,
     canonical_relative,
@@ -47,7 +47,7 @@ MACHO_INSPECTOR = Path("crates/macos-inspector/src/lib.rs")
 @contextmanager
 def framework_inspector(*, cwd=None, env=None):
     """Open the shared inspector for build inputs and staged frameworks."""
-    root = Path(__file__).resolve().parents[1]
+    root = cargo_tools.source_root()
     with rust_tools.macho_inspector(
         root / MACHO_INSPECTOR, root / rust_tools.C_HEADER_SOURCE, cwd=cwd, env=env
     ) as inspector:
@@ -168,7 +168,7 @@ class XcframeworkBuilder(FfiProduct):
         )
 
     def tool_inputs(self):
-        root = Path(__file__).resolve().parents[1]
+        root = cargo_tools.source_root(package=Path(__file__).parent)
         return tool_input_hashes(
             Path(__file__), Path(rust_tools.__file__), Path(macos_framework.__file__)
         ) | hashes([root / MACHO_INSPECTOR, root / rust_tools.C_HEADER_SOURCE], root)

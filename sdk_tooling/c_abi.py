@@ -1,8 +1,6 @@
 """Generate C headers and module maps for native producers."""
 
 import re
-import subprocess
-from pathlib import Path
 
 
 class GeneratedBindings:
@@ -13,6 +11,8 @@ class GeneratedBindings:
             raise ValueError(f"Invalid C symbol prefix: {prefix}")
         self.ffi = ffi
         self.module = module
+        self.symbol_prefix = prefix
+        self.umbrella = umbrella
         self.module_map = ffi / "module.modulemap"
         self.header = ffi / "include" / (prefix.removesuffix("_") + ".h")
         self.module_map_contents = module_map(module, self.header.name, umbrella=umbrella)
@@ -41,31 +41,3 @@ def module_map(module: str, header: str, *, umbrella: bool) -> bytes:
     return f'framework module {module} {{\n  {directive} "{header}"\n  export *\n}}\n'.encode(
         "utf-8"
     )
-
-
-def render_header(executable, config, source, *, cwd, env=None, crate=None, metadata=None) -> bytes:
-    """Run cbindgen against one source file or a named crate with prepared metadata."""
-    cwd = Path(cwd).absolute()
-    config = cwd / config
-    command = [executable, "--config", str(config)]
-    if (crate is None) != (metadata is None):
-        raise ValueError("C header generation requires both a crate and Cargo metadata")
-    if crate is None:
-        command.append(str(cwd / source))
-    else:
-        command.extend(("--crate", crate, "--metadata", str(cwd / metadata)))
-    relative_config = config.relative_to(cwd)
-    options = {} if env is None else {"env": env}
-    try:
-        raw = subprocess.check_output(command, cwd=cwd, **options)
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"cbindgen failed for {relative_config}") from error
-    data = raw.replace(b"\r\n", b"\n")
-    if (
-        not data.decode("utf-8").strip()
-        or not data.endswith(b"\n")
-        or b"\r" in data
-        or b"\0" in data
-    ):
-        raise ValueError(f"cbindgen returned invalid header text for {relative_config}")
-    return data

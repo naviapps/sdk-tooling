@@ -706,6 +706,7 @@ class NativeInputsTests(unittest.TestCase):
             "c_headers.py",
             "cargo.py",
             "cargo_build.py",
+            "cargo_tools.py",
             "ffi.py",
             "git_context.py",
             "git_sources.py",
@@ -733,6 +734,22 @@ class NativeInputsTests(unittest.TestCase):
         cargo_receipt.parent.mkdir(parents=True)
         cargo_receipt.write_text("Cargo build receipt verifier", encoding="utf-8")
         expected_shared.add(ffi.CARGO_BUILD_RECEIPT.as_posix())
+        declarations = tooling / "crates/c-declarations"
+        (declarations / "src").mkdir(parents=True)
+        declaration_sources = {
+            path.relative_to(tooling).as_posix(): path
+            for path in (
+                declarations / "Cargo.toml",
+                declarations / "src/lib.rs",
+                declarations / "src/main.rs",
+                declarations / "src/output.rs",
+                declarations / "src/render.rs",
+            )
+        }
+        declaration_sources["crates/c-declarations/Cargo.lock"] = tooling / "Cargo.lock"
+        for key, path in declaration_sources.items():
+            path.write_text(key, encoding="utf-8")
+        expected_shared.update(declaration_sources)
         header_source = tooling / C_HEADER_SOURCE
         header_source.write_text("C header parser", encoding="utf-8")
         expected_shared.add(C_HEADER_SOURCE.as_posix())
@@ -832,6 +849,7 @@ class NativeInputsTests(unittest.TestCase):
             for name in (
                 "c_abi.py",
                 "c_headers.py",
+                "cargo_tools.py",
                 "git_context.py",
                 "git_sources.py",
                 "registry_sources.py",
@@ -842,6 +860,12 @@ class NativeInputsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):
                     verify_windows()
                 (package / name).write_text(name, encoding="utf-8")
+            for key, path in declaration_sources.items():
+                path.write_text("new C declarations tool", encoding="utf-8")
+                self.assertNotEqual(self.builder.tool_inputs()[key], mac_inputs[key])
+                with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                    verify_windows()
+                path.write_text(key, encoding="utf-8")
             snapshot.write_bytes(b"new bundled notice provenance")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):

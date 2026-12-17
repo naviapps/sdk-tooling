@@ -8,7 +8,7 @@ import tomllib
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
-from . import c_abi, rust_tools
+from . import c_abi, cargo_tools, rust_tools
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
@@ -37,7 +37,7 @@ CARGO_BUILD_RECEIPT = Path("crates/cargo-consumer-identity/src/bin/sdk-cargo-bui
 
 @contextmanager
 def cargo_build_receipt(*, cwd, env=None, target=None, expected_sha256=None):
-    source = Path(__file__).resolve().parents[1] / CARGO_BUILD_RECEIPT
+    source = cargo_tools.source_root() / CARGO_BUILD_RECEIPT
     env = dict(os.environ if env is None else env)
     executable = "sdk-cargo-build-receipt.exe" if os.name == "nt" else "sdk-cargo-build-receipt"
     with tempfile.TemporaryDirectory(prefix="sdk-cargo-build-receipt-") as temporary:
@@ -57,6 +57,7 @@ def cargo_build_receipt(*, cwd, env=None, target=None, expected_sha256=None):
 def tool_input_hashes(*platform_sources):
     """Record shared build inputs and only the relevant platform implementation."""
     package = Path(__file__).resolve().parent
+    rust_root = cargo_tools.source_root(package=package)
     shared_sources = (
         Path(__file__),
         package / "artifacts.py",
@@ -65,6 +66,7 @@ def tool_input_hashes(*platform_sources):
         package / "c_headers.py",
         package / "cargo.py",
         package / "cargo_build.py",
+        package / "cargo_tools.py",
         package / "git_context.py",
         package / "git_sources.py",
         package / "manifest.py",
@@ -72,9 +74,11 @@ def tool_input_hashes(*platform_sources):
         package / "registry_sources.py",
         package / "runtime_notices.py",
     )
-    return hashes(
-        [*shared_sources, *files(BUNDLED_RUST_NOTICES), *platform_sources], package
-    ) | hashes([package.parent / CARGO_BUILD_RECEIPT], package.parent)
+    return (
+        hashes([*shared_sources, *files(BUNDLED_RUST_NOTICES), *platform_sources], package)
+        | hashes([rust_root / CARGO_BUILD_RECEIPT], rust_root)
+        | cargo_tools.source_inputs("c-declarations", package=package)
+    )
 
 
 class FfiProduct:

@@ -1,17 +1,13 @@
 """Generate C declarations and Swift module maps from SDK-owned Rust ABI sources."""
 
-import os
-import subprocess
-import tomllib
-from contextlib import ExitStack
-from functools import cache, partial
+import json
+import sys
+from pathlib import Path
 
-from . import c_abi, quality
-from .artifacts import build_lock, stage_file
+from . import c_abi, cargo_tools, quality
 from .manifest import DEFAULT_FFI, macos_module, product_options
 from .manifest import c_bindings as _package
 from .native_plan import select_product
-from .workspaces import temporary_workspace
 
 
 def generated_declarations(root, product=None, *, required=False):
@@ -34,109 +30,33 @@ def generated_declarations(root, product=None, *, required=False):
     return root, packages
 
 
-def _bundled_framework(root, module):
-    return (
-        root
-        / "Artifacts"
-        / (module + ".xcframework")
-        / "macos-arm64_x86_64"
-        / (module + ".framework")
-    )
-
-
-def _render_header(executable, config, source, package, *, process, dependency_metadata):
-    config = c_abi.ordinary_file(config)
-    c_abi.ordinary_file(source)
-    settings = tomllib.loads(config.read_text(encoding="utf-8"))
-    if not settings.get("parse", {}).get("parse_deps", False):
-        return c_abi.render_header(executable, config, source, **process)
-    if source.name != "lib.rs":
-        raise ValueError(f"Dependency parsing requires the crate entry point: {config}")
-    target = None
-    if settings.get("only_target_dependencies", False) is True:
-        target = process.get("env", os.environ).get("TARGET", "host-tuple")
-    return c_abi.render_header(
-        executable, config, source, crate=package, metadata=dependency_metadata(target), **process
-    )
-
-
-def _render(root, packages, executable, env=None):
-    outputs = {}
-    bundled = {}
-    process = {"cwd": root}
-    if env is not None:
-        process["env"] = env
-    with ExitStack() as workspace:
-
-        @cache
-        def dependency_metadata(target):
-            stage = workspace.enter_context(temporary_workspace(None, prefix="sdk-cbindgen-"))
-            metadata = stage / "metadata.json"
-            command = ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"]
-            if target is not None:
-                command.extend(("--filter-platform", target))
-            try:
-                with metadata.open("xb") as output:
-                    subprocess.run(command, stdout=output, check=True, **process)
-            except subprocess.CalledProcessError as error:
-                raise RuntimeError(
-                    "Could not resolve locked Cargo metadata for cbindgen"
-                ) from error
-            return metadata
-
-        render_header = partial(
-            _render_header, executable, process=process, dependency_metadata=dependency_metadata
-        )
-        for package, bindings in packages:
-            ffi = bindings.ffi
-            if bindings.module_map in outputs:
-                raise ValueError(f"C header generation requires distinct FFI crates: {ffi}")
-            header = render_header(ffi / "cbindgen.toml", ffi / "src/lib.rs", package)
-            files = {
-                bindings.module_map: bindings.module_map_contents,
-                bindings.header: header,
-            }
-            if bindings.windows_header is not None:
-                files[bindings.windows_header] = render_header(
-                    bindings.windows_config, ffi / "src/windows.rs", package
-                )
-            outputs.update(files)
-            framework = _bundled_framework(root, bindings.module) / "Versions/A"
-            bundled[framework / "Modules/module.modulemap"] = bindings.module_map_contents
-            bundled[framework / "Headers" / bindings.header.name] = header
-    return outputs, bundled
-
-
-def _different(outputs):
-    return [
-        path
-        for path, data in outputs.items()
-        if not c_abi.ordinary_file(path, allow_missing=True).is_file() or path.read_bytes() != data
+def _run_generator(root, packages, executable, *, env, verify):
+    products = [
+        {
+            "package": package,
+            "ffi": bindings.ffi.relative_to(root).as_posix(),
+            "module": bindings.module,
+            "prefix": bindings.symbol_prefix,
+            "umbrella": bindings.umbrella,
+        }
+        for package, bindings in packages
     ]
-
-
-def _publish(root, outputs):
-    if not _different(outputs):
-        return
-    build = root / ".native-build"
-    if build.is_symlink():
-        raise ValueError("Native build directory must not be a symlink")
-    with (
-        build_lock(build / "c-headers"),
-        temporary_workspace(None, prefix="sdk-c-headers-") as stage,
-    ):
-        for index, path in enumerate(_different(outputs)):
-            source = stage / str(index)
-            source.write_bytes(outputs[path])
-            stage_file(source, path)
-
-
-def _verify_bundled(root, bundled):
-    if changed := _different(bundled):
-        names = ", ".join(path.relative_to(root).as_posix() for path in changed)
-        raise ValueError(
-            f"Generated C headers or module maps differ: {names}. Rebuild the affected XCFramework."
-        )
+    arguments = ["stage", "--root", root, "--cbindgen", Path(executable).absolute()]
+    if verify:
+        arguments.append("--verify")
+    result = cargo_tools.run(
+        root,
+        "c-declarations",
+        arguments,
+        env=env,
+        input=json.dumps(products).encode(),
+        capture_output=True,
+    )
+    message = result.stderr.decode(errors="replace").strip()
+    if result.returncode:
+        raise ValueError(message or "C declaration generation failed")
+    if message:
+        print(message, file=sys.stderr)
 
 
 def prepare_generated(root, *, env=None, product=None, verify=False, required=False):
@@ -144,10 +64,7 @@ def prepare_generated(root, *, env=None, product=None, verify=False, required=Fa
     root, packages = generated_declarations(root, product, required=required)
     if packages:
         executable = quality.tool(root, "cbindgen", "cargo:cbindgen", env=env)
-        outputs, bundled = _render(root, packages, executable, env)
-        if verify:
-            _verify_bundled(root, bundled)
-        _publish(root, outputs)
+        _run_generator(root, packages, executable, env=env, verify=verify)
 
 
 def run_operation(args, *, root):

@@ -8,7 +8,7 @@ import subprocess
 import tomllib
 from pathlib import Path
 
-from .. import windows
+from .. import cargo_tools, windows
 from ..cargo import git_package_identity, locked_git_checkouts
 from ..cargo_build import completed_artifacts
 from ..git_context import source_url
@@ -202,7 +202,7 @@ def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verifi
         version = _run([rustc, "-vV"], cwd=work, env=env).stdout.splitlines()
         if f"release: {env['RUSTUP_TOOLCHAIN']}" not in version:
             raise ValueError("The prepared Rust compiler differs from the SDK pin")
-    source = Path(__file__).resolve().parents[2] / "crates/cargo-consumer-identity/src/main.rs"
+    source = cargo_tools.source_root() / "crates/cargo-consumer-identity/src/main.rs"
     executable = work / (
         "sdk-cargo-consumer-identity.exe" if os.name == "nt" else "sdk-cargo-consumer-identity"
     )

@@ -8,13 +8,15 @@ import tomllib
 from importlib import import_module
 from pathlib import Path
 
+from . import cargo_tools
 from .artifacts import hashes
 from .git_context import repository_environment
 from .manifest import MANIFEST
 
 _TOOLING_ROOT = Path(__file__).resolve().parents[1]
+_SOURCE_EXCLUSIONS = "sdk_tooling/source-excludes.txt"
 _EXCLUDED = frozenset(
-    Path(__file__).with_name("source-excludes.txt").read_text(encoding="utf-8").splitlines()
+    (cargo_tools.source_root() / _SOURCE_EXCLUSIONS).read_text(encoding="utf-8").splitlines()
 )
 _FIXTURE_SOURCE_EXTENSIONS = {
     ".c",
@@ -110,19 +112,27 @@ def support_inputs(root=None):
     root = Path(root or Path.cwd()).resolve(strict=True)
     package = _TOOLING_ROOT / "sdk_tooling"
     tooling = [
-        *(
-            path
-            for path in package.rglob("*.py")
-            if not _EXCLUDED.intersection(path.relative_to(package).parts[:-1])
-        ),
-        _TOOLING_ROOT / "crates/cargo-consumer-identity/src/main.rs",
-        _TOOLING_ROOT / "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
-        _TOOLING_ROOT / "crates/c_header.rs",
-        _TOOLING_ROOT / "crates/macos-inspector/src/lib.rs",
-        _TOOLING_ROOT / "crates/windows-pe/src/lib.rs",
-        package / "source-excludes.txt",
+        path
+        for path in package.rglob("*.py")
+        if not _EXCLUDED.intersection(path.relative_to(package).parts[:-1])
     ]
-    inputs = {"@sdk-tooling/" + key: value for key, value in hashes(tooling, _TOOLING_ROOT).items()}
+    rust_root = cargo_tools.source_root(package=package)
+    rust_helpers = (
+        _SOURCE_EXCLUSIONS,
+        "crates/cargo-consumer-identity/src/main.rs",
+        "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
+        "crates/c_header.rs",
+        "crates/macos-inspector/src/lib.rs",
+        "crates/windows-pe/src/lib.rs",
+    )
+    inputs = {
+        "@sdk-tooling/" + key: value
+        for key, value in (
+            hashes(tooling, _TOOLING_ROOT)
+            | hashes((rust_root / name for name in rust_helpers), rust_root)
+            | cargo_tools.source_inputs("c-declarations", package=package)
+        ).items()
+    }
     declarations = [root / name for name in (MANIFEST, "mise.toml") if (root / name).is_file()]
     distribution_scripts = sorted((root / "distribution").glob("*.py"))
     fixture_inputs = []

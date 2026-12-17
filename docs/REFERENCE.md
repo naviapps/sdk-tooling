@@ -26,7 +26,7 @@ mise exec -- cargo run --locked -p sdk-quality -- check --language data
 
 Source CI uses the same Rust driver. Existing distribution plans can call
 `sdk-tooling quality`. That command builds the same driver from the pinned
-producer sources with Cargo and reuses the build under `target/sdk-quality`.
+producer sources with Cargo and reuses the build under `target/sdk-tooling`.
 
 ### Source selection
 
@@ -418,9 +418,13 @@ Run `mise run sdk-tooling -- c-headers generate` to prepare the declarations
 without rebuilding the framework. Add `--product ID` to select one product
 from `[native]`.
 
+The locked Rust generator runs the SDK's pinned cbindgen and reuses its own
+Cargo build under `target/sdk-tooling`. It renders all requested declarations
+before writing any changes and leaves matching files untouched.
+
 The command uses the FFI crate's `cbindgen.toml` and `src/lib.rs`. For a
 configuration with `parse_deps = true` under `[parse]`, it selects the named
-Cargo crate using locked dependency metadata. Set `only_target_dependencies =
+Cargo crate using one locked metadata snapshot per selected platform. Set `only_target_dependencies =
 true` at the top level of `cbindgen.toml` to limit dependency resolution to
 `TARGET`, or to the Cargo host when `TARGET` is unset. Keep the default when the
 header needs types from dependencies on multiple platforms. A product with
