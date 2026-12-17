@@ -196,6 +196,14 @@ class InheritedNoticeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "notice tree differs"):
             self.verify()
 
+    def test_ignored_extra_notice_fails(self):
+        relative = f"{self.directory}/EXTRA"
+        (self.producer / ".git/info/exclude").write_text(f"/{relative}\n", encoding="utf-8")
+        (self.producer / relative).write_bytes(b"Extra attribution\n")
+        self.assertEqual(fixture_git(self.producer, "status", "--porcelain=v1"), "")
+        with self.assertRaisesRegex(ValueError, "uncommitted build inputs"):
+            self.verify()
+
     def test_modified_notice_bytes_fail_even_when_git_status_is_clean(self):
         relative = f"{self.directory}/nested/NOTICE"
         fixture_git(self.producer, "update-index", "--assume-unchanged", relative)

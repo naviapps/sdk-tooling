@@ -515,13 +515,14 @@ def _run_rust(
             if inherited_notice is not None:
                 package, directory = inherited_notice
                 if url == dependencies[package]["git"]:
+                    # Use the same host ignore settings as the producer's initial Git check.
                     verify_inherited_notice_tree(
                         root,
                         revision,
                         mirror,
                         pin,
                         directory,
-                        git=lambda cwd, operation, *args: inspection_runner(cwd, env)(
+                        git=lambda cwd, operation, *args: inspection_runner(cwd, os.environ)(
                             operation, *args
                         ),
                     )
