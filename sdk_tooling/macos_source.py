@@ -13,8 +13,13 @@ _TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 class MacOSSourceCheckout:
     """Prepare or verify artifacts using the SDK's pinned producer and Rust release."""
 
-    def __init__(self, root, *, environment):
+    def __init__(self, root, *, environment, product=None):
+        if product is not None and (
+            not isinstance(product, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", product)
+        ):
+            raise ValueError("Native artifact IDs must be lowercase names")
         self.root = Path(root).resolve(strict=True)
+        self.product = product
         mise = self.root / "mise.toml"
         tooling = self.root / "sdk-tooling.toml"
         toolchain = self.root / "rust-toolchain.toml"
@@ -75,6 +80,10 @@ class MacOSSourceCheckout:
             arguments, cwd=self.root, env=self._environment, check=check, **options
         )
 
+    def _run_producer(self, mode, *, check=True):
+        selection = () if self.product is None else ("--product", self.product)
+        return self._run(*_PRODUCER, *selection, mode, check=check)
+
     def _select_compiler(self, *, check):
         self._environment["PATH"] = self._path
         selected = self._run(
@@ -101,7 +110,7 @@ class MacOSSourceCheckout:
         """Verify existing outputs and return false on a failed check when requested."""
         if not self._select_compiler(check=check):
             return False
-        return self._run(*_PRODUCER, "--verify", check=check).returncode == 0
+        return self._run_producer("--verify", check=check).returncode == 0
 
     def selected_environment(self):
         """Inspect the installed producer toolchain without changing preparation state."""
@@ -155,4 +164,4 @@ class MacOSSourceCheckout:
         if not self._offline:
             self._run("mise", "install", "python", "uv", "cargo:cbindgen")
             self._run("mise", "exec", "--", "cargo", "fetch", "--locked")
-        self._run(*_PRODUCER, "--ensure")
+        self._run_producer("--ensure")

@@ -239,6 +239,12 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(build.call_args.args[0].module, second.module)
 
     def test_ensure_report_path_is_exclusive_and_only_written_after_verification(self):
+        self.write(
+            "sdk-tooling.toml",
+            NATIVE_SPECIFICATION
+            + NATIVE_SPECIFICATION.replace("fixture", "unused")
+            + 'ffi = "crates/unused"\n',
+        )
         self.accept([])
         report = self.root / "receipts.json"
         command = ["xcframework", str(self.root), "--ensure", "--product", "fixture"]
@@ -259,11 +265,23 @@ class NativeInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "rebuild failed"):
                 main(command)
             self.assertFalse(report.exists())
-            report.write_bytes(b"an existing report")
             signature.side_effect = None
+            self.assertEqual(main(command), 0)
+            existing = report.read_bytes()
+            self.assertEqual(
+                json.loads(existing),
+                {
+                    "schema": 1,
+                    "receipts": {
+                        self.builder.receipt.name: hashlib.sha256(
+                            self.builder.receipt.read_bytes()
+                        ).hexdigest()
+                    },
+                },
+            )
             with self.assertRaises(FileExistsError):
                 main(command)
-            self.assertEqual(report.read_bytes(), b"an existing report")
+            self.assertEqual(report.read_bytes(), existing)
 
     def test_verification_checks_bundled_declarations_against_generated_inputs(self):
         inspect = self.framework_inspection()

@@ -121,8 +121,11 @@ def _prepare_macos_source(args, *, root):
         raise ValueError("Select a simple SDK package name")
 
     environment = repository_environment()
-    producer = MacOSSourceCheckout(root, environment=environment)
-    products = [(artifact.bundle, artifact.receipt) for artifact in macos_artifacts(root)]
+    products = [
+        (artifact.bundle, artifact.receipt)
+        for artifact in macos_artifacts(root, product=args.product)
+    ]
+    producer = MacOSSourceCheckout(root, environment=environment, product=args.product)
     cache = environment.get(CACHE_DIRECTORY_ENV)
     if not cache or not local_cache(cache).prepare(
         producer, args.package, args.revision, products, verify_source=verify_source
@@ -198,6 +201,7 @@ def main(argv=None):
     command.add_argument("root", nargs="?", type=Path)
     command.add_argument("--package", required=True, help="SDK name used by the shared cache")
     command.add_argument("--revision", required=True, help="Exact SDK commit")
+    command.add_argument("--product", help="Select a declared native product")
     command.set_defaults(handler=_prepare_macos_source)
     command = commands.add_parser(
         "xcframework-archive", help="Archive verified XCFrameworks and native build receipts"

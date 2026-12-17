@@ -145,7 +145,8 @@ SDK_MACOS_FRAMEWORK_CACHE=/absolute/path/to/private-cache \
 
 The command selects the checkout's pinned producer and verifies the framework
 on each reuse. A cold checkout with matching tools and settings can reuse the
-published framework and receipt.
+published framework and receipt. Use `--product <id>` to prepare one declared
+macOS product. Reuse requires the same product selection.
 
 ### Windows on Arm
 

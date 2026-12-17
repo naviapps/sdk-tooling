@@ -62,8 +62,10 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
 
         self.enterContext(patch("sdk_tooling.macos_source.subprocess.run", side_effect=run))
 
-    def checkout(self, **settings):
-        return MacOSSourceCheckout(self.root, environment=self.environment | settings)
+    def checkout(self, *, product=None, **settings):
+        return MacOSSourceCheckout(
+            self.root, environment=self.environment | settings, product=product
+        )
 
     def test_warm_verification_uses_selected_producer_without_installing(self):
         self.assertTrue(self.checkout().verify())
@@ -86,6 +88,33 @@ class MacOSSourceCheckoutTests(unittest.TestCase):
     def test_online_ensure_reuses_verified_outputs_without_installing(self):
         self.checkout().ensure(available=True)
         self.assertEqual(self.commands, [SELECT, (*PRODUCER, "--verify")])
+
+    def test_selected_product_is_used_for_reuse_and_preparation(self):
+        report = str(self.root / "receipts.json")
+        checkout = self.checkout(product="recognition", SDK_TOOLING_XCFRAMEWORK_RECEIPTS=report)
+        producer = (*PRODUCER, "--product", "recognition")
+        verify = (*producer, "--verify")
+        ensure = (*producer, "--ensure")
+        checkout.ensure(available=True)
+        self.assertEqual(self.commands, [SELECT, verify])
+        self.commands.clear()
+        self.return_codes[verify] = 1
+        checkout.ensure(available=True)
+        self.assertEqual(
+            self.commands, [SELECT, verify, LIST_TARGETS, *ONLINE_PREPARE[:-1], ensure]
+        )
+        self.assertEqual(
+            self.command_environment[ensure]["SDK_TOOLING_XCFRAMEWORK_RECEIPTS"], report
+        )
+
+    def test_rejects_invalid_product_ids_before_launch(self):
+        for product in ("", "--ensure", "recognition/other", "Recognition", 1):
+            with (
+                self.subTest(product=product),
+                self.assertRaisesRegex(ValueError, "Native artifact IDs"),
+            ):
+                self.checkout(product=product)
+        self.assertEqual(self.commands, [])
 
     def test_key_probe_does_not_change_preparation_state(self):
         checkout = self.checkout()
@@ -245,7 +274,7 @@ class PrepareMacOSSourceCommandTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {CACHE_DIRECTORY_ENV: self.directory}))
         self.source = self.enterContext(patch("sdk_tooling.macos_source.MacOSSourceCheckout"))
         self.cache = self.enterContext(patch("sdk_tooling.macos_cache.local_cache"))
-        self.enterContext(
+        self.manifest = self.enterContext(
             patch(
                 "sdk_tooling.manifest.macos_artifacts",
                 return_value=[
@@ -274,6 +303,22 @@ class PrepareMacOSSourceCommandTests(unittest.TestCase):
         self.cache.return_value.prepare.return_value = False
         self.assertEqual(main(self.command), 0)
         self.source.return_value.ensure.assert_called_once_with(available=False)
+
+    def test_prepares_and_checks_availability_for_only_the_selected_product(self):
+        self.cache.return_value.prepare.return_value = False
+        (self.root / ".git/info/exclude").write_text("/Artifacts/\n")
+        bundle = self.root / "Artifacts/Example.xcframework"
+        bundle.mkdir(parents=True)
+        (bundle / "Info.plist").touch()
+        (bundle.parent / "example.json").touch()
+        self.assertEqual(main([*self.command, "--product", "example"]), 0)
+        self.manifest.assert_called_once_with(self.root, product="example")
+        self.assertEqual(self.source.call_args.kwargs["product"], "example")
+        self.assertEqual(
+            self.cache.return_value.prepare.call_args.args[3],
+            [("Example.xcframework", "example.json")],
+        )
+        self.source.return_value.ensure.assert_called_once_with(available=True)
 
     def test_rejects_dirty_source_or_another_revision_before_preparing(self):
         with self.assertRaisesRegex(ValueError, "specified revision"):

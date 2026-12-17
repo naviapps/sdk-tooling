@@ -164,6 +164,13 @@ receipt = "{receipt}"
         self.assertFalse((self.root / "Artifacts").exists())
         self.assertFalse((self.root / ".git").exists())
 
+    def test_snapshot_selects_by_declared_product_id(self):
+        self.write_snapshot_metadata()
+        _, beta = manifest.macos_artifacts(self.root)
+        self.assertEqual(manifest.macos_artifacts(self.root, product="beta"), (beta,))
+        with self.assertRaisesRegex(ValueError, "Unknown native artifact: Cbeta"):
+            manifest.macos_artifacts(self.root, product="Cbeta")
+
     def test_snapshot_rejects_unavailable_or_linked_cargo_manifest(self):
         self.write_snapshot_metadata()
         cargo = self.root / "crates/alpha/Cargo.toml"
@@ -179,7 +186,7 @@ receipt = "{receipt}"
         self.write_snapshot_metadata()
         self.write_specs("ALPHA.json")
         with self.assertRaisesRegex(ValueError, "distinct receipt"):
-            manifest.macos_artifacts(self.root)
+            manifest.macos_artifacts(self.root, product="alpha")
         self.write_specs("C:beta.json")
         with self.assertRaisesRegex(ValueError, "receipt filename"):
             manifest.macos_artifacts(self.root)
@@ -188,7 +195,7 @@ receipt = "{receipt}"
         source = cargo.read_text()
         cargo.write_text(source.replace('"Cbeta"', '"CALPHA"'))
         with self.assertRaisesRegex(ValueError, "distinct module"):
-            manifest.macos_artifacts(self.root)
+            manifest.macos_artifacts(self.root, product="alpha")
         cargo.write_text(source.replace('"Cbeta"', '"invalid/module"'))
         with self.assertRaisesRegex(ValueError, "Declare a Swift module name"):
             manifest.macos_artifacts(self.root)

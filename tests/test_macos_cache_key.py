@@ -55,7 +55,9 @@ class MacOSCacheKeyTests(unittest.TestCase):
         self.task = {}
         self.tooling_inputs = {"macos-source": "fixture"}
         self.producer = SimpleNamespace(
-            tooling_revision="2" * 40, selected_environment=lambda: self.environment.copy()
+            tooling_revision="2" * 40,
+            product=None,
+            selected_environment=lambda: self.environment.copy(),
         )
         self.set_checkout(self.workspace / "app/desktop-applications")
         self.enterContext(patch("sdk_tooling.macos_cache_key.subprocess.check_output", self.probe))
@@ -113,6 +115,16 @@ class MacOSCacheKeyTests(unittest.TestCase):
         self.set_checkout(self.workspace / "actions/.deps/desktop-applications")
         self.environment["MISE_TRUSTED_CONFIG_PATHS"] = str(self.producer.root / "mise.toml")
         self.assertEqual(self.key(), key)
+
+    def test_selected_products_have_distinct_cache_keys(self):
+        all_products = self.key()
+        self.producer.product = "recognition"
+        recognition = self.key()
+        self.set_checkout(self.workspace / "actions/.deps/desktop-applications")
+        self.assertEqual(self.key(), recognition)
+        self.producer.product = "rendering"
+        self.assertNotIn(None, keys := {all_products, recognition, self.key()})
+        self.assertEqual(len(keys), 3)
 
     def test_path_order_changes_the_key_only_when_command_lookup_changes(self):
         first = self.workspace / "first"

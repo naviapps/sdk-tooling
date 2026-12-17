@@ -122,6 +122,16 @@ def product_options(root=None, *, required=True):
     return root, products
 
 
+def select_product(products, kind):
+    if kind is not None:
+        if not isinstance(kind, str) or kind not in products:
+            raise ValueError(f"Unknown native artifact: {kind}")
+        return products[kind]
+    if len(products) != 1:
+        raise ValueError("Select one of the native artifacts: " + ", ".join(products))
+    return next(iter(products.values()))
+
+
 def c_binding_settings(ffi, package):
     settings = package.get("metadata", {}).get("c-bindings", {})
     if (
@@ -200,12 +210,12 @@ def _macos_source_paths(root, ffi, cargo, workspace_dependencies):
     return tuple(sorted(sources))
 
 
-def macos_artifacts(root):
+def macos_artifacts(root, *, product=None):
     """Resolve declarations and required source paths from an unpacked SDK tree."""
     root, products = product_options(root)
     workspace = _read_toml(root / "Cargo.toml").get("workspace", {})
-    artifacts = []
-    for options in products.values():
+    artifacts = {}
+    for name, options in products.items():
         if not isinstance(options.get("minimum_macos"), str) or not re.fullmatch(
             r"\d+\.\d+", options["minimum_macos"]
         ):
@@ -216,15 +226,16 @@ def macos_artifacts(root):
         ffi = root / relative
         cargo = _read_toml(ffi / "Cargo.toml")
         module = macos_module(ffi, c_binding_settings(ffi, cargo["package"]))
-        artifacts.append(
-            MacOSArtifact(
-                module,
-                receipt_filename(options.get("receipt", DEFAULT_RECEIPT)),
-                relative,
-                _macos_source_paths(root, ffi, cargo, workspace.get("dependencies", {})),
-            )
+        artifacts[name] = MacOSArtifact(
+            module,
+            receipt_filename(options.get("receipt", DEFAULT_RECEIPT)),
+            relative,
+            _macos_source_paths(root, ffi, cargo, workspace.get("dependencies", {})),
         )
     for key in ("module", "receipt"):
-        if len({getattr(product, key).casefold() for product in artifacts}) != len(artifacts):
+        names = {getattr(artifact, key).casefold() for artifact in artifacts.values()}
+        if len(names) != len(artifacts):
             raise ValueError(f"Native artifacts must have distinct {key} values")
-    return tuple(artifacts)
+    if product is not None:
+        return (select_product(artifacts, product),)
+    return tuple(artifacts.values())

@@ -3,16 +3,7 @@
 from .ffi import FfiProduct
 from .manifest import FFI_OPTIONS, product_options
 from .manifest import sdk_relative_path as sdk_relative_path
-
-
-def select_product(products, kind):
-    if kind is not None:
-        if kind not in products:
-            raise ValueError("Unknown native artifact: " + kind)
-        return products[kind]
-    if len(products) != 1:
-        raise ValueError("Select one of the native artifacts: " + ", ".join(products))
-    return next(iter(products.values()))
+from .manifest import select_product as select_product
 
 
 def ffi_product(root=None, kind=None, *, factory=FfiProduct):

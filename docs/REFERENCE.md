@@ -284,6 +284,9 @@ their FFI paths, receipt filenames and shared retained notice inputs.
 
 `macos_source.MacOSSourceCheckout` runs the pinned producer of a reviewed SDK
 checkout. A host selects and verifies the checkout before calling it.
+Pass `product="example"` to build or verify the declared `example` product. Use the
+same selection with `manifest.macos_artifacts(root, product="example")` to read its bundle,
+receipt and source paths. Omitting the product selects all declarations.
 `verify()` uses the installed Rust release and existing tools.
 `prepare()` installs the pinned Rust release with both Darwin targets, installs
 the SDK's Python, uv and cbindgen, fetches locked Cargo dependencies and asks the

@@ -283,6 +283,7 @@ def build_key(producer, revision, tooling_inputs):
             "schema": 3,
             "revision": revision,
             "producer": producer.tooling_revision,
+            "product": producer.product,
             "tooling": tooling_inputs,
             "host": [platform.machine(), effective_probe("/usr/bin/sw_vers", "-buildVersion")],
             "xcode": [
