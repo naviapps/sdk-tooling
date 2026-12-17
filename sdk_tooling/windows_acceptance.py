@@ -21,12 +21,21 @@ def x64_environment(environment, *, configure=None):
     return host, env, tools
 
 
-def acceptance_source(root, *, match_actions=False, environment=None, require_fingerprint=True):
+def acceptance_source(
+    root,
+    *,
+    match_actions=False,
+    environment=None,
+    require_fingerprint=True,
+    isolated_checkout=False,
+):
     """Identify the exact clean checkout or captured Windows source snapshot."""
     env = os.environ if environment is None else environment
     captured = vm_environment.source_identity(env, require_fingerprint=require_fingerprint)
     if captured is None:
-        commit, dirty = checkout_status(root, env=env)
+        commit, dirty = checkout_status(
+            root, env=None if isolated_checkout else env, isolated=isolated_checkout
+        )
         if dirty:
             raise ValueError("Windows x64 acceptance requires a clean committed checkout")
         fingerprint = None

@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 from .artifacts import canonical_relative
+from .cargo import workspace_git_pins
 from .consumers import rust_c, rust_git, swiftpm
 from .manifest import read_section
 
@@ -114,10 +115,7 @@ def _c_fixture(config):
 
 def _git_dependencies(root, config):
     names = _strings(config.get("rust_git_dependencies", []), "rust_c.rust_git_dependencies")
-    if not names:
-        return {}
-    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
-    return {name: workspace["dependencies"][name] for name in names}
+    return workspace_git_pins(root, names)
 
 
 def _registry_dependencies(root, config):

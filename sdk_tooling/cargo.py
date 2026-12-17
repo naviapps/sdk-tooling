@@ -223,6 +223,22 @@ def git_package_identity(url, revision):
     return f"git+{url}?rev={revision}#{revision}"
 
 
+def workspace_git_pins(root, names):
+    """Read the selected Git dependency declarations from the workspace manifest."""
+    if not names:
+        return {}
+    try:
+        dependencies = tomllib.loads(_read(root / "Cargo.toml").decode("utf-8"))["workspace"][
+            "dependencies"
+        ]
+        pins = {name: dependencies[name] for name in names}
+    except (KeyError, TypeError):
+        raise ValueError("Select Git packages declared in Cargo workspace.dependencies") from None
+    if any(not isinstance(pin, dict) or not {"git", "rev"} <= pin.keys() for pin in pins.values()):
+        raise ValueError("Workspace Git dependencies must declare their URL and revision")
+    return pins
+
+
 def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment=None):
     """Locate exact Git packages in the producer's existing Cargo cache without fetching."""
     root = Path(root).resolve(strict=True)

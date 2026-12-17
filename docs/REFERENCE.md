@@ -732,7 +732,16 @@ mode, pass `--desktop` on an owned graphical worker to run the controller with
 the target executable and an evidence directory. The controller writes
 `desktop/result.json` in the receipt directory. The gate requires
 `"status": "passed"` and records the result and its SHA-256. With the optional
-fixture skipped, the receipt records `desktopFixture` as null.
+fixture skipped, the receipt records `desktopFixture` as null. Set
+`allow_hosted_desktop = false` when `--desktop` requires an owned worker outside
+GitHub Actions.
+
+Set `detached_source = true` to build from a shallow checkout of the exact clean
+local SDK revision, then stage only the two checked executables together. The
+gate rechecks both checkouts before publishing. `git_dependencies` lists
+packages declared in Cargo's `workspace.dependencies`. After the locked fetch,
+the gate verifies their resolved x64 checkouts against the manifest and lockfile
+and records the verified revisions under `gitSources`.
 
 Set `input_packages` to record the workspace lockfile, manifest and toolchain
 file, plus each selected package manifest and Rust files under its `src` and

@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+from pathlib import Path
 
 from .cargo_tools import source_root
 
@@ -44,7 +45,9 @@ def repository_environment(environment=None):
 
 def inspection_environment(env=None):
     if env is None:
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env = {
+            key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")
+        }
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
     return dict(env, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
 
@@ -76,3 +79,53 @@ def checkout_status(root, *pathspec, env=None, isolated=False):
             oid = record.removeprefix(b"# branch.oid ")
             revision = None if oid == b"(initial)" else oid.decode("ascii")
     return revision, False
+
+
+def verify_checkout_revision(root, revision):
+    """Require the exact clean checkout, independent of the caller's Git settings."""
+    location = subprocess.check_output(
+        ["git", *INSPECTION_OPTIONS, "rev-parse", "--show-toplevel"],
+        cwd=root,
+        env=inspection_environment(),
+        text=True,
+    ).rstrip("\r\n")
+    if Path(location).resolve(strict=True) != root or checkout_status(root, isolated=True) != (
+        revision,
+        False,
+    ):
+        raise ValueError("The SDK checkout differs from its accepted revision")
+
+
+def detached_checkout(source, revision, destination):
+    """Materialize only the selected commit from a clean local SDK checkout."""
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", revision):
+        raise ValueError("The SDK source requires a full commit SHA")
+    verify_checkout_revision(source, revision)
+    destination.mkdir()
+    environment = dict(inspection_environment(), GIT_ALLOW_PROTOCOL="file")
+
+    def git(*arguments):
+        subprocess.run(
+            ["git", *INSPECTION_OPTIONS, *arguments],
+            cwd=destination,
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+
+    object_format = "sha1" if len(revision) == 40 else "sha256"
+    git("init", "--quiet", "--template=", "--object-format=" + object_format)
+    git("config", "core.autocrlf", "false")
+    git("config", "core.longpaths", "true")
+    git(
+        "fetch",
+        "--quiet",
+        "--depth=1",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--",
+        source,
+        revision,
+    )
+    git("checkout", "--quiet", "--detach", revision)
+    verify_checkout_revision(destination, revision)

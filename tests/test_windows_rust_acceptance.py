@@ -1,6 +1,7 @@
 import json
 import os
 import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import call, patch
 
 from sdk_tooling import windows_rust_acceptance as driver
 from sdk_tooling.adapters import support_inputs
+from tests.git_fixtures import fixture_git
 
 COMMIT = "a" * 40
 FINGERPRINT = "b" * 64
@@ -215,9 +217,14 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         commands = []
 
         def run(command, *, cwd, env, check):
-            self.assertEqual(cwd, self.root)
             self.assertTrue(check)
             self.assertNotIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", env)
+            if command[0] == "cargo" or len(command) == 2:
+                self.assertEqual(cwd, self.root)
+                self.assertEqual(
+                    env.get("VM_RUNNER_ARTIFACTS_DIR"),
+                    self.environment.get("VM_RUNNER_ARTIFACTS_DIR"),
+                )
             commands.append(command)
             if command[:2] == ("cargo", "build"):
                 build = command[command.index("--target-dir") + 1] / TARGET / "debug/examples"
@@ -232,6 +239,8 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                 self.assertEqual((controller.name, child.name), (CONTROLLER, CHILD))
                 if evidence and report is not None:
                     (output,) = evidence
+                    self.assertEqual(cwd, controller.parent)
+                    self.assertEqual(env["VM_RUNNER_ARTIFACTS_DIR"], str(output.parent))
                     output.mkdir()
                     (output / "result.json").write_bytes(report)
                 if after_run:
@@ -270,6 +279,7 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
 
     def test_manifest_skips_or_records_the_optional_desktop_report(self):
         self.declare(report=True)
+        self.environment["GITHUB_ACTIONS"] = "true"
         commands = self.simulate_fixture()
         skipped = driver.accept_manifest(self.root, self.environment)
         self.assertEqual(len(commands), 4)
@@ -291,6 +301,129 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Owned window acceptance did not pass"):
             driver.accept_manifest(self.root, self.environment, desktop=True)
         self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def test_manifest_rejects_an_opted_out_hosted_desktop_before_host_setup(self):
+        self.declare(report=True)
+        with (self.root / "sdk-tooling.toml").open("a", encoding="utf-8") as manifest:
+            manifest.write("allow_hosted_desktop = false\n")
+        self.environment["GITHUB_ACTIONS"] = "true"
+        with self.assertRaisesRegex(ValueError, "requires? an owned interactive Windows desktop"):
+            driver.accept_manifest(self.root, self.environment, desktop=True)
+        self.select_environment.assert_not_called()
+        self.support.assert_not_called()
+
+    def test_detached_build_binds_workspace_pins_and_rejects_source_drift(self):
+        self.declare(report=True)
+        manifest = self.root / "sdk-tooling.toml"
+        manifest.write_text(
+            manifest.read_text()
+            + 'detached_source = true\ngit_dependencies = ["sdk", "sdk-windows"]\n',
+            encoding="utf-8",
+        )
+        revision = "1" * 40
+        pin = {"git": "https://example.invalid/sdk", "rev": revision}
+        (self.root / "Cargo.toml").write_text(
+            "[workspace.dependencies]\n"
+            f'sdk = {{ git = "{pin["git"]}", rev = "{revision}" }}\n'
+            f'sdk-windows = {{ git = "{pin["git"]}", rev = "{revision}" }}\n',
+            encoding="utf-8",
+        )
+        (self.root / ".gitignore").write_text("/local-only\n", encoding="utf-8")
+        fixture_git(self.root, "init", "--object-format=sha256")
+        fixture_git(self.root, "add", "--all")
+        fixture_git(self.root, "commit", "-m", "SDK source")
+        commit = fixture_git(self.root, "rev-parse", "HEAD")
+        (self.root / "local-only").touch()
+        evidence = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = {
+            "GITHUB_SHA": commit,
+            "GIT_CONFIG_GLOBAL": str(evidence / "gitconfig"),
+            "VM_RUNNER_ARTIFACTS_DIR": str(evidence),
+        }
+        real_run = subprocess.run
+
+        for failure in (None, "pin mismatch", "changed source"):
+            with self.subTest(failure=failure):
+                actions = []
+                tree = None
+
+                def run(command, *, cwd, env, check, **options):
+                    nonlocal tree
+                    if command[0] == "git":
+                        self.assertNotIn("GIT_DIR", env)
+                        self.assertNotIn("Git_Work_Tree", env)
+                        return real_run(command, cwd=cwd, env=env, check=check, **options)
+                    if command[0] == "cargo":
+                        tree = cwd
+                        self.assertNotEqual(cwd, self.root)
+                        self.assertFalse((cwd / "local-only").exists())
+                        self.assertEqual(env["GIT_CONFIG_GLOBAL"], environment["GIT_CONFIG_GLOBAL"])
+                        actions.append(command[1])
+                    if command[:2] == ("cargo", "build"):
+                        build = (
+                            command[command.index("--target-dir") + 1] / TARGET / "debug/examples"
+                        )
+                        build.mkdir(parents=True)
+                        header = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
+                        for name in (CONTROLLER, CHILD):
+                            (build / name).write_bytes(header)
+                        (build / "other.dll").touch()
+                        if failure == "changed source":
+                            (cwd / "Cargo.toml").write_text("# changed\n", encoding="utf-8")
+                    if command[0] != "cargo":
+                        controller, child, report = command
+                        actions.append("desktop")
+                        self.assertEqual(cwd, controller.parent)
+                        self.assertEqual(child.parent, controller.parent)
+                        self.assertCountEqual(
+                            [path.name for path in cwd.iterdir()], [CONTROLLER, CHILD]
+                        )
+                        self.assertEqual(env["VM_RUNNER_ARTIFACTS_DIR"], str(report.parent))
+                        report.mkdir()
+                        (report / "result.json").write_bytes(REPORT)
+
+                def verify_pins(root, pins, *, target, environment):
+                    actions.append("git pins")
+                    self.assertEqual(root, tree)
+                    self.assertEqual(pins, {"sdk": pin, "sdk-windows": pin})
+                    self.assertEqual(target, TARGET)
+                    self.assertEqual(environment["RUSTUP_AUTO_INSTALL"], "0")
+                    if failure == "pin mismatch":
+                        raise ValueError(failure)
+
+                previous_receipts = set(evidence.rglob("fixture-windows.json"))
+                with (
+                    patch.object(driver.subprocess, "run", side_effect=run),
+                    patch.object(driver.platform, "platform", return_value="Windows-fixture"),
+                    patch.object(driver, "locked_git_checkouts", side_effect=verify_pins),
+                    patch.dict(
+                        os.environ, {"GIT_DIR": "/elsewhere", "Git_Work_Tree": "/elsewhere"}
+                    ),
+                ):
+                    expected = ["fetch", "git pins"]
+                    if failure == "pin mismatch":
+                        with self.assertRaisesRegex(ValueError, failure):
+                            driver.accept_manifest(self.root, environment, desktop=True)
+                    else:
+                        expected.extend(("clippy", "test", "build"))
+                        if failure:
+                            with self.assertRaisesRegex(
+                                ValueError, "differs from its accepted revision"
+                            ):
+                                driver.accept_manifest(self.root, environment, desktop=True)
+                        else:
+                            receipt = driver.accept_manifest(self.root, environment, desktop=True)
+                            data = json.loads(receipt.read_bytes())
+                            self.assertEqual(data["source"], commit)
+                            self.assertEqual(
+                                data["gitSources"], {"sdk": revision, "sdk-windows": revision}
+                            )
+                            self.assertEqual(set(data["desktopExecutables"]), {CONTROLLER, CHILD})
+                            expected.append("desktop")
+                self.assertEqual(actions, expected)
+                self.assertFalse(tree.parent.exists())
+                if failure:
+                    self.assertEqual(set(evidence.rglob("fixture-windows.json")), previous_receipts)
 
     def test_manifest_rechecks_inputs_before_running_the_fixture(self):
         source = self.declare()

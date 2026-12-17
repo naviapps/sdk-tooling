@@ -12,7 +12,9 @@ from tempfile import mkdtemp
 
 from . import artifacts, vm_environment, windows
 from .adapters import support_inputs
+from .cargo import locked_git_checkouts, workspace_git_pins
 from .distribution import ordinary_file
+from .git_context import detached_checkout, verify_checkout_revision
 from .manifest import MANIFEST, parse_section, sdk_relative_path
 from .windows_acceptance import RID, TARGET, acceptance_source, x64_environment
 from .workspaces import temporary_workspace
@@ -51,9 +53,10 @@ class FixtureInventory:
 class RustAcceptance:
     """Check one pinned source and run its SDK-owned fixtures on Windows x64."""
 
-    def __init__(self, root, environment, *, disable_incremental=False):
+    def __init__(self, root, environment, *, disable_incremental=False, isolated_checkout=False):
         self.root = Path(root).resolve(strict=True)
         self._environment = environment
+        self._isolated_checkout = isolated_checkout
         self.commit, self._fingerprint = self._source_identity()
         self._support = support_inputs(self.root)
         self._output_parent = acceptance_output(self.root, environment)
@@ -62,8 +65,13 @@ class RustAcceptance:
         if disable_incremental:
             self.env["CARGO_INCREMENTAL"] = "0"
 
-    def run(self, *command, cwd=None):
-        subprocess.run(command, cwd=self.root if cwd is None else cwd, env=self.env, check=True)
+    def run(self, *command, cwd=None, env=None):
+        subprocess.run(
+            command,
+            cwd=self.root if cwd is None else cwd,
+            env=self.env if env is None else env,
+            check=True,
+        )
 
     def fetch(self, *cargo_selection, cwd=None):
         """Fetch the locked x64 graph before offline checks."""
@@ -113,7 +121,11 @@ class RustAcceptance:
 
     def _source_identity(self):
         return acceptance_source(
-            self.root, match_actions=True, environment=self._environment, require_fingerprint=False
+            self.root,
+            match_actions=True,
+            environment=self._environment,
+            require_fingerprint=False,
+            isolated_checkout=self._isolated_checkout,
         )
 
     def _require_ordinary_output(self):
@@ -124,7 +136,15 @@ class RustAcceptance:
 def _config(root, manifest):
     settings = parse_section(manifest, "checks").get("windows_rust")
     required = {"name", "check", "build", "controller", "target"}
-    optional = {"disable_incremental", "desktop_report", "input_packages", "acceptance"}
+    optional = {
+        "disable_incremental",
+        "desktop_report",
+        "input_packages",
+        "acceptance",
+        "detached_source",
+        "git_dependencies",
+        "allow_hosted_desktop",
+    }
     if (
         not isinstance(settings, dict)
         or required - settings.keys()
@@ -134,7 +154,7 @@ def _config(root, manifest):
     name = settings["name"]
     if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", name):
         raise ValueError("Windows Rust acceptance name must be lowercase and hyphenated")
-    for key in ("check", "build", "input_packages", "acceptance"):
+    for key in ("check", "build", "input_packages", "acceptance", "git_dependencies"):
         if key in settings and (
             not isinstance(settings[key], list)
             or not settings[key]
@@ -144,7 +164,7 @@ def _config(root, manifest):
             )
         ):
             raise ValueError(f"Windows Rust acceptance {key} must be a nonempty array of strings")
-    for key in ("desktop_report", "disable_incremental"):
+    for key in ("desktop_report", "disable_incremental", "detached_source", "allow_hosted_desktop"):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"Windows Rust acceptance {key} must be a boolean")
     for key in ("controller", "target"):
@@ -175,7 +195,9 @@ def _rust_inputs(root, packages):
 
 
 def _desktop_report(acceptance, controller, target, evidence):
-    acceptance.run(controller, target, evidence)
+    env = acceptance.env.copy()
+    vm_environment.set_value(env, vm_environment.Variable.ARTIFACTS_DIR, evidence.parent)
+    acceptance.run(controller, target, evidence, cwd=controller.parent, env=env)
     data = ordinary_file(evidence, "result.json").read_bytes()
     result = json.loads(data)
     if not isinstance(result, dict) or result.get("status") != "passed":
@@ -187,45 +209,80 @@ def accept_manifest(root, environment, *, desktop=False):
     """Run the Rust checks and the declared owned fixture and publish verified evidence."""
     root = Path(root).resolve(strict=True)
     manifest = ordinary_file(root, MANIFEST).read_bytes()
-    settings = _config(root, manifest.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+    manifest_text = _manifest_text(manifest)
+    settings = _config(root, manifest_text)
     name = settings["name"]
     with_report = settings.get("desktop_report", False)
     if desktop and not with_report:
         raise ValueError("--desktop requires a declared Windows Rust desktop report")
+    if (
+        desktop
+        and not settings.get("allow_hosted_desktop", True)
+        and environment.get("GITHUB_ACTIONS") == "true"
+    ):
+        raise ValueError("Desktop effects require an owned interactive Windows desktop")
+    detached = settings.get("detached_source", False)
     packages = settings.get("input_packages", ())
-    inputs = _rust_inputs(root, packages) if packages else None
     acceptance = RustAcceptance(
-        root, environment, disable_incremental=settings.get("disable_incremental", False)
+        root,
+        environment,
+        disable_incremental=settings.get("disable_incremental", False),
+        isolated_checkout=detached,
     )
     source_changed = "Windows Rust sources or tools changed during acceptance"
     if acceptance._support.get(MANIFEST) != hashlib.sha256(manifest).hexdigest():
         raise ValueError(source_changed)
 
-    def verify_sources():
+    def verify_original():
         acceptance.verify_source(source_changed)
-        if packages and _rust_inputs(root, packages) != inputs:
-            raise ValueError(source_changed)
+        if detached:
+            verify_checkout_revision(root, acceptance.commit)
 
     fields = {}
-    if packages:
-        fields["rustInputs"] = inputs
     if "acceptance" in settings:
         fields["acceptance"] = settings["acceptance"]
     if with_report:
         fields["desktopFixture"] = None
     output = None
 
-    acceptance.fetch()
-    acceptance.check(*settings["check"])
-    with temporary_workspace(None, prefix="sdk-x64-") as build:
-        build = build.resolve()
-        acceptance.build(*settings["build"], target_dir=build)
+    with temporary_workspace(None, prefix="sdk-x64-") as workspace:
+        workspace = workspace.resolve()
+        source = root
+        if detached:
+            source = workspace / "source"
+            detached_checkout(root, acceptance.commit, source)
+            if _manifest_text(ordinary_file(source, MANIFEST).read_bytes()) != manifest_text:
+                raise ValueError(source_changed)
+        inputs = _rust_inputs(source, packages) if packages else None
+        if packages:
+            fields["rustInputs"] = inputs
+
+        def verify_build_source():
+            if detached:
+                verify_checkout_revision(source, acceptance.commit)
+            if packages and _rust_inputs(source, packages) != inputs:
+                raise ValueError(source_changed)
+
+        pins = workspace_git_pins(source, settings.get("git_dependencies", ()))
+        acceptance.fetch(cwd=source)
+        if pins:
+            locked_git_checkouts(source, pins, target=TARGET, environment=acceptance.env)
+            fields["gitSources"] = {package: pin["rev"] for package, pin in pins.items()}
+        acceptance.check(*settings["check"], cwd=source)
+        build = workspace / "target"
+        acceptance.build(*settings["build"], target_dir=build, cwd=source)
         controller, target = (
             fixture_executable(build / TARGET, settings[key]) for key in ("controller", "target")
         )
+        if detached:
+            candidate = workspace / "consumer"
+            controller, target = (
+                artifacts.stage_native(path, candidate / path.name) for path in (controller, target)
+            )
         inventory = FixtureInventory(controller.parent, (controller, target))
         if not with_report or desktop:
-            verify_sources()
+            verify_original()
+            verify_build_source()
             if with_report:
                 output = acceptance.output(f"{name}-")
                 fields["desktopFixture"] = _desktop_report(
@@ -234,8 +291,9 @@ def accept_manifest(root, environment, *, desktop=False):
             else:
                 acceptance.run(controller, target)
         inventory.verify_unchanged("Windows Rust fixture executables changed during acceptance")
+        verify_build_source()
 
-    verify_sources()
+    verify_original()
     output = output or acceptance.output(f"{name}-")
     receipt = output / f"{name}.json"
     acceptance.write_receipt(receipt, {"desktopExecutables": inventory.hashes, **fields})
@@ -244,10 +302,14 @@ def accept_manifest(root, environment, *, desktop=False):
     return receipt
 
 
+def _manifest_text(data):
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def accept_command(args, *, root):
     if sys.platform != "win32":
         raise SystemExit("Use an owned Windows worker for runtime acceptance")
     try:
         accept_manifest(root, os.environ, desktop=args.desktop)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from None
