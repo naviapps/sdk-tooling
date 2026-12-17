@@ -27,6 +27,7 @@ DEPENDENCY_URL = "https://git.example.net/team/libs/dependency"
 FRAMEWORK = Path("Artifacts/CFixture.xcframework/macos-arm64_x86_64/CFixture.framework")
 HEADER = "fixture.h"
 C_RECEIPT = "Artifacts/native-build.json"
+FIXTURE_RUSTC_REPORT = "release: 1.99.1\nhost: aarch64-apple-darwin\n"
 INSPECTOR_INPUTS = {
     path.as_posix(): file_sha256(Path(__file__).resolve().parents[1] / path)
     for path in (MACHO_INSPECTOR, C_HEADER_SOURCE)
@@ -204,6 +205,8 @@ class InstalledConsumersTests(unittest.TestCase):
             ).encode()
 
         def cargo(command, *, cwd, env):
+            if command[1] == "-vV":
+                return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
             cache = Path(env["CARGO_HOME"])
             self.assertNotEqual(cache, producer_cache)
             if command[1] == "fetch":
@@ -356,6 +359,8 @@ class InstalledConsumersTests(unittest.TestCase):
         calls = []
 
         def cargo(command, *, cwd, env):
+            if command[1] == "-vV":
+                return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
             calls.append(command[1])
             marker = Path(env["CARGO_HOME"]) / "Cargo.toml"
             if command[1] == "fetch":
@@ -810,7 +815,7 @@ class InstalledConsumersTests(unittest.TestCase):
             actions.append(action)
             if action == "-vV":
                 self.assertNotIn("CARGO_HOME", env)
-                return SimpleNamespace(stdout="release: 1.99.1\nhost: aarch64-apple-darwin\n")
+                return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
             cache = Path(env["CARGO_HOME"])
             caches.add(cache)
             if action == "fetch":
@@ -963,6 +968,11 @@ class InstalledConsumersTests(unittest.TestCase):
         def fake_cargo(command, *, cwd, env):
             action = command[1]
             events.append(action)
+            if action == "-vV":
+                self.prepare_verifier.assert_not_called()
+                self.assertNotIn("CARGO_HOME", env)
+                self.assertNotIn("RUSTUP_AUTO_INSTALL", env)
+                return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
             if action == "fetch":
                 self.prepare_verifier.assert_called_once()
                 self.assertNotIn("CARGO_HOME", self.prepare_verifier.call_args.args[2])
@@ -1011,7 +1021,7 @@ class InstalledConsumersTests(unittest.TestCase):
         self.assertEqual(evidence["state"], "failed")
         self.assertEqual(evidence["rust"]["gitIdentity"], identity)
         self.assertEqual(evidence["rust"]["cargoLockSHA256"], hashlib.sha256(lock).hexdigest())
-        self.assertEqual(events, ["fetch", "metadata", "run"])
+        self.assertEqual(events, ["-vV", "fetch", "metadata", "run"])
         self.assertTrue(work_dirs and not any(path.exists() for path in work_dirs))
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")

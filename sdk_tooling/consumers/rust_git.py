@@ -214,12 +214,8 @@ def _rust_manifest(fixture, verifier, records, *, registry=None):
     return f"{header.rstrip()}\n\n{generated}"
 
 
-def _prepare_identity_verifier(work, rustc, env, target=None, *, compiler_verified=False):
+def _prepare_identity_verifier(work, rustc, env, target=None):
     """Compile the immutable tooling source before creating the client's Cargo home."""
-    if not compiler_verified:
-        version = _run([rustc, "-vV"], cwd=work, env=env).stdout.splitlines()
-        if f"release: {env['RUSTUP_TOOLCHAIN']}" not in version:
-            raise ValueError("The prepared Rust compiler differs from the SDK pin")
     source_root = cargo_tools.source_root()
     source = source_root / "crates/cargo-consumer-identity/src/main.rs"
     executable = work / (
@@ -434,10 +430,7 @@ def _run_rust(
     rustc = "rustc"
     if windows_architecture:
         windows_host = windows.host_architecture()
-        if windows_host != windows_architecture and (windows_host, windows_architecture) != (
-            "arm64",
-            "x64",
-        ):
+        if not windows.supports_target(windows_host, windows_architecture):
             raise ValueError("Select the native Windows Rust target or x64 on ARM64")
         env, _ = windows.native_msvc_environment(
             windows_host, environment=env, target_architecture=windows_architecture
@@ -453,12 +446,13 @@ def _run_rust(
     cargo = shutil.which("cargo", path=env["PATH"])
     if not cargo:
         raise ValueError("Select the SDK's Rust toolchain before running the Rust consumer")
-    host_target = None
     if modes or target:
         env["RUSTUP_AUTO_INSTALL"] = "0"
-        version = run([rustc, "-vV"], cwd=work, env=env).stdout.splitlines()
-        if f"release: {env['RUSTUP_TOOLCHAIN']}" not in version:
-            raise ValueError("The prepared Rust compiler differs from the SDK pin")
+    version = run([rustc, "-vV"], cwd=work, env=env).stdout.splitlines()
+    if f"release: {env['RUSTUP_TOOLCHAIN']}" not in version:
+        raise ValueError("The prepared Rust compiler differs from the SDK pin")
+    host_target = None
+    if modes or target:
         host_target = next(
             (line.removeprefix("host: ") for line in version if line.startswith("host: ")), None
         )
@@ -471,9 +465,7 @@ def _run_rust(
             ).stdout.strip(),
             target,
         )
-    verifier = _prepare_identity_verifier(
-        work, rustc, env.copy(), target, compiler_verified=bool(modes or target)
-    )
+    verifier = _prepare_identity_verifier(work, rustc, env.copy(), target)
     cargo_home = work / "cargo-home"
     cargo_home.mkdir()
     env.update(

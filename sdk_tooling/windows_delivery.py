@@ -1,6 +1,5 @@
 """Build and accept native Windows x64 artifacts."""
 
-import os
 import platform
 import re
 import shutil
@@ -15,14 +14,14 @@ from . import artifacts, c_compiler, c_headers, rust_tools, vm_environment, wind
 from .adapters import support_inputs
 from .distribution import ordinary_file
 from .ffi import CARGO_BUILD_RECEIPT, NOTICE_TARGETS
-from .git_context import checkout_status
 from .manifest import read_section
 from .native_plan import ffi_product, sdk_relative_path
 from .registry_sources import RegistryArchiveIndex
+from .windows_acceptance import RID as RID
+from .windows_acceptance import TARGET as TARGET
+from .windows_acceptance import acceptance_source as acceptance_source
+from .windows_acceptance import x64_environment
 from .workspaces import temporary_workspace
-
-TARGET = windows.MSVC_TARGETS["x64"]
-RID = "win-x64"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -60,24 +59,6 @@ def stage_verified_library(native, built, candidate, receipt, tooling=artifacts)
         tooling.stage_native(built / name, candidate / name, expected_sha256=digest)
         for name, digest in expected.items()
     )
-
-
-def acceptance_source(root, *, match_actions=False, environment=None, require_fingerprint=True):
-    """Identify the exact clean checkout or captured Windows source snapshot."""
-    env = os.environ if environment is None else environment
-    captured = vm_environment.source_identity(env, require_fingerprint=require_fingerprint)
-    if captured is None:
-        commit, dirty = checkout_status(root, env=env)
-        if dirty:
-            raise ValueError("Windows x64 acceptance requires a clean committed checkout")
-        fingerprint = None
-    else:
-        commit, fingerprint = captured
-    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit or ""):
-        raise ValueError("Windows x64 acceptance requires the full source commit SHA")
-    if match_actions and env.get("GITHUB_SHA", commit) != commit:
-        raise ValueError("Windows x64 acceptance source differs from the Actions revision")
-    return commit, fingerprint
 
 
 def _ordinary_path(path):
@@ -297,16 +278,9 @@ class _AcceptanceSession:
         build_only=False,
     ):
         self.root = Path(root).resolve(strict=True)
-        self.host = windows.host_architecture()
-        env, self.tools = windows.native_msvc_environment(
-            self.host, environment, target_architecture="x64"
+        self.host, self.env, self.tools = x64_environment(
+            environment, configure=configure_environment
         )
-        # Native Windows and its x64 emulation run the accepted target directly.
-        env.pop("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", None)
-        if configure_environment is not None:
-            env = configure_environment(env)
-        env["RUSTUP_AUTO_INSTALL"] = "0"
-        self.env = env
         self._require_fingerprint = require_fingerprint
         self.source = None if build_only else self.source_identity()
         self.support = support_inputs(self.root)

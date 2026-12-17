@@ -14,7 +14,7 @@ from . import artifacts, vm_environment, windows
 from .adapters import support_inputs
 from .distribution import ordinary_file
 from .manifest import MANIFEST, read_section, sdk_relative_path
-from .windows_delivery import RID, TARGET, acceptance_source, locked_fetch_args
+from .windows_acceptance import RID, TARGET, acceptance_source, x64_environment
 from .workspaces import temporary_workspace
 
 
@@ -58,13 +58,7 @@ class RustAcceptance:
         self._support = support_inputs(self.root)
         self._output_parent = acceptance_output(self.root, environment)
         self._require_ordinary_output()
-        self.host = windows.host_architecture()
-        self.env, _ = windows.native_msvc_environment(
-            self.host, environment, target_architecture="x64"
-        )
-        # Native Windows and its x64 emulation execute the x64 tests directly.
-        self.env.pop("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", None)
-        self.env["RUSTUP_AUTO_INSTALL"] = "0"
+        self.host, self.env, _ = x64_environment(environment)
         if disable_incremental:
             self.env["CARGO_INCREMENTAL"] = "0"
 
@@ -73,7 +67,7 @@ class RustAcceptance:
 
     def fetch(self, *cargo_selection, cwd=None):
         """Fetch the locked x64 graph before offline checks."""
-        self.run(*locked_fetch_args(notice_targets=()), *cargo_selection, cwd=cwd)
+        self.run("cargo", "fetch", "--locked", "--target", TARGET, *cargo_selection, cwd=cwd)
 
     def check(self, *cargo_selection, cwd=None):
         """Lint and test the SDK's selected Rust packages on Windows x64."""

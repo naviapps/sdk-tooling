@@ -1,0 +1,39 @@
+"""Select the host tools and source identity shared by Windows x64 checks."""
+
+import os
+import re
+
+from . import vm_environment, windows
+from .git_context import checkout_status
+
+TARGET = windows.MSVC_TARGETS["x64"]
+RID = "win-x64"
+
+
+def x64_environment(environment, *, configure=None):
+    host = windows.host_architecture()
+    env, tools = windows.native_msvc_environment(host, environment, target_architecture="x64")
+    # Native Windows and its x64 emulation run the accepted target directly.
+    env.pop("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", None)
+    if configure is not None:
+        env = configure(env)
+    env["RUSTUP_AUTO_INSTALL"] = "0"
+    return host, env, tools
+
+
+def acceptance_source(root, *, match_actions=False, environment=None, require_fingerprint=True):
+    """Identify the exact clean checkout or captured Windows source snapshot."""
+    env = os.environ if environment is None else environment
+    captured = vm_environment.source_identity(env, require_fingerprint=require_fingerprint)
+    if captured is None:
+        commit, dirty = checkout_status(root, env=env)
+        if dirty:
+            raise ValueError("Windows x64 acceptance requires a clean committed checkout")
+        fingerprint = None
+    else:
+        commit, fingerprint = captured
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit or ""):
+        raise ValueError("Windows x64 acceptance requires the full source commit SHA")
+    if match_actions and env.get("GITHUB_SHA", commit) != commit:
+        raise ValueError("Windows x64 acceptance source differs from the Actions revision")
+    return commit, fingerprint
