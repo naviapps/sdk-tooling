@@ -309,6 +309,7 @@ class _AcceptanceSession:
         self._require_fingerprint = require_fingerprint
         self.source = None if build_only else self.source_identity()
         self.support = support_inputs(self.root)
+        self.archive_index = RegistryArchiveIndex()
 
     def run(self, *command, cwd=None, timeout=None):
         subprocess.run(command, cwd=cwd or self.root, env=self.env, check=True, timeout=timeout)
@@ -465,7 +466,7 @@ def _accept_product(
     artifact_options = {
         "output_root": root / ".native-build/windows" / product if product is not None else None,
         "source_inputs": acceptance.source_inputs,
-        "archive_index": RegistryArchiveIndex(),
+        "archive_index": session.archive_index,
     }
     with windows._built_artifact(
         native,

@@ -528,17 +528,18 @@ class CargoTests(unittest.TestCase):
         archive_index = registry_sources.RegistryArchiveIndex()
 
         def inspect():
-            return registry_sources.inspect_registry_source(
-                crate, "public-dep", "1.2.3", checksum, archive_index=archive_index
-            )
+            inputs = registry_sources.RegistryInputs(archive_index)
+            return inputs.inspect(self.registry, {"checksum": checksum})
 
-        registry, manifest = inspect()
-        expected = registry.files.copy()
-        registry.files.clear()
-        manifest.clear()
-        registry, manifest = inspect()
-        self.assertEqual(registry.files, expected)
-        self.assertEqual(manifest["name"], "public-dep")
+        with patch.object(registry_sources.tarfile, "open", wraps=tarfile.open) as unpack:
+            registry, manifest = inspect()
+            expected = registry.files.copy()
+            registry.files.clear()
+            manifest.clear()
+            registry, manifest = inspect()
+            self.assertEqual(registry.files, expected)
+            self.assertEqual(manifest["name"], "public-dep")
+            unpack.assert_called_once()
 
         archive.write_bytes(contents + b"changed")
         with self.assertRaisesRegex(ValueError, "locked checksum"):

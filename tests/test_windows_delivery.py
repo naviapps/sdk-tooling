@@ -633,7 +633,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         build_calls = self.windows["_built_artifact"].call_args_list
         first, second = [call.kwargs for call in build_calls]
         self.assertIs(first["receipt_tool"], second["receipt_tool"])
-        self.assertIsNot(first["archive_index"], second["archive_index"])
+        self.assertIs(first["archive_index"], second["archive_index"])
         for kind, product in products.items():
             evidence = json.loads((self.evidence / f"{kind}.json").read_text())
             export = self.evidence / "sdk-windows" / kind / windows_delivery.RID

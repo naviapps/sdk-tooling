@@ -229,7 +229,7 @@ def _index_verified_archive(content: bytes, directory: str) -> tuple[dict[str, s
 
 
 class RegistryArchiveIndex:
-    """Reuse locked archive member hashes within one build."""
+    """Reuse member hashes for verified registry archives."""
 
     def __init__(self):
         self._entries = {}
