@@ -948,6 +948,8 @@ class InstalledConsumersTests(unittest.TestCase):
         report = self.work / "evidence.json"
         events = []
         work_dirs = []
+        verifier = Mock(wraps=type(self).verifier)
+        self.prepare_verifier.return_value = verifier
         original = rust_git._run_rust
 
         def fake_cargo(command, *, cwd, env):
@@ -1007,6 +1009,10 @@ class InstalledConsumersTests(unittest.TestCase):
         self.assertEqual(evidence["rust"]["gitIdentity"], identity)
         self.assertEqual(evidence["rust"]["cargoLockSHA256"], hashlib.sha256(lock).hexdigest())
         self.assertEqual(events, ["-vV", "metadata", "run"])
+        self.assertEqual(
+            [call.args[0] for call in verifier.call_args_list],
+            ["fixture-dependencies", "Cargo.lock and metadata"],
+        )
         self.assertTrue(work_dirs and not any(path.exists() for path in work_dirs))
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")

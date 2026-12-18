@@ -11,6 +11,7 @@ use std::{
 mod pe_header;
 
 const PUBLIC_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const LOCK_AND_METADATA: &str = "Cargo.lock and metadata";
 const WINDOWS_METADATA: &str = "Windows Cargo metadata";
 
 struct Package<'a> {
@@ -33,19 +34,20 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
     let mut fields = input.split('\0');
     let mode = operation.strip_suffix(" mode");
     let operation = mode.unwrap_or(operation);
-    let label = if operation == WINDOWS_METADATA {
-        "Cargo metadata"
-    } else {
-        operation
+    let label = match operation {
+        LOCK_AND_METADATA if mode.is_none() => "Cargo metadata",
+        WINDOWS_METADATA => "Cargo metadata",
+        _ => operation,
     };
     let roots = match label {
         "Cargo.lock" if mode.is_none() => None,
         "Cargo metadata" => Some([
-            evidence_root(fields.next().unwrap_or_default())?,
-            evidence_root(fields.next().unwrap_or_default())?,
+            fields.next().unwrap_or_default(),
+            fields.next().unwrap_or_default(),
         ]),
         _ => return Err("Invalid Cargo evidence label".into()),
     };
+    let mut locked_packages = Vec::new();
     let mut packages = Vec::new();
     let mut git = BTreeMap::new();
     let mut registry = Vec::new();
@@ -69,6 +71,15 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
                 exact_registry_version(version)
                     .ok_or("Invalid pinned Cargo fixture registry version")?,
             )),
+            ("locked-package", name, source, version, "") if operation == LOCK_AND_METADATA => {
+                locked_packages.push(Package {
+                    id: "",
+                    name,
+                    source,
+                    version,
+                    manifest: "",
+                });
+            }
             ("package", name, source, version, manifest)
                 if roots.is_none() == manifest.is_empty() =>
             {
@@ -95,36 +106,14 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
             _ => return Err("Invalid Cargo package evidence record".into()),
         }
     }
-    let names: BTreeSet<_> = packages.iter().map(|package| package.name).collect();
-    git.retain(|name, (_, optional)| !*optional || names.contains(name));
-    let allowed: BTreeSet<_> = git.values().map(|(source, _)| *source).collect();
-    let invalid_git =
-        || format!("The client {label} must retain the exact public SDK Git identities");
-    let mut visited = BTreeSet::new();
-    for package in &packages {
-        if let Some((source, _)) = git.get(package.name)
-            && (*source != package.source || !visited.insert(package.name))
-        {
-            return Err(invalid_git());
-        }
-        if package.source.starts_with("git+") && !allowed.contains(package.source) {
-            return Err(invalid_git());
-        }
+    if operation == LOCK_AND_METADATA {
+        verify_identities("Cargo.lock", &locked_packages, &git, &registry)?;
     }
-    if visited.len() != git.len() {
-        return Err(invalid_git());
-    }
-    for (name, version) in registry {
-        let mut matching = packages.iter().filter(|package| package.name == name);
-        let exact = matching
-            .next()
-            .is_some_and(|package| package.version == version && package.source == PUBLIC_REGISTRY);
-        if !exact || matching.next().is_some() {
-            return Err(format!(
-                "The client {label} must retain the pinned crates.io dependency {name}"
-            ));
-        }
-    }
+    let roots = match roots {
+        Some([client, cache]) => Some([evidence_root(client)?, evidence_root(cache)?]),
+        None => None,
+    };
+    verify_identities(label, &packages, &git, &registry)?;
     if let Some(roots) = roots {
         for package in &packages {
             let path = evidence_path(package.manifest)?;
@@ -148,6 +137,47 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
     } else {
         Verification::Identity
     })
+}
+
+fn verify_identities(
+    label: &str,
+    packages: &[Package<'_>],
+    git: &BTreeMap<&str, (&str, bool)>,
+    registry: &[(&str, &str)],
+) -> Result<(), String> {
+    let invalid_git =
+        || format!("The client {label} must retain the exact public SDK Git identities");
+    let mut allowed = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    for package in packages {
+        if let Some((source, _)) = git.get(package.name) {
+            if *source != package.source || !visited.insert(package.name) {
+                return Err(invalid_git());
+            }
+            allowed.insert(*source);
+        }
+    }
+    if git
+        .iter()
+        .any(|(name, (_, optional))| !optional && !visited.contains(name))
+        || packages
+            .iter()
+            .any(|package| package.source.starts_with("git+") && !allowed.contains(package.source))
+    {
+        return Err(invalid_git());
+    }
+    for &(name, version) in registry {
+        let mut matching = packages.iter().filter(|package| package.name == name);
+        let exact = matching
+            .next()
+            .is_some_and(|package| package.version == version && package.source == PUBLIC_REGISTRY);
+        if !exact || matching.next().is_some() {
+            return Err(format!(
+                "The client {label} must retain the pinned crates.io dependency {name}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn evidence_path(value: &str) -> Result<PathBuf, String> {
@@ -566,7 +596,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{PUBLIC_REGISTRY as PUBLIC, fixture_dependencies, verify};
+    use super::{LOCK_AND_METADATA, PUBLIC_REGISTRY as PUBLIC, fixture_dependencies, verify};
 
     const PRIMARY: &str = "git+https://github.com/naviapps/sdk.git?rev=aaa#aaa";
     const EXTRA: &str = "git+https://github.com/naviapps/extra.git?rev=bbb#bbb";
@@ -584,18 +614,50 @@ mod tests {
         let root = env!("CARGO_MANIFEST_DIR");
         let manifest = std::path::Path::new(root).join("Cargo.toml");
         let mut fields = Vec::new();
-        if label == "Cargo metadata" {
+        let metadata = matches!(label, "Cargo metadata" | LOCK_AND_METADATA);
+        if metadata {
             fields.extend([root, root]);
         }
         for record in records {
             fields.extend(record);
-            fields.push(if label == "Cargo metadata" && record[0] == "package" {
+            fields.push(if metadata && record[0] == "package" {
                 manifest.to_str().unwrap()
             } else {
                 ""
             });
         }
         verify(label, &fields.join("\0")).map(|_| ())
+    }
+
+    #[test]
+    fn checks_lock_and_metadata_independently_against_the_same_pins() {
+        let records = [
+            ["git", "producer", PRIMARY, ""],
+            ["registry", "library", PUBLIC, "=1.0.0"],
+            ["locked-package", "producer", PRIMARY, "0.1.0"],
+            ["locked-package", "library", PUBLIC, "1.0.0"],
+            ["package", "producer", PRIMARY, "0.1.0"],
+            ["package", "library", PUBLIC, "1.0.0"],
+        ];
+        assert_eq!(verify_evidence(LOCK_AND_METADATA, &records), Ok(()));
+        for (label, producer, library) in [("Cargo.lock", 2, 3), ("Cargo metadata", 4, 5)] {
+            let mut wrong_git = records;
+            wrong_git[producer][2] = EXTRA;
+            assert_eq!(
+                verify_evidence(LOCK_AND_METADATA, &wrong_git),
+                Err(format!(
+                    "The client {label} must retain the exact public SDK Git identities"
+                ))
+            );
+            let mut wrong_registry = records;
+            wrong_registry[library][3] = "2.0.0";
+            assert_eq!(
+                verify_evidence(LOCK_AND_METADATA, &wrong_registry),
+                Err(format!(
+                    "The client {label} must retain the pinned crates.io dependency library"
+                ))
+            );
+        }
     }
 
     #[test]

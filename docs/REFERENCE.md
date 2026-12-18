@@ -957,6 +957,8 @@ writable path.
 The fresh, file-only Git configuration contains the declared mirrors. The lock
 and metadata accept Git packages only from the exact declared SDK revisions,
 including workspace crates from those revisions.
+For a single unfiltered consumer, one Cargo metadata command produces both
+records and the Rust verifier checks both against the same pins in one invocation.
 
 The Rust consumer compiles the package identity verifier from the selected
 tooling checkout with the pinned Rust compiler before creating the fresh Cargo
@@ -970,7 +972,7 @@ fixture owns its API and feature assertions.
 For a client that needs one public registry library, declare its exact version
 and explicit features through `rust_registry_dependencies`. Cargo's lock and
 metadata must record the selected version from crates.io. This uses the same
-fresh client cache, initial fetch and locked offline execution as the other Rust
+fresh client cache, initial resolution and locked offline execution as the other Rust
 fixtures.
 
 Use `[checks.rust_c.rust_modes.<name>]` to declare each fixture feature selection.

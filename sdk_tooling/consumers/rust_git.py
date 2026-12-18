@@ -292,6 +292,27 @@ def _dependency_records(packages, expected, *, dependencies=None, optional=(), r
     return records
 
 
+def _package_fields(
+    entries, *, kind="package", include_manifest=False, include_id=False, binary_root=None
+):
+    for entry in entries:
+        yield from (
+            kind,
+            entry["name"],
+            entry.get("source") or "",
+            entry.get("version") or "",
+            entry["manifest_path"] if include_manifest else "",
+        )
+        if include_id:
+            package_id = entry.get("id")
+            yield package_id if isinstance(package_id, str) and "\0" not in package_id else ""
+        if binary_root and entry.get("id") == binary_root:
+            yield from ("fixture", entry.get("default_run") or "", "", "", "")
+            for target in entry.get("targets", ()):
+                if "bin" in target["kind"]:
+                    yield from ("bin", target["name"], "", "", "")
+
+
 def _verify_packages(
     verifier,
     entries,
@@ -304,34 +325,23 @@ def _verify_packages(
     registry=None,
     binary_root=None,
     graph=(),
+    locked_packages=None,
 ):
     evidence = list(map(str, roots))
     for record in _dependency_records(
         packages, expected, dependencies=dependencies, optional=optional, registry=registry
     ):
         evidence.extend((*record, ""))
-    for entry in entries:
-        evidence.extend(
-            (
-                "package",
-                entry["name"],
-                entry.get("source") or "",
-                entry.get("version") or "",
-                entry["manifest_path"] if roots else "",
-            )
+    evidence.extend(
+        _package_fields(
+            entries, include_manifest=bool(roots), include_id=bool(graph), binary_root=binary_root
         )
-        if graph:
-            package_id = entry.get("id")
-            evidence.append(
-                package_id if isinstance(package_id, str) and "\0" not in package_id else ""
-            )
-        if binary_root and entry.get("id") == binary_root:
-            evidence.extend(("fixture", entry.get("default_run") or "", "", "", ""))
-            for target in entry.get("targets", ()):
-                if "bin" in target["kind"]:
-                    evidence.extend(("bin", target["name"], "", "", ""))
+    )
     operation = "Cargo metadata" if roots else "Cargo.lock"
-    if binary_root is not None:
+    if locked_packages is not None:
+        operation = "Cargo.lock and metadata"
+        evidence.extend(_package_fields(locked_packages, kind="locked-package"))
+    elif binary_root is not None:
         operation = f"Windows {operation}"
     if graph:
         operation += " mode"
@@ -547,14 +557,15 @@ def _run_rust(
         default_metadata = run(metadata_command, cwd=client, env=env).stdout
     lock = (client / "Cargo.lock").read_bytes()
     locked_packages = tomllib.loads(lock.decode())["package"]
-    _verify_packages(
-        verifier,
-        locked_packages,
-        packages,
-        expected,
-        dependencies=extra_identities,
-        registry=registry_dependencies,
-    )
+    if default_metadata is None:
+        _verify_packages(
+            verifier,
+            locked_packages,
+            packages,
+            expected,
+            dependencies=extra_identities,
+            registry=registry_dependencies,
+        )
     owned = work / "files"
     owned.mkdir()
     outputs = {}
@@ -602,6 +613,7 @@ def _run_rust(
                 registry=registry_dependencies,
                 binary_root=package_id,
                 graph=graph,
+                locked_packages=locked_packages if default_metadata is not None else None,
             )
         except _NormalGraphError:
             resolved(tree, expected, lock, metadata, mode=mode, **host_evidence)
