@@ -1,6 +1,7 @@
 """Run consumer checks from an SDK-owned description."""
 
 import re
+import sys
 import tomllib
 from pathlib import Path
 
@@ -135,10 +136,16 @@ def _rust_modes(config, packages):
 
 
 def rust_c_command(args, *, root):
-    _check_rust_consumer(root=root, args=args)
+    try:
+        _check_rust_consumer(root=root, args=args)
+    except rust_git.ConsumerPreparationError as error:
+        print(error, file=sys.stderr)
+        return 1
 
 
-def _check_rust_consumer(*, root, args=None, argv=None, _msvc_environment=None):
+def _check_rust_consumer(
+    *, root, args=None, argv=None, _msvc_environment=None, _registry_executable=None
+):
     root = Path(root).resolve(strict=True)
     config = _section(root, "rust_c")
     if "c" in config:
@@ -164,6 +171,7 @@ def _check_rust_consumer(*, root, args=None, argv=None, _msvc_environment=None):
         args=args,
         argv=argv,
         _msvc_environment=_msvc_environment,
+        _registry_executable=_registry_executable,
     )
 
 

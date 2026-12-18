@@ -702,7 +702,8 @@ fn main() {
             self.assertEqual((revision, sdk_tree), (COMMIT, tree))
             self.assertEqual(options["windows_architecture"], "x64")
             self.assertEqual(options["_msvc_environment"]["PATH"], "selected MSVC environment")
-            resolved(tree, git_identity, lock, metadata, windows_host="arm64")
+            self.assertEqual(options["_registry_executable"].stem, "sdk-cargo-registry")
+            resolved(tree, git_identity, lock, json.dumps(metadata), 1, windows_host="arm64")
             return "consumer passed\n"
 
         with (
@@ -777,8 +778,10 @@ fn main() {
         self.declare_probe_workspace()
         lock = None
 
-        def run_consumer(*, root, argv, _msvc_environment):
+        def run_consumer(*, root, argv, _msvc_environment, _registry_executable):
             nonlocal lock
+            self.assertEqual(_registry_executable.stem, "sdk-cargo-registry")
+            self.assertTrue(_registry_executable.is_file())
             report = Path(argv[argv.index("--evidence") + 1])
             report.parent.mkdir()
             report.write_text('{"state":"passed"}', encoding="utf-8")

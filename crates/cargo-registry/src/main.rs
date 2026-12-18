@@ -1,8 +1,8 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_notices, capture_snapshot, native_output_inventory,
-    prepare_native_from_workspace, read_workspace_lock, require_remote_source,
-    resolve_git_checkouts, run_windows_rust_admission, verify_inherited_notice, verify_retained,
-    verify_selected_notices_from_workspace,
+    PackageRequest, Result, capture_notices, capture_snapshot, installed_consumer,
+    native_output_inventory, prepare_native_from_workspace, read_workspace_lock,
+    require_remote_source, resolve_git_checkouts, run_windows_rust_admission,
+    verify_inherited_notice, verify_retained, verify_selected_notices_from_workspace,
 };
 use serde::Deserialize;
 use std::{
@@ -147,6 +147,20 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if env::args_os().skip(1).eq(["installed-consumer"]) {
+        let result = (|| -> Result<()> {
+            let mut input = Vec::new();
+            io::stdin().lock().read_to_end(&mut input)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&installed_consumer(&input)?)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+        return ExitCode::SUCCESS;
+    }
     if let Err(error) = run() {
         eprintln!("Registry notices: {error}");
         return ExitCode::FAILURE;

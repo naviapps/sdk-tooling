@@ -18,6 +18,7 @@ mod git_checkout;
 mod git_consumer;
 mod graph;
 mod inspection;
+mod installed_consumer;
 mod native_outputs;
 mod remote;
 mod retained;
@@ -33,6 +34,8 @@ pub use git_build::{
 pub use git_consumer::{resolve_git_checkouts, verify_inherited_notice};
 #[doc(hidden)]
 pub use graph::{select_graphs, select_locked_graph_from_metadata};
+#[doc(hidden)]
+pub use installed_consumer::installed_consumer;
 #[doc(hidden)]
 pub use native_outputs::native_output_inventory;
 #[doc(hidden)]

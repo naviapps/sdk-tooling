@@ -130,10 +130,12 @@ class CargoBuildReceipt:
         self._request("verify", fields)
 
 
-def compiler_artifacts(command, *, root, env):
+def compiler_artifacts(command, *, root, env, **process):
     """Yield the artifact messages from a successful Cargo build."""
     try:
-        result = subprocess.run(command, cwd=root, env=env, stdout=subprocess.PIPE, check=True)
+        result = subprocess.run(
+            command, cwd=root, env=env, stdout=subprocess.PIPE, check=True, **process
+        )
     except subprocess.CalledProcessError as error:
         # Cargo normally renders diagnostics to stderr. Keep any compiler diagnostics
         # present in the captured JSON as well, without masking the original failure.

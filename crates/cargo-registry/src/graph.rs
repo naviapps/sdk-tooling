@@ -27,14 +27,14 @@ impl Package {
 }
 
 #[derive(Deserialize)]
-struct DependencyKind {
-    kind: Option<String>,
+pub(super) struct DependencyKind {
+    pub(super) kind: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Dependency {
-    pkg: String,
-    dep_kinds: Vec<DependencyKind>,
+pub(super) struct Dependency {
+    pub(super) pkg: String,
+    pub(super) dep_kinds: Vec<DependencyKind>,
 }
 
 #[derive(Deserialize)]

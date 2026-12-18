@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -29,24 +30,31 @@ def cargo_metadata_request(root, env, metadata_env):
     }
 
 
-def run_git_inspection(root, arguments, *, env, target, target_dir, input_bytes=b""):
+def run_git_inspection(
+    root, arguments, *, env, target, target_dir=None, input_bytes=b"", executable=None
+):
     """Run inspection without writing build products to the producer checkout."""
-    workspace = (
-        temporary_workspace(None, prefix="sdk-cargo-git-")
-        if target_dir is None
-        else nullcontext(target_dir)
-    )
-    with workspace as build:
-        result = cargo_tools.run(
-            root,
-            "cargo-registry",
-            arguments,
-            env=env,
-            target=target,
-            target_dir=build,
-            input=input_bytes,
-            capture_output=True,
+    if executable is not None:
+        result = subprocess.run(
+            [executable, *arguments], cwd=root, env=env, input=input_bytes, capture_output=True
         )
+    else:
+        workspace = (
+            temporary_workspace(None, prefix="sdk-cargo-git-")
+            if target_dir is None
+            else nullcontext(target_dir)
+        )
+        with workspace as build:
+            result = cargo_tools.run(
+                root,
+                "cargo-registry",
+                arguments,
+                env=env,
+                target=target,
+                target_dir=build,
+                input=input_bytes,
+                capture_output=True,
+            )
     if result.returncode:
         # Cargo's own diagnostics may include private arguments or configuration.
         lines = result.stderr.decode(errors="replace").splitlines()

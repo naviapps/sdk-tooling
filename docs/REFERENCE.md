@@ -154,6 +154,13 @@ upgrading the producer pin.
 [distribution.macos]
 commands = [
   ["cargo", "fetch", "--locked"],
+  [
+    "cargo",
+    "fetch",
+    "--locked",
+    "--manifest-path",
+    "{tooling-rust}/crates/cargo-registry/Cargo.toml",
+  ],
   ["sdk-tooling", "rust-c-consumers", "--language", "rust"],
 ]
 
@@ -973,20 +980,23 @@ package identities and checkout revisions offline before building the independen
 fixture with a fresh Cargo home. Explicit source arguments and VM Runner's captured
 mirrors take precedence.
 
-Checkout resolution and inherited notice verification also build the pinned
-`sdk-cargo-registry` helper offline. Before checks that use either operation,
-fetch the helper's locked dependencies into the same Cargo home. Add the
-following argument array to the distribution plan after Rust setup.
+The installed Rust consumer uses the pinned `sdk-cargo-registry` helper for
+fixture dependencies, Cargo.lock and metadata verification, and Windows
+executable selection. It also uses the helper for producer checkout resolution
+and inherited notices when requested. Prepare the helper's locked dependencies
+in the host Cargo home before its offline build. Add the following argument
+array to the distribution plan after Rust setup.
 
 ```json
 ["cargo", "fetch", "--locked", "--manifest-path", "{tooling-rust}/crates/cargo-registry/Cargo.toml"]
 ```
 
 For a standalone run, point `cargo fetch --locked --manifest-path` at
-`crates/cargo-registry/Cargo.toml` in a checkout of the selected Tooling revision.
-The Windows `windows-rust` command builds the same helper before reading its
-declaration. Prepare the helper's locked dependencies before running the gate
-with network access disabled.
+`crates/cargo-registry/Cargo.toml` in the selected Tooling revision. The installed
+wheel includes that manifest and lockfile under `sdk_tooling/rust-source`.
+A preceding `registry-notices` check prepares the same helper dependencies.
+The Windows `windows-rust` command reuses its already built helper when it
+launches the installed consumer.
 
 An SDK that retains a notice directory from one of those same Git packages can
 declare `rust_inherited_notice = {package = "support-crate", directory = "ThirdParty/Example"}`
@@ -1007,14 +1017,13 @@ lock and the consumer graph, filtered to the selected target on Windows. The
 Rust verifier checks both against the same pins in one invocation and selects
 the fixture binary on Windows.
 
-The Rust consumer compiles the package identity verifier from the selected
-tooling checkout with the pinned Rust compiler before creating the fresh Cargo
-home. The verifier uses the Rust standard library to generate the dependency
-table, check resolved identities and confirm package manifests are inside the
-client or its cache. On Windows it selects the executable reported by Cargo and
-checks its path and PE machine against the selected target. The launcher runs
-the verified executable and retains the client's lock and metadata. The SDK
-fixture owns its API and feature assertions.
+The launcher builds the helper with the SDK's pinned compiler and the host's
+prepared cache before creating the fresh client Cargo home. The Rust helper
+generates the dependency table, reads Cargo.lock and metadata, and confirms
+package manifests are inside the client or its cache. On Windows it reads Cargo
+build messages and checks the selected executable path and PE machine. The
+launcher retains the verified lockfile and original metadata and runs the SDK's
+fixture, which owns its API and feature assertions.
 
 For a client that needs one public registry library, declare its exact version
 and explicit features through `rust_registry_dependencies`. Cargo's lock and

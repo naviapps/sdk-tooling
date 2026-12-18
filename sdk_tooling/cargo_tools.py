@@ -116,13 +116,13 @@ def run(root, crate, arguments, *, env=None, target="host-tuple", target_dir=Non
     return subprocess.run([*command, "--", *arguments], cwd=root, env=environment, **process)
 
 
-def build_executable(root, crate, binary, *, env, target="host-tuple", target_dir=None):
+def build_executable(root, crate, binary, *, env, target="host-tuple", target_dir=None, **process):
     """Build a locked host tool once and return its executable for direct requests."""
     command = _command(root, crate, "build", env=env, target=target, target_dir=target_dir)
     command.extend(("--bin", binary, "--message-format=json"))
     paths = [
         Path(message["executable"])
-        for message in compiler_artifacts(command, root=root, env=env)
+        for message in compiler_artifacts(command, root=root, env=env, **process)
         if message["target"]["name"] == binary and message["executable"]
     ]
     if len(paths) != 1 or not paths[0].is_absolute() or not paths[0].is_file():

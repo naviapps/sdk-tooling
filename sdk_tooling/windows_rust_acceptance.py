@@ -155,14 +155,14 @@ class _NativeAcceptance:
             env=self._env,
             target_dir=root / "target" / "sdk-tooling",
         )
-        self._executable = workspace / "tools" / binary.name
-        artifacts.stage_file(binary, self._executable)
-        shutil.copymode(binary, self._executable)
+        self.executable = workspace / "tools" / binary.name
+        artifacts.stage_file(binary, self.executable)
+        shutil.copymode(binary, self.executable)
 
     @contextmanager
     def session(self):
         with subprocess.Popen(
-            [self._executable, "windows-rust"],
+            [self.executable, "windows-rust"],
             cwd=self._root,
             env=self._env,
             stdin=subprocess.PIPE,
@@ -286,6 +286,7 @@ def _accept_plan(root, environment, workspace, native, plan):
                 consumer_report,
             ],
             _msvc_environment=acceptance.env,
+            _registry_executable=native.executable,
         )
         native.request("capture-consumer")
     name = plan["name"]

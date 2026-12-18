@@ -121,7 +121,7 @@ def git_metadata_environment(environment):
 
 
 def locked_git_checkouts(
-    root, dependencies, *, target="host-tuple", environment=None, target_dir=None
+    root, dependencies, *, target="host-tuple", environment=None, target_dir=None, executable=None
 ):
     """Locate exact Git packages using the producer's locked offline Cargo metadata."""
     if not dependencies:
@@ -142,12 +142,13 @@ def locked_git_checkouts(
         target=target if os.name == "nt" and target.endswith("-pc-windows-msvc") else "host-tuple",
         target_dir=target_dir,
         input_bytes=request.encode(),
+        executable=executable,
     )
     return {url: Path(path) for url, path in json.loads(result).items()}
 
 
 def verify_inherited_notice_tree(
-    root, revision, upstream, upstream_revision, directory, *, environment, target, target_dir
+    root, revision, upstream, upstream_revision, directory, *, environment, target, executable
 ):
     """Check the producer's retained notice files against the pinned delivery."""
     run_git_inspection(
@@ -155,7 +156,7 @@ def verify_inherited_notice_tree(
         ["verify-inherited-notice", revision, upstream, upstream_revision, directory],
         env=_notice_environment(repository_environment(environment), offline=True),
         target=target,
-        target_dir=target_dir,
+        executable=executable,
     )
 
 

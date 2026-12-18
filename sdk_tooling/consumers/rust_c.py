@@ -58,6 +58,7 @@ def check_installed(
     rust_registry_dependencies=None,
     rust_inherited_notice=None,
     _msvc_environment=None,
+    _registry_executable=None,
 ):
     """Run the SDK's own Rust API assertions using independently delivered inputs."""
     if args is None:
@@ -78,6 +79,8 @@ def check_installed(
         rust_options["windows_architecture"] = args.windows_architecture
         if _msvc_environment is not None:
             rust_options["_msvc_environment"] = _msvc_environment
+    if _registry_executable is not None:
+        rust_options["_registry_executable"] = _registry_executable
     if registry_dependencies:
         rust_options["registry_dependencies"] = registry_dependencies
     if rust_modes:
@@ -134,6 +137,7 @@ def check_installed(
         git_identity,
         lock,
         metadata,
+        package_count,
         *,
         mode=None,
         normal_dependencies=None,
@@ -152,10 +156,10 @@ def check_installed(
         if mode:
             rust.setdefault("modes", {})[mode] = {
                 "state": "resolved",
-                "resolvedPackageCount": len(metadata["packages"]),
+                "resolvedPackageCount": package_count,
             }
         else:
-            rust["resolvedPackageCount"] = len(metadata["packages"])
+            rust["resolvedPackageCount"] = package_count
         if args.windows_architecture:
             rust["host"] = windows.MSVC_TARGETS[windows_host]
             rust["target"] = windows.MSVC_TARGETS[args.windows_architecture]
@@ -177,8 +181,8 @@ def check_installed(
             if first_resolution:
                 with lock_path.open("xb") as retained_lock:
                     retained_lock.write(lock)
-            with metadata_paths[mode].open("x", encoding="utf-8") as retained_metadata:
-                retained_metadata.write(json.dumps(metadata, indent=2) + "\n")
+            with metadata_paths[mode].open("x", encoding="utf-8", newline="") as retained_metadata:
+                retained_metadata.write(metadata)
         if normal_dependencies is not None:
             mode_evidence = rust["modes"][mode]
             mode_evidence["checks"] = {"normalDependencies": normal_dependencies}

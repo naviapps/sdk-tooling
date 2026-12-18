@@ -6,14 +6,17 @@ import re
 import shutil
 import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .. import cargo_tools, windows
-from ..cargo import git_package_identity, locked_git_checkouts, verify_inherited_notice_tree
-from ..cargo_build import completed_artifacts
+from .. import artifacts, cargo_tools, windows
+from ..cargo import (
+    _notice_environment,
+    git_package_identity,
+    locked_git_checkouts,
+    verify_inherited_notice_tree,
+)
 from ..git_context import source_url
-from ..rust_tools import PE_HEADER_SOURCE, standalone_tool_with_modules
 from .workspace import _environment, _git, _run
 
 _REVISION = re.compile(r"[a-f0-9]{40}")
@@ -27,10 +30,6 @@ publish = false
 
 [workspace]
 """
-
-
-class _NormalGraphError(ValueError):
-    """The verifier admitted the package identities and rejected the normal graph."""
 
 
 @dataclass(frozen=True)
@@ -179,7 +178,7 @@ def _host_mirror(url, work, env):
     return path
 
 
-def _rust_manifest(fixture, verifier, records, *, registry=None):
+def _rust_manifest(fixture, verifier, pins, *, optional=()):
     template = fixture / "Cargo.toml.in"
     if template.is_symlink() or (template.exists() and not template.is_file()):
         raise ValueError("Expected an ordinary Rust fixture manifest template")
@@ -199,213 +198,112 @@ def _rust_manifest(fixture, verifier, records, *, registry=None):
                 "The Rust fixture template may declare its own package, workspace, features and targets; "
                 "SDK Tooling generates all dependencies"
             )
-    features = [
-        ("registry-feature", name, feature, "")
-        for name, pin in (registry or {}).items()
-        for feature in pin["features"]
-    ]
-    generated = verifier(
-        "fixture-dependencies",
-        [field for row in (*records, *features) for field in row],
-        selects=True,
-    )
+    generated = verifier("fixture-dependencies", pins=pins, optional=sorted(optional))
     return f"{header.rstrip()}\n\n{generated}"
 
 
-def _prepare_identity_verifier(work, rustc, env, target=None):
-    """Compile the immutable tooling source before creating the client's Cargo home."""
-    source_root = cargo_tools.source_root()
-    source = source_root / "crates/cargo-consumer-identity/src/main.rs"
-    executable = work / (
-        "sdk-cargo-consumer-identity.exe" if os.name == "nt" else "sdk-cargo-consumer-identity"
-    )
+class ConsumerPreparationError(ValueError):
+    """The pinned registry verifier could not be built offline."""
 
-    def validate_executable(path):
+
+class _ConsumerVerifier:
+    def __init__(self, executable, cwd, env):
+        self.executable = executable
+        self.cwd = cwd
+        self.env = env
+        self._digest = artifacts.file_sha256(executable)
+
+    def _verify_executable(self):
+        if (
+            self.executable.resolve() != self.executable
+            or not self.executable.is_file()
+            or artifacts.file_sha256(self.executable) != self._digest
+        ):
+            raise ValueError("The compiled installed-consumer verifier changed during inspection")
+
+    def __call__(self, operation, **request):
+        self._verify_executable()
+        try:
+            result = subprocess.run(
+                [self.executable, "installed-consumer"],
+                input=json.dumps({"operation": operation, **request}, default=str).encode(),
+                cwd=self.cwd,
+                env=self.env,
+                capture_output=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError("Cannot run the installed-consumer verifier") from None
+        self._verify_executable()
+        if result.returncode == 2 and result.stderr and not result.stdout:
+            raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
+        if not result.returncode and not result.stderr:
+            try:
+                response = json.loads(result.stdout)
+            except ValueError:
+                pass
+            else:
+                if operation == "verify":
+                    expected = dict if "metadata" in request else type(None)
+                    if isinstance(response, expected):
+                        return response
+                elif isinstance(response, str) and response and "\0" not in response:
+                    return response
+        raise ValueError("Unexpected response from the installed-consumer verifier")
+
+
+def _prepare_consumer_verifier(work, env, target=None, *, executable=None, target_dir=None):
+    """Use the prepared host Cargo cache before creating the fixture's private cache."""
+    helper_env = _notice_environment(env, offline=True)
+    if "CARGO_HOME" in os.environ:
+        helper_env["CARGO_HOME"] = os.environ["CARGO_HOME"]
+    if executable is None:
+        try:
+            executable = cargo_tools.build_executable(
+                work,
+                "cargo-registry",
+                "sdk-cargo-registry",
+                env=helper_env,
+                target=target or "host-tuple",
+                target_dir=target_dir or work / "inspection-target",
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError as error:
+            diagnostics = (error.stderr or b"").decode("utf-8", errors="replace").strip()
+            if diagnostics and "offline mode" not in diagnostics:
+                raise ConsumerPreparationError(diagnostics) from None
+            manifest = cargo_tools.manifest_path("cargo-registry")
+            raise ConsumerPreparationError(
+                "Cannot build the installed-consumer verifier offline. Prepare the selected "
+                f'Tooling revision with cargo fetch --locked --manifest-path "{manifest}"'
+            ) from None
         if target:
             architecture = next(
                 key for key, value in windows.MSVC_TARGETS.items() if value == target
             )
-            windows.require_pe_machine(path, architecture)
-
-    tool, _ = standalone_tool_with_modules(
-        source,
-        executable,
-        (("pe_header", source_root / PE_HEADER_SOURCE),),
-        label="installed-consumer identity verifier",
-        cwd=work,
-        env=env,
-        rustc=rustc,
-        target=target,
-        validate_executable=validate_executable,
-    )
-    tool.prepare()
-
-    def request(operation, fields, *, selects=False):
-        if any("\0" in field for field in fields):
-            raise ValueError("Invalid Cargo package evidence record")
-        try:
-            result = tool.run(operation, input_bytes="\0".join(fields).encode("utf-8"))
-        except (OSError, subprocess.TimeoutExpired):
-            raise ValueError("Cannot run the installed-consumer identity verifier") from None
-        if result.stderr and not result.stdout:
-            diagnostic = (
-                result.stderr.decode("utf-8", errors="replace").strip()
-                or "Cargo package evidence verification failed"
-            )
-            if result.returncode == 2:
-                raise ValueError(diagnostic)
-            if result.returncode == 3 and operation.endswith(" mode"):
-                raise _NormalGraphError(diagnostic)
-        if (
-            result.returncode
-            or result.stderr
-            or bool(result.stdout) != selects
-            or b"\0" in result.stdout
-        ):
-            raise ValueError("Unexpected response from the installed-consumer identity verifier")
-        try:
-            return result.stdout.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ValueError(
-                "Unexpected response from the installed-consumer identity verifier"
-            ) from None
-
-    return request
+            windows.require_pe_machine(executable, architecture)
+        if target_dir is not None:
+            staged = work / executable.name
+            artifacts.stage_file(executable, staged)
+            shutil.copymode(executable, staged)
+            executable = staged
+    return _ConsumerVerifier(executable, work, helper_env)
 
 
-def _dependency_records(packages, expected, *, dependencies=None, optional=(), registry=None):
-    records = [
-        (
-            "git",
-            name,
-            source,
-            "optional" if name in optional and name not in (dependencies or {}) else "",
-        )
-        for name, source in (dict.fromkeys(packages, expected) | (dependencies or {})).items()
-    ]
-    records.extend(
-        ("registry", name, PUBLIC_REGISTRY, pin["version"])
-        for name, pin in (registry or {}).items()
-    )
-    return records
-
-
-def _package_fields(
-    entries, *, kind="package", include_manifest=False, include_id=False, binary_root=None
-):
-    for entry in entries:
-        yield from (
-            kind,
-            entry["name"],
-            entry.get("source") or "",
-            entry.get("version") or "",
-            entry["manifest_path"] if include_manifest else "",
-        )
-        if include_id:
-            package_id = entry.get("id")
-            yield package_id if isinstance(package_id, str) and "\0" not in package_id else ""
-        if binary_root and entry.get("id") == binary_root:
-            yield from ("fixture", entry.get("default_run") or "", "", "", "")
-            for target in entry.get("targets", ()):
-                if "bin" in target["kind"]:
-                    yield from ("bin", target["name"], "", "", "")
-
-
-def _verify_packages(
-    verifier,
-    entries,
-    packages,
-    expected,
-    *,
-    roots=(),
-    dependencies=None,
-    optional=(),
-    registry=None,
-    binary_root=None,
-    graph=(),
-    locked_packages=None,
-):
-    evidence = list(map(str, roots))
-    for record in _dependency_records(
-        packages, expected, dependencies=dependencies, optional=optional, registry=registry
-    ):
-        evidence.extend((*record, ""))
-    evidence.extend(
-        _package_fields(
-            entries, include_manifest=bool(roots), include_id=bool(graph), binary_root=binary_root
-        )
-    )
-    operation = "Cargo metadata" if roots else "Cargo.lock"
-    if locked_packages is not None:
-        operation = "Cargo.lock and metadata"
-        evidence.extend(_package_fields(locked_packages, kind="locked-package"))
-    if binary_root is not None:
-        operation = f"Windows {operation}"
-    if graph:
-        operation += " mode"
-        evidence.extend(graph)
-    if binary_root is None and not graph:
-        verifier(operation, evidence)
-        return None, None
-    selection = verifier(operation, evidence, selects=True)
-    if not selection.startswith("="):
-        raise ValueError("Unexpected response from the installed-consumer identity verifier")
-    if not graph:
-        return selection[1:], None
-    dependencies, separator, binary = selection[1:].partition("\n\n")
-    if not separator:
-        raise ValueError("Unexpected response from the installed-consumer identity verifier")
-    return binary, dependencies.splitlines()
-
-
-def _normal_graph_fields(metadata, public, mode):
-    resolve = metadata.get("resolve") or {}
-    records = []
-    for node in resolve.get("nodes", ()):
-        records.append(("node", node["id"], "", ""))
-        records.extend(("feature", node["id"], feature, "") for feature in node["features"])
-        records.extend(
-            ("edge", node["id"], edge["pkg"], kind["kind"] or "")
-            for edge in node["deps"]
-            for kind in edge["dep_kinds"]
-        )
-    records.extend(("public-package", name, "", "") for name in public)
-    records.extend(
-        ("require-package", name, "", "") for name in (*mode.packages, *mode.required_packages)
-    )
-    records.extend(("exclude-package", name, "", "") for name in mode.excluded_packages)
-    records.extend(
-        ("require-feature", name, feature, "") for name, feature in mode.required_features
-    )
-    records.extend(
-        ("exclude-feature", name, feature, "") for name, feature in mode.excluded_features
-    )
-    records.extend(
-        ("exclude-package-affixes", prefix, suffix, "")
-        for prefix, suffix in mode.excluded_package_affixes
-    )
-    return ["normal-graph", resolve.get("root") or "", *(value for row in records for value in row)]
-
-
-def _run_windows_rust_client(
-    run, command, *, cwd, env, package_id, binary, architecture, runtime_dir, verifier
-):
+def _run_windows_rust_client(run, command, *, cwd, env, binary, target, runtime_dir, verifier):
     result = run(
-        [*command, "--bin", binary, "--message-format=json-render-diagnostics"], cwd=cwd, env=env
+        [*command, "--bin", binary["name"], "--message-format=json-render-diagnostics"],
+        cwd=cwd,
+        env=env,
     )
-    fields = [env["CARGO_TARGET_DIR"], windows.MSVC_TARGETS[architecture], package_id, binary]
-    for message in completed_artifacts(result.stdout):
-        target = message["target"]
-        fields.extend(
-            (
-                message["package_id"],
-                target["name"],
-                "bin" if "bin" in target["kind"] else "",
-                message.get("executable") or "",
-            )
-        )
-    executable = Path(verifier("select-executable", fields, selects=True))
-    return run([str(executable), str(runtime_dir)], cwd=cwd, env=env).stdout
+    executable = verifier(
+        "select-executable",
+        target_directory=env["CARGO_TARGET_DIR"],
+        target=target,
+        binary=binary,
+        messages=result.stdout,
+    )
+    return run([executable, str(runtime_dir)], cwd=cwd, env=env).stdout
 
 
 def _run_rust(
@@ -428,6 +326,7 @@ def _run_rust(
     registry_dependencies=None,
     windows_architecture=None,
     _msvc_environment=None,
+    _registry_executable=None,
 ):
     run = runner or _run
     target = windows.MSVC_TARGETS.get(windows_architecture)
@@ -463,8 +362,7 @@ def _run_rust(
     cargo = shutil.which("cargo", path=env["PATH"])
     if not cargo:
         raise ValueError("Select the SDK's Rust toolchain before running the Rust consumer")
-    if modes or target:
-        env["RUSTUP_AUTO_INSTALL"] = "0"
+    env.update(RUSTUP_AUTO_INSTALL="0", MISE_AUTO_INSTALL="0")
     version = run([rustc, "-vV"], cwd=work, env=env).stdout.splitlines()
     if f"release: {env['RUSTUP_TOOLCHAIN']}" not in version:
         raise ValueError("The prepared Rust compiler differs from the SDK pin")
@@ -489,16 +387,22 @@ def _run_rust(
         for key, value in env.items()
         if not key.startswith("GIT_") and key != "XDG_CONFIG_HOME"
     }
-    inspection_build = work / "inspection-target"
+    cache = root / "target" / "sdk-tooling"
+    verifier = _prepare_consumer_verifier(
+        work,
+        env.copy(),
+        target,
+        executable=_registry_executable,
+        target_dir=cache if cache.is_dir() and cache.resolve() == cache else None,
+    )
     if require_dependency_head and git_dependencies_from_lock:
         dependency_sources = locked_git_checkouts(
             root,
             dependencies,
             target=target or "host-tuple",
             environment=inspection_env,
-            target_dir=inspection_build,
+            executable=verifier.executable,
         )
-    verifier = _prepare_identity_verifier(work, rustc, env.copy(), target)
     cargo_home = work / "cargo-home"
     cargo_home.mkdir()
     env.update(
@@ -511,31 +415,27 @@ def _run_rust(
     client.mkdir()
     shutil.copytree(fixture / "src", client / "src")
     expected = git_package_identity(git_url, revision)
-    extra_identities = {
-        name: git_package_identity(pin["git"], pin["rev"])
-        for name, pin in (dependencies or {}).items()
+    pins = {
+        "git": dict.fromkeys(packages, expected)
+        | {
+            name: git_package_identity(pin["git"], pin["rev"])
+            for name, pin in (dependencies or {}).items()
+        },
+        "registry": registry_dependencies or {},
     }
     optional = {
         name
         for name in packages
         if modes and any(name not in selection.packages for selection in modes.values())
     }
-    records = _dependency_records(
-        packages,
-        expected,
-        dependencies=extra_identities,
-        registry=registry_dependencies,
-        optional=optional,
-    )
     (client / "Cargo.toml").write_text(
-        _rust_manifest(fixture, verifier, records, registry=registry_dependencies),
-        encoding="utf-8",
+        _rust_manifest(fixture, verifier, pins, optional=optional), encoding="utf-8"
     )
     _prepare_git_delivery(delivery, work, env, git_url, revision, tree)
     if dependencies:
-        pins = _dependency_pins(dependencies)
+        repositories = _dependency_pins(dependencies)
         used = [Path(delivery)]
-        for index, (url, pin) in enumerate(sorted(pins.items())):
+        for index, (url, pin) in enumerate(sorted(repositories.items())):
             source = (
                 _host_mirror(url, work, env)
                 if dependency_sources is None
@@ -565,7 +465,7 @@ def _run_rust(
                         directory,
                         environment=inspection_env,
                         target=target or "host-tuple",
-                        target_dir=inspection_build,
+                        executable=verifier.executable,
                     )
                     print(f"Inherited Git notice {directory} matches {package} at {pin}.")
     target_flags = ["--target", target] if target else []
@@ -581,16 +481,9 @@ def _run_rust(
         # One metadata command writes the complete lockfile and fetches the selected graph.
         default_metadata = run(metadata_command, cwd=client, env=env).stdout
     lock = (client / "Cargo.lock").read_bytes()
-    locked_packages = tomllib.loads(lock.decode())["package"]
+    lock_text = lock.decode("utf-8")
     if modes:
-        _verify_packages(
-            verifier,
-            locked_packages,
-            packages,
-            expected,
-            dependencies=extra_identities,
-            registry=registry_dependencies,
-        )
+        verifier("verify", pins=pins, lock=lock_text, windows=False)
     owned = work / "files"
     owned.mkdir()
     outputs = {}
@@ -606,51 +499,39 @@ def _run_rust(
                 cwd=client,
                 env=env,
             ).stdout
-        metadata = json.loads(metadata_output)
-        graph = ()
+        graph = None
         if mode:
-            try:
-                graph = _normal_graph_fields(metadata, packages, selection)
-                if any(not isinstance(field, str) or "\0" in field for field in graph):
-                    raise ValueError("Invalid Cargo normal graph record")
-            except (AttributeError, KeyError, TypeError, ValueError):
-                # The verifier can still admit identities before rejecting the graph.
-                graph = ("normal-graph", "", "invalid", "", "", "")
-        package_id = None
-        if target:
-            package_id = graph[1] if graph else ((metadata.get("resolve") or {}).get("root") or "")
-        try:
-            binary, normal_dependencies = _verify_packages(
-                verifier,
-                metadata["packages"],
-                packages,
-                expected,
-                roots=(client, cargo_home),
-                dependencies=extra_identities,
-                optional=set(packages) - set(selection.packages),
-                registry=registry_dependencies,
-                binary_root=package_id,
-                graph=graph,
-                locked_packages=locked_packages if default_metadata is not None else None,
-            )
-        except _NormalGraphError:
-            resolved(tree, expected, lock, metadata, mode=mode, **host_evidence)
-            raise
+            graph = asdict(selection)
+            del graph["features"]
+            graph["public_packages"] = packages
+        admission = verifier(
+            "verify",
+            pins=pins,
+            lock=lock_text if default_metadata is not None else None,
+            metadata=metadata_output,
+            roots=(client, cargo_home),
+            mode=graph,
+            windows=bool(target),
+        )
         resolved(
             tree,
             expected,
             lock,
-            metadata,
+            metadata_output,
+            admission["package_count"],
             mode=mode,
-            normal_dependencies=normal_dependencies,
+            normal_dependencies=admission["normal_dependencies"],
             **host_evidence,
         )
+        if admission["graph_error"]:
+            raise ValueError(admission["graph_error"])
         files_for_mode = owned / mode if mode else owned
         if mode:
             files_for_mode.mkdir()
         locked = ["--locked", "--offline", *target_flags, *flags]
         if windows_architecture:
             # Keep admitted metadata even when no fixture binary can be selected.
+            binary = admission["binary"]
             if not binary:
                 raise ValueError("Select the external Rust fixture binary with default-run")
             output = _run_windows_rust_client(
@@ -658,9 +539,8 @@ def _run_rust(
                 [cargo, "build", *locked],
                 cwd=client,
                 env=env,
-                package_id=package_id,
                 binary=binary,
-                architecture=windows_architecture,
+                target=target,
                 runtime_dir=files_for_mode,
                 verifier=verifier,
             )

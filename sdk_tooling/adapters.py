@@ -120,7 +120,6 @@ def support_inputs(root=None):
     rust_helpers = (
         _SOURCE_EXCLUSIONS,
         REPOSITORY_VARIABLES_SOURCE,
-        "crates/cargo-consumer-identity/src/main.rs",
         "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
         "crates/c_header.rs",
         "crates/macos-inspector/src/lib.rs",
