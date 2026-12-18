@@ -1,8 +1,12 @@
 use flate2::{Compression, write::GzEncoder};
-use sdk_cargo_registry::{Notice, PackageRequest, Result, verify, verify_retained};
+use sdk_cargo_registry::{
+    Notice, NoticeScope, PackageRequest, Result, RetainedNoticeDocument, verify, verify_retained,
+    verify_with_notice_scope, verify_with_retained_notices,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::Path,
@@ -134,7 +138,8 @@ fn captures_original_top_level_and_declared_notices_from_the_verified_archive() 
             ("LICENSE-MIT", b"Original body\r\n\xff"),
             ("Licence", b"Original licence\n"),
             ("legal/terms.txt", b"Inherited terms"),
-            ("src/vendor/COPYING", b"Nested notice"),
+            ("src/vendor/COPYING", b"Nested notice\r\n"),
+            ("src/LICENSES/code.rs", b"pub fn code() {}\n"),
             ("src/lib.rs", b"pub fn example() {}\n"),
             ("src/.cargo-ok", b"Archived input"),
         ],
@@ -151,6 +156,17 @@ fn captures_original_top_level_and_declared_notices_from_the_verified_archive() 
             ("legal/terms.txt", b"Inherited terms".as_slice()),
         ],
     );
+    let path = cache.crate_path().join("Cargo.toml");
+    let nested = verify_with_notice_scope(
+        cache.lock().as_bytes(),
+        &[cache.request(&path)],
+        NoticeScope::IncludeNested,
+    )
+    .unwrap();
+    let (extra, common) = nested[0].notices.split_last().unwrap();
+    assert_eq!(common, notices);
+    assert_eq!(extra.path, "src/vendor/COPYING");
+    assert_eq!(extra.contents, b"Nested notice\r\n");
     fs::write(cache.crate_path().join("LICENSE-MIT"), b"later edit").unwrap();
     assert_eq!(notices[0].contents, b"Original body\r\n\xff");
 }
@@ -399,7 +415,11 @@ fn preserves_bundled_sqlite_disclaimer_and_declared_notice() {
     let header = b"\r\n/* The author disclaims copyright. */\n#ifndef header";
     let cache = Cache::new(
         "libsqlite3-sys",
-        &[("Cargo.toml", manifest), ("sqlite3/sqlite3.h", header)],
+        &[
+            ("Cargo.toml", manifest),
+            ("sqlite3/sqlite3.h", header),
+            ("sqlite3/NOTICE.txt", b"Original notice\r\n"),
+        ],
     );
     let notices = cache.verify(&cache.lock()).unwrap();
     assert_eq!(notices[0].path, "sqlite3/NOTICE.txt");
@@ -407,6 +427,15 @@ fn preserves_bundled_sqlite_disclaimer_and_declared_notice() {
         notices[0].contents,
         b"\r\n/* The author disclaims copyright. */\n"
     );
+    let path = cache.crate_path().join("Cargo.toml");
+    let packages = verify_with_notice_scope(
+        cache.lock().as_bytes(),
+        &[cache.request(&path)],
+        NoticeScope::IncludeNested,
+    )
+    .unwrap();
+    assert_eq!(packages[0].notices[0].path, "sqlite3/NOTICE.txt");
+    assert_eq!(packages[0].notices[0].contents, b"Original notice\r\n");
 
     let declared = Cache::new(
         "libsqlite3-sys",
@@ -540,6 +569,79 @@ fn binds_retained_originals_to_selected_registry_package_and_archive_git_claim()
     )
     .unwrap();
     retained.rejects("differs from its verified locked archive");
+}
+
+#[test]
+fn admits_only_the_selected_records_and_originals_from_committed_inputs() {
+    let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
+    let second = Cache::new(
+        "second",
+        &[
+            (
+                "Cargo.toml",
+                b"[package]\nname = 'second'\nversion = '1.2.3'\n",
+            ),
+            (".cargo_vcs_info.json", VCS_INFO),
+        ],
+    );
+    let first_manifest = retained.cache.crate_path().join("Cargo.toml");
+    let second_manifest = second.crate_path().join("Cargo.toml");
+    let requests = [
+        retained.cache.request(&first_manifest),
+        second.request(&second_manifest),
+    ];
+    let lock = retained.cache.lock() + &second.lock();
+    let first = serde_json::to_vec(&retained.index).unwrap();
+    let mut record = retained.index[ROOT].clone();
+    record["checksum"] = json!(sha256_hex(&fs::read(second.archive()).unwrap()));
+    let second_label = "second-1.2.3";
+    let second = serde_json::to_vec(&json!({
+        ROOT: {"source": SOURCE, "checksum": "irrelevant", "gitSha": UPSTREAM_SHA, "files": {}},
+        second_label: record,
+    }))
+    .unwrap();
+    let originals = BTreeMap::from([(RETAINED_PATH.into(), b"Original terms\r\n".to_vec())]);
+    let verify = |selected, originals: &_| {
+        verify_with_retained_notices(
+            lock.as_bytes(),
+            &requests,
+            &[
+                RetainedNoticeDocument {
+                    manifest: &first,
+                    selected: None,
+                },
+                RetainedNoticeDocument {
+                    manifest: &second,
+                    selected,
+                },
+            ],
+            originals,
+        )
+    };
+    let selected = [second_label];
+    let missing = ["missing"];
+    let packages = verify(Some(&selected), &originals).unwrap();
+    assert_eq!(packages.len(), 2);
+    assert!(packages.iter().all(|package| package.notices.is_empty()));
+    assert!(
+        verify(None, &originals)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting")
+    );
+    assert!(
+        verify(Some(&missing), &originals)
+            .unwrap_err()
+            .to_string()
+            .contains("absent")
+    );
+    let changed = BTreeMap::from([(RETAINED_PATH.into(), b"Modified original\r\n".to_vec())]);
+    assert!(
+        verify(Some(&selected), &changed)
+            .unwrap_err()
+            .to_string()
+            .contains("owned paths or hashes")
+    );
 }
 
 #[test]

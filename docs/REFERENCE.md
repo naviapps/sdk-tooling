@@ -544,24 +544,20 @@ Rust package producers can pin
 the original lockfile bytes and the selected Cargo metadata identities and
 manifest paths. It checks the compressed archives and unpacked source trees,
 then returns owned copies of the root notices and any declared license file from
-the same verified archives. The producer selects the dependencies actually
-built and decides how to handle archives with no notices.
+the same verified archives. Use `verify_with_notice_scope()` with
+`NoticeScope::IncludeNested` to include vendor and other nested notices.
+`verify_with_retained_notices()` admits captured upstream inventories and original
+files from separately verified Git commits. A producer selects the dependencies
+actually built and rechecks shared inputs before publishing.
 
 For a workspace's default-feature builds, `sdk-tooling registry-notices` checks
 the locked normal and build dependency graphs for repeated `--package` and
 `--target` arguments. It resolves Cargo metadata offline and verifies the
 registry archive notices and required originals retained under `ThirdParty`.
 
-Applications with their own notice manifests can use the standalone
-[`registry_sources.py`](../sdk_tooling/registry_sources.py) at a pinned revision.
-It resolves target-specific graphs, looks up exact lock entries, and checks
-registry archives against the unpacked sources. Pass a selected package and the
-index from `lock_index()` to `RegistryInputs.notices()` for its verified source
-and notice bytes. Set `include_nested=True` to include notices from nested
-directories, such as vendored code. `RegistryInputs.reverify()` checks the
-same inputs before publication.
-The default graph includes both macOS targets and Windows x64. Explicit Windows
-builds select the Windows target from the build, including on ARM64 hosts.
+The standalone [`registry_sources.py`](../sdk_tooling/registry_sources.py)
+resolves target-specific graphs and supports exact lock lookup and input
+inventories. Select the Windows target from the build, including on ARM64 hosts.
 
 If a selected registry crate's archive omits license bodies, check the upstream
 commit named by the archive's `.cargo_vcs_info.json`. Retain its original notices.

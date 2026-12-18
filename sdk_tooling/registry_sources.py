@@ -8,7 +8,6 @@ import re
 import subprocess
 import tarfile
 import tomllib
-from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path, PurePosixPath
@@ -297,10 +296,6 @@ class RegistrySource:
             _require_checksum(hashlib.file_digest(source, "sha256").hexdigest(), self.checksum)
         self._verify_tree()
 
-    def read(self, name: str) -> bytes:
-        with _ordinary_file(self.crate / _relative(name)) as source:
-            return source.read()
-
 
 def inspect_registry_source(
     crate: Path, name: str, version: str, checksum: str, *, archive_index=None
@@ -346,21 +341,6 @@ class RegistryInputs:
             self._verify_path(crate, self._entries[key][0])
         return self._entries[key]
 
-    def notices(
-        self, package, locked_packages, *, include_nested: bool = False
-    ) -> tuple[RegistrySource, dict[str, bytes]]:
-        """Return a verified registry source and its notices from an exact lock entry."""
-        record = locked_package(locked_packages, package)
-        if record.get("checksum") is None:
-            raise ValueError(
-                f"Missing locked checksum for upstream registry package: {package['name']}"
-            )
-        registry, manifest = self.inspect(package, record)
-        files = select_notices(
-            registry.files, manifest, registry.read, include_nested=include_nested
-        )
-        return registry, files
-
     @staticmethod
     def _verify_path(crate, registry):
         if crate.resolve(strict=True) != registry.crate:
@@ -370,44 +350,3 @@ class RegistryInputs:
         for (crate, *_), (registry, _) in self._entries.items():
             self._verify_path(crate, registry)
             registry.reverify()
-
-
-def select_notices(
-    digests: dict[str, str],
-    package: dict,
-    read_file: Callable[[str], bytes],
-    *,
-    include_nested: bool = False,
-) -> dict[str, bytes]:
-    """Read upstream notices only when their original source hashes still match."""
-
-    def accepted_file(name):
-        data = read_file(name)
-        if _digest(data) != digests[name]:
-            raise ValueError("Registry source differs from its verified locked archive")
-        return data
-
-    prefixes = ("license", "licence", "copying", "notice", "copyright")
-    names = {
-        name
-        for name in digests
-        if (include_nested or "/" not in name)
-        and name.rsplit("/", 1)[-1].lower().startswith(prefixes)
-    }
-    if name := package.get("license-file"):
-        name = _relative(name).as_posix()
-        if name not in digests:
-            raise ValueError("Upstream license-file is missing from its verified archive")
-        names.add(name)
-    selected = {name: accepted_file(name) for name in sorted(names)}
-    if package["name"] == "libsqlite3-sys":
-        header = "sqlite3/sqlite3.h"
-        comment = re.match(
-            rb"\s*/\*.*?\*/", accepted_file(header) if header in digests else b"", re.S
-        )
-        if not comment or b"disclaims copyright" not in comment[0]:
-            raise ValueError("Missing bundled SQLite upstream disclaimer")
-        selected.setdefault("sqlite3/NOTICE.txt", comment[0] + b"\n")
-    if any(not data for data in selected.values()):
-        raise ValueError("Missing upstream license notices")
-    return dict(sorted(selected.items()))

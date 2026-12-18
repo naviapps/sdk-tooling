@@ -1,5 +1,6 @@
 use crate::{
-    Notice, PackageRequest, Result, VerifiedArchive, check_relative_path, open_file, sha256_hex,
+    Notice, NoticeScope, PackageRequest, Result, VerifiedArchive, VerifiedPackage,
+    check_relative_path, open_file, sha256_hex,
 };
 use caseless::default_case_fold_str;
 use serde::{
@@ -17,6 +18,7 @@ use std::{
 
 const INDEX_NAME: &str = "registry-upstream-notices.json";
 const DIRECTORY: &str = "RegistryUpstream";
+const MISMATCH: &str = "Registry upstream notices differ from their owned paths or hashes";
 
 type NoticeFiles = BTreeMap<String, Vec<u8>>;
 
@@ -26,6 +28,19 @@ pub struct CapturedNotices {
     pub files: NoticeFiles,
     /// Verified workspace-owned upstream originals and their original manifest.
     pub retained: NoticeFiles,
+}
+
+/// A retained notice inventory captured from an independently verified source.
+pub struct RetainedNoticeDocument<'a> {
+    /// Exact bytes of `registry-upstream-notices.json`.
+    pub manifest: &'a [u8],
+    /// Crate directory labels this source owns for the selected graph, or all records.
+    pub selected: Option<&'a [&'a str]>,
+}
+
+struct OwnedPaths<'a> {
+    files: BTreeMap<&'a str, &'a str>,
+    directories: BTreeSet<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -78,6 +93,56 @@ pub fn verify_retained(
     workspace_root: &Path,
 ) -> Result<()> {
     verify_selected(lock_bytes, requests, workspace_root, "ThirdParty").map(drop)
+}
+
+/// Verify locked archives using retained originals captured from committed sources.
+///
+/// The originals map is keyed relative to `RegistryUpstream`. Selected records
+/// must have distinct crate identities, and every original must match its owned
+/// hash. Returned packages contain only notice bytes sourced from their archives.
+pub fn verify_with_retained_notices(
+    lock_bytes: &[u8],
+    requests: &[PackageRequest<'_>],
+    documents: &[RetainedNoticeDocument<'_>],
+    originals: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<VerifiedPackage>> {
+    let mut index = Index::default();
+    for document in documents {
+        let mut source = Index::parse(document.manifest)?;
+        let records = if let Some(names) = document.selected {
+            let mut records = BTreeMap::new();
+            for &name in names {
+                let (name, record) = source
+                    .0
+                    .remove_entry(name)
+                    .ok_or("Registry upstream notice record is absent from its selected source")?;
+                records.insert(name, record);
+            }
+            records
+        } else {
+            source.0
+        };
+        for (name, record) in records {
+            if index.0.insert(name, record).is_some() {
+                return Err("Registry upstream notices have conflicting package owners".into());
+            }
+        }
+    }
+    let expected = index.owned_paths()?.files;
+    if expected.len() != originals.len()
+        || !expected.iter().all(|(&path, &digest)| {
+            originals
+                .get(path)
+                .is_some_and(|bytes| !bytes.is_empty() && sha256_hex(bytes) == digest)
+        })
+    {
+        return Err(MISMATCH.into());
+    }
+    Ok(index
+        .verify_archives(lock_bytes, requests)?
+        .into_iter()
+        .map(|archive| archive.package)
+        .collect())
 }
 
 /// Capture distribution-ready notices from the same bytes verified for the
@@ -143,12 +208,6 @@ fn verify_selected(
     workspace_root: &Path,
     notice_directory: &str,
 ) -> Result<(Vec<VerifiedArchive>, NoticeFiles)> {
-    let mut selected = BTreeSet::new();
-    for request in requests {
-        if !selected.insert(format!("{}-{}", request.name, request.version)) {
-            return Err("Registry notice directory has conflicting package identities".into());
-        }
-    }
     check_relative_path(notice_directory)?;
     let mut directory = workspace_root.canonicalize()?;
     for component in notice_directory.split('/') {
@@ -158,14 +217,19 @@ fn verify_selected(
         }
     }
     let (mut retained, files) = Index::load(&directory)?;
-    let archives = crate::verify_packages(lock_bytes, requests, Some(&mut retained))?;
-    if !retained.0.is_empty() {
-        return Err("Registry upstream notices name crates outside the selected graph".into());
-    }
+    let archives = retained.verify_archives(lock_bytes, requests)?;
     Ok((archives, files))
 }
 
 impl Index {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let index: Self = serde_json::from_slice(bytes)?;
+        if index.0.is_empty() {
+            return Err("Invalid registry upstream notice manifest".into());
+        }
+        Ok(index)
+    }
+
     fn load(third_party: &Path) -> Result<(Self, NoticeFiles)> {
         let manifest = third_party.join(INDEX_NAME);
         let directory = third_party.join(DIRECTORY);
@@ -177,14 +241,18 @@ impl Index {
         }
         let mut manifest_bytes = Vec::new();
         open_file(&manifest)?.read_to_end(&mut manifest_bytes)?;
-        let index: Self = serde_json::from_slice(&manifest_bytes)?;
-        if index.0.is_empty() {
-            return Err("Invalid registry upstream notice manifest".into());
-        }
+        let index = Self::parse(&manifest_bytes)?;
+        let expected = index.owned_paths()?;
+        let mut files = verify_files(&directory, expected.files, &expected.directories)?;
+        files.insert(INDEX_NAME.into(), manifest_bytes);
+        Ok((index, files))
+    }
+
+    fn owned_paths(&self) -> Result<OwnedPaths<'_>> {
         let mut expected = BTreeMap::new();
         let mut aliases = BTreeMap::new();
         let mut directories = BTreeSet::new();
-        for record in index.0.values() {
+        for record in self.0.values() {
             if record.files.is_empty() {
                 return Err("Invalid registry upstream notice record".into());
             }
@@ -219,9 +287,35 @@ impl Index {
                 }
             }
         }
-        let mut files = verify_files(&directory, expected, &directories)?;
-        files.insert(INDEX_NAME.into(), manifest_bytes);
-        Ok((index, files))
+        if directories
+            .iter()
+            .any(|parent| expected.contains_key(parent))
+        {
+            return Err("Registry upstream notice path is both a file and a directory".into());
+        }
+        Ok(OwnedPaths {
+            files: expected,
+            directories,
+        })
+    }
+
+    fn verify_archives(
+        &mut self,
+        lock_bytes: &[u8],
+        requests: &[PackageRequest<'_>],
+    ) -> Result<Vec<VerifiedArchive>> {
+        let mut selected = BTreeSet::new();
+        for request in requests {
+            if !selected.insert(format!("{}-{}", request.name, request.version)) {
+                return Err("Registry notice directory has conflicting package identities".into());
+            }
+        }
+        let archives =
+            crate::verify_packages(lock_bytes, requests, NoticeScope::TopLevel, Some(self))?;
+        if !self.0.is_empty() {
+            return Err("Registry upstream notices name crates outside the selected graph".into());
+        }
+        Ok(archives)
     }
 
     pub(super) fn verify_package(
@@ -280,7 +374,6 @@ fn verify_files(
     mut expected: BTreeMap<&str, &str>,
     directories: &BTreeSet<&str>,
 ) -> Result<NoticeFiles> {
-    const MISMATCH: &str = "Registry upstream notices differ from their owned paths or hashes";
     verify_directory(root, &root.symlink_metadata()?)?;
     let mut pending = vec![(root.to_path_buf(), String::new())];
     let mut files = BTreeMap::new();

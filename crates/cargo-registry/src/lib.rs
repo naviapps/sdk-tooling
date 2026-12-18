@@ -15,7 +15,10 @@ use tar::Archive;
 
 mod retained;
 
-pub use retained::{CapturedNotices, capture_notices, verify_retained};
+pub use retained::{
+    CapturedNotices, RetainedNoticeDocument, capture_notices, verify_retained,
+    verify_with_retained_notices,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -39,6 +42,14 @@ pub struct VerifiedPackage {
     pub name: String,
     pub version: String,
     pub notices: Vec<Notice>,
+}
+
+/// Where to look for notice filenames in an archive. A declared license file
+/// and the bundled SQLite disclaimer are included in both modes.
+#[derive(Clone, Copy)]
+pub enum NoticeScope {
+    TopLevel,
+    IncludeNested,
 }
 
 struct VerifiedArchive {
@@ -79,7 +90,16 @@ struct Package {
 /// captured from the same checksummed archive bytes used to verify its source
 /// tree. The caller can enforce its own policy for packages with no notices.
 pub fn verify(lock_bytes: &[u8], requests: &[PackageRequest<'_>]) -> Result<Vec<VerifiedPackage>> {
-    Ok(verify_packages(lock_bytes, requests, None)?
+    verify_with_notice_scope(lock_bytes, requests, NoticeScope::TopLevel)
+}
+
+/// Verify the same archive and source inputs as [`verify`] with explicit notice selection.
+pub fn verify_with_notice_scope(
+    lock_bytes: &[u8],
+    requests: &[PackageRequest<'_>],
+    scope: NoticeScope,
+) -> Result<Vec<VerifiedPackage>> {
+    Ok(verify_packages(lock_bytes, requests, scope, None)?
         .into_iter()
         .map(|archive| archive.package)
         .collect())
@@ -88,6 +108,7 @@ pub fn verify(lock_bytes: &[u8], requests: &[PackageRequest<'_>]) -> Result<Vec<
 fn verify_packages(
     lock_bytes: &[u8],
     requests: &[PackageRequest<'_>],
+    scope: NoticeScope,
     mut retained: Option<&mut retained::Index>,
 ) -> Result<Vec<VerifiedArchive>> {
     let lock: Lock = toml::from_slice(lock_bytes).map_err(|_| "Cannot parse Cargo.lock")?;
@@ -97,7 +118,7 @@ fn verify_packages(
             if !ordinary_component(request.name) || !ordinary_component(request.version) {
                 return Err("Unsafe Cargo package identity".into());
             }
-            verify_package(&lock, request, retained.as_deref_mut()).map_err(|error| {
+            verify_package(&lock, request, scope, retained.as_deref_mut()).map_err(|error| {
                 format!(
                     "Registry dependency {}-{}: {error}",
                     request.name, request.version
@@ -111,6 +132,7 @@ fn verify_packages(
 fn verify_package(
     lock: &Lock,
     request: &PackageRequest<'_>,
+    scope: NoticeScope,
     retained: Option<&mut retained::Index>,
 ) -> Result<VerifiedArchive> {
     if !request.source.starts_with("registry+") && !request.source.starts_with("sparse+") {
@@ -149,7 +171,13 @@ fn verify_package(
         return Err("Registry archive package identity differs".into());
     }
     verify_tree(&crate_path, &archive.files)?;
-    let notices = extract_notices(&content, &directory, &archive.files, &manifest.package)?;
+    let notices = extract_notices(
+        &content,
+        &directory,
+        &archive.files,
+        &manifest.package,
+        scope,
+    )?;
     if let Some(retained) = retained {
         retained.verify_package(
             &directory,
@@ -379,13 +407,18 @@ fn extract_notices(
     directory: &str,
     files: &Hashes,
     package: &Package,
+    scope: NoticeScope,
 ) -> Result<Vec<Notice>> {
     let prefixes = ["license", "licence", "copying", "notice", "copyright"];
     let mut wanted: BTreeSet<_> = files
         .keys()
         .map(String::as_str)
         .filter(|path| {
-            let name = path.to_lowercase();
+            let name = match scope {
+                NoticeScope::TopLevel => path,
+                NoticeScope::IncludeNested => path.rsplit('/').next().unwrap_or(path),
+            }
+            .to_lowercase();
             !name.contains('/') && prefixes.iter().any(|p| name.starts_with(p))
         })
         .collect();
