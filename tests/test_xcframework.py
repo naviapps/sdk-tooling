@@ -132,6 +132,7 @@ class NativeInputsTests(unittest.TestCase):
             {"registry-notices.json": b"[]\n"},
             {},
             {},
+            frozenset(),
         )
         self.capture_registry = self.enterContext(
             patch.object(ffi.FfiProduct, "capture_registry", return_value=self.registry)

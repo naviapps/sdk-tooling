@@ -85,6 +85,10 @@ struct LockedPackage {
     checksum: Option<String>,
 }
 
+type LockIdentity<'a> = (&'a str, &'a str, Option<&'a str>);
+
+struct LockIndex<'a>(BTreeMap<LockIdentity<'a>, Option<&'a LockedPackage>>);
+
 #[derive(Deserialize)]
 struct Manifest {
     package: Package,
@@ -126,9 +130,10 @@ fn verify_packages(
     mut retained: Option<&mut retained::Index>,
 ) -> Result<Vec<VerifiedArchive>> {
     let lock = Lock::parse(lock_bytes)?;
+    let index = lock.index();
     requests
         .iter()
-        .map(|request| verify_package(&lock, request, false, Some(scope), retained.as_deref_mut()))
+        .map(|request| verify_package(&index, request, false, Some(scope), retained.as_deref_mut()))
         .collect()
 }
 
@@ -136,10 +141,36 @@ impl Lock {
     fn parse(bytes: &[u8]) -> Result<Self> {
         toml::from_slice(bytes).map_err(|_| "Cannot parse Cargo.lock".into())
     }
+
+    fn index(&self) -> LockIndex<'_> {
+        let mut index = BTreeMap::new();
+        for package in &self.package {
+            let identity = (
+                package.name.as_str(),
+                package.version.as_str(),
+                package.source.as_deref(),
+            );
+            index
+                .entry(identity)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(package));
+        }
+        LockIndex(index)
+    }
+}
+
+impl<'a> LockIndex<'a> {
+    fn package(&self, identity: LockIdentity<'_>) -> Result<&'a LockedPackage> {
+        match self.0.get(&identity) {
+            Some(Some(package)) => Ok(package),
+            Some(None) => Err("No unique Cargo.lock identity".into()),
+            None => Err("No exact Cargo.lock identity".into()),
+        }
+    }
 }
 
 fn verify_package(
-    lock: &Lock,
+    lock: &LockIndex<'_>,
     request: &PackageRequest<'_>,
     sources: bool,
     scope: Option<NoticeScope>,
@@ -158,7 +189,7 @@ fn verify_package(
 }
 
 fn verify_locked_package(
-    lock: &Lock,
+    lock: &LockIndex<'_>,
     request: &PackageRequest<'_>,
     sources: bool,
     scope: Option<NoticeScope>,
@@ -167,15 +198,7 @@ fn verify_locked_package(
     if !request.source.starts_with("registry+") && !request.source.starts_with("sparse+") {
         return Err("Expected a registry source".into());
     }
-    let mut matches = lock.package.iter().filter(|package| {
-        package.name == request.name
-            && package.version == request.version
-            && package.source.as_deref() == Some(request.source)
-    });
-    let record = matches.next().ok_or("No exact Cargo.lock identity")?;
-    if matches.next().is_some() {
-        return Err("No unique Cargo.lock identity".into());
-    }
+    let record = lock.package((request.name, request.version, Some(request.source)))?;
     let checksum = record
         .checksum
         .as_deref()

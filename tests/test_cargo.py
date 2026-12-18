@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -186,9 +187,22 @@ class CargoTests(unittest.TestCase):
         self.assertEqual((root, crate, arguments[0]), (self.root, "cargo-registry", "snapshot"))
         self.assertTrue(capture_output)
         self.assertNotIn("GH_TOKEN", env)
+        lock = (root / "Cargo.lock").read_bytes()
+        identities = [
+            (package["name"], package["version"], package.get("source"))
+            for package in tomllib.loads(lock.decode()).get("package", [])
+        ]
         packages = []
         for request in json.loads(input):
             identity = (request["name"], request["version"], request["source"])
+            count = identities.count(identity)
+            if count != 1:
+                reason = "unique" if count else "exact"
+                return subprocess.CompletedProcess(
+                    [], 1, stdout=b"", stderr=f"No {reason} Cargo.lock identity".encode()
+                )
+            if "manifest_path" not in request:
+                continue
             record = self.registry_records[identity]
             manifest = Path(request["manifest_path"])
             packages.append(
@@ -199,7 +213,7 @@ class CargoTests(unittest.TestCase):
                 }
             )
         response = {
-            "lock_digest": sha((root / "Cargo.lock").read_bytes()),
+            "lock_digest": sha(lock),
             "packages": packages,
             "files": {},
             "retained": {},
@@ -393,13 +407,20 @@ class CargoTests(unittest.TestCase):
         )
         self.registry_run.assert_called_once()
         rows = json.loads(self.registry_run.call_args.kwargs["input"])
-        self.assertEqual(len(rows), 4)
+        registry_rows = [row for row in rows if "manifest_path" in row]
+        self.assertCountEqual(
+            [row for row in rows if "manifest_path" not in row],
+            [
+                {"name": "sample-core", "version": "0.1.0", "source": None},
+                {"name": "sample-ffi", "version": "0.1.0", "source": None},
+            ],
+        )
 
         def key(package):
             return tuple(package[name] for name in ("name", "version", "source", "manifest_path"))
 
         self.assertEqual(
-            {key(row): (row["sources"], row["notices"]) for row in rows},
+            {key(row): (row["sources"], row["notices"]) for row in registry_rows},
             {
                 key(self.registry): (True, True),
                 key(other_path): (True, False),
@@ -407,7 +428,7 @@ class CargoTests(unittest.TestCase):
                 key(notice_only): (False, True),
             },
         )
-        self.assertEqual(set(snapshot.cache_ids), {key(row) for row in rows})
+        self.assertEqual(set(snapshot.cache_ids), {key(row) for row in registry_rows})
         self.assertEqual(set(snapshot.sources), {key(self.registry), key(other_path), key(mirror)})
         self.assertFalse((self.root / "ThirdParty").exists())
         self.assertEqual(receipt["roots"], ["sample-ffi"])
@@ -433,6 +454,7 @@ class CargoTests(unittest.TestCase):
             all(
                 row["sources"] and not row["notices"]
                 for row in json.loads(standalone.kwargs["input"])
+                if "manifest_path" in row
             )
         )
         self.assertEqual(
@@ -454,6 +476,25 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Cargo.lock"):
             dependencies.provenance(registry_snapshot=snapshot)
         self.registry_run.assert_called_once()
+
+    def test_registry_snapshot_must_admit_every_selected_workspace_and_git_identity(self):
+        other = self.workspace("other-ffi", "other")
+        git = self.add_git()
+        for target in TARGETS:
+            self.edges[target][self.ffi["id"]].remove((git["id"], None))
+        dependencies = self.dependencies()
+        product = FfiProduct(self.root, symbol_prefix="sample_")
+        snapshot = product.capture_registry(dependencies, env=self.env)
+        for package in (other, git):
+            self.select(package)
+            changed = self.dependencies()
+            with (
+                self.subTest(package=package["name"]),
+                self.assertRaisesRegex(RuntimeError, "exact locked package identities"),
+            ):
+                changed.provenance(registry_snapshot=snapshot)
+            for target in TARGETS:
+                self.edges[target][self.ffi["id"]].remove((package["id"], None))
 
     def test_registry_snapshot_detects_a_cache_alias_retargeted_to_identical_bytes(self):
         cargo_home = self.cache.parent
@@ -776,7 +817,7 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "exact Cargo.lock"):
             self.dependencies().provenance()
         self.locked.extend((selected, selected))
-        with self.assertRaisesRegex(RuntimeError, "exact Cargo.lock"):
+        with self.assertRaisesRegex(RuntimeError, "unique Cargo.lock"):
             self.dependencies().configure_remaps({}, sysroot=self.sysroot)
 
     def test_external_path_patch_is_not_treated_as_a_workspace_dependency(self):
@@ -910,7 +951,9 @@ class CargoTests(unittest.TestCase):
                         "manifest_path": self.registry["manifest_path"],
                         "sources": True,
                         "notices": True,
-                    }
+                    },
+                    {"name": "sample-core", "version": "0.1.0", "source": None},
+                    {"name": "sample-ffi", "version": "0.1.0", "source": None},
                 ],
             )
             self.assertTrue(call.kwargs["capture_output"])

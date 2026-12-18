@@ -5,6 +5,7 @@ import os
 from dataclasses import dataclass
 
 from . import cargo_tools
+from .registry_sources import PackageIdentity
 
 PackageKey = tuple[str, str, str, str]
 
@@ -22,6 +23,7 @@ class RegistrySnapshot:
     files: dict[str, bytes]
     retained: dict[str, bytes]
     cache_ids: dict[PackageKey, str]
+    locked_packages: frozenset[PackageIdentity]
 
 
 def package_key(package) -> PackageKey:
@@ -67,12 +69,21 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
             row = requests.setdefault(package_key(package), dict(package, sources=False))
             row["notices"] = True
 
+    locked = tuple(graph.lock_only_packages())
     result = cargo_tools.run(
         graph.root,
         "cargo-registry",
         arguments,
         env=env,
-        input=json.dumps(list(requests.values())).encode(),
+        input=json.dumps(
+            [
+                *requests.values(),
+                *(
+                    {"name": name, "version": version, "source": source}
+                    for name, version, source in locked
+                ),
+            ]
+        ).encode(),
         capture_output=True,
     )
     if result.returncode:
@@ -93,4 +104,5 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         files={name: bytes.fromhex(data) for name, data in captured["files"].items()},
         retained={name: bytes.fromhex(data) for name, data in captured["retained"].items()},
         cache_ids=cache_ids,
+        locked_packages=frozenset(locked),
     )

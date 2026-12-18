@@ -28,6 +28,7 @@ from .registry_sources import (
     lock_index,
     locked_metadata,
     locked_package,
+    package_identity,
     select_targets,
 )
 
@@ -365,7 +366,8 @@ class CargoDependencies:
         }
         if _hash(workspace["Cargo.lock"]) != registry_snapshot.lock_digest:
             raise RuntimeError("Cargo.lock changed after registry verification")
-        locked_packages = lock_index(workspace["Cargo.lock"])
+        if not registry_snapshot.locked_packages.issuperset(self.lock_only_packages()):
+            raise RuntimeError("Registry snapshot lacks the exact locked package identities")
         for name in (
             "rust-toolchain.toml",
             "rust-toolchain",
@@ -384,7 +386,6 @@ class CargoDependencies:
                 "features": self._features[package["id"]],
             }
             if package["id"] in self._workspace:
-                locked_package(locked_packages, package)
                 crate = Path(package["manifest_path"]).parent
                 if not crate.resolve().is_relative_to(self.root) or source is not None:
                     raise RuntimeError("Workspace package escapes the selected root")
@@ -399,9 +400,8 @@ class CargoDependencies:
                 record.update(source="workspace", inputs=_hashes(files))
             elif source and source.startswith(("registry+", "sparse+")):
                 _source(source)
-                locked = locked_package(locked_packages, package)
                 registry = registry_snapshot.sources.get(registry_notices.package_key(package))
-                if registry is None or registry.checksum != locked.get("checksum"):
+                if registry is None:
                     raise RuntimeError("Registry snapshot lacks the exact locked source inputs")
                 record.update(
                     source=source, checksum=registry.checksum, inputs=registry.inputs.copy()
@@ -413,7 +413,6 @@ class CargoDependencies:
                     )
                 )
             elif source and source.startswith("git+"):
-                locked_package(locked_packages, package)
                 repository, files = self._git(package)
                 record.update(source=source, inputs=_hashes(files))
                 remaps.add((repository, "/cargo/git/" + source.rsplit("#", 1)[1]))
@@ -459,6 +458,15 @@ class CargoDependencies:
             for package in self.packages
             if (source := package.get("source")) and source.startswith(("registry+", "sparse+"))
         ]
+
+    def lock_only_packages(self):
+        """Select workspace and Git identities that have no registry archive."""
+        for package in self.packages:
+            if package["id"] in self._workspace:
+                yield package_identity(package)
+            elif (source := package.get("source")) and source.startswith("git+"):
+                _source(source)
+                yield package_identity(package)
 
 
 def _runtime_destination(root, notice_directory):

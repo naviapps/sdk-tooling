@@ -836,6 +836,49 @@ fn registry_snapshot_binds_cache_paths_and_applies_notice_labels_to_notice_rows(
 }
 
 #[test]
+fn registry_snapshot_checks_workspace_and_git_identities_against_the_same_lock() {
+    let cache = Cache::new(NAME, &[("Cargo.toml", MANIFEST), ("LICENSE", b"License\n")]);
+    let root = cache.home();
+    let git_source = "git+https://example.org/dependency?rev=0123#0123";
+    let git_record = format!(
+        "\n[[package]]\nname = \"dependency\"\nversion = \"1.0.0\"\nsource = \"{git_source}\"\n"
+    );
+    let lock = format!(
+        "{}\n[[package]]\nname = \"workspace\"\nversion = \"0.1.0\"\n{git_record}",
+        cache.lock()
+    );
+    fs::write(root.join("Cargo.lock"), &lock).unwrap();
+    let workspace = json!({"name": "workspace", "version": "0.1.0", "source": null});
+    let git = json!({"name": "dependency", "version": "1.0.0", "source": git_source});
+    let registry = snapshot_request(&cache, true, false);
+    let request = [workspace.clone(), registry.clone(), git.clone()];
+    let snapshot = json_output(registry_command(root, &["snapshot"], &request));
+    assert_eq!(snapshot["lock_digest"], sha256_hex(lock.as_bytes()));
+    let registry_only = json_output(registry_command(root, &["snapshot"], &[registry]));
+    assert_eq!(snapshot, registry_only);
+
+    let expect_error = |requests: &[Value], reason: &str| {
+        let output = registry_command(root, &["snapshot"], requests);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    };
+    let mut wrong_workspace = workspace;
+    wrong_workspace["version"] = json!("0.2.0");
+    expect_error(&[wrong_workspace], "No exact Cargo.lock identity");
+    let mut wrong_git = git;
+    wrong_git["source"] = json!("git+https://example.org/dependency?rev=0123#4567");
+    expect_error(&[wrong_git], "No exact Cargo.lock identity");
+    expect_error(
+        &[json!({"name": NAME, "version": VERSION, "source": SOURCE})],
+        "Registry packages need source or notice verification",
+    );
+    fs::write(root.join("Cargo.lock"), lock + &git_record).unwrap();
+    expect_error(&request, "No unique Cargo.lock identity");
+}
+
+#[test]
 fn registry_snapshot_distinguishes_source_only_verification_from_an_empty_notice_graph() {
     let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
     let root = retained.cache.home();

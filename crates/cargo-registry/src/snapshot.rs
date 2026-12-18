@@ -11,13 +11,24 @@ use std::{
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RequestedPackage {
+struct RegistryPackage {
     name: String,
     version: String,
     source: String,
     manifest_path: PathBuf,
     sources: bool,
     notices: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RequestedPackage {
+    Registry(RegistryPackage),
+    LockOnly {
+        name: String,
+        version: String,
+        source: Option<String>,
+    },
 }
 
 #[derive(Serialize)]
@@ -43,8 +54,26 @@ pub fn capture_snapshot(
     notice_directory: Option<&str>,
 ) -> Result<impl Serialize> {
     let requested: Vec<RequestedPackage> = serde_json::from_slice(input)?;
+    let lock = Lock::parse(lock_bytes)?;
+    let index = lock.index();
+    let mut registry = Vec::new();
     let mut selected = BTreeSet::new();
     for package in &requested {
+        let package = match package {
+            RequestedPackage::Registry(package) => package,
+            RequestedPackage::LockOnly {
+                name,
+                version,
+                source,
+            } => {
+                let source = source.as_deref();
+                if source.is_some_and(|source| !source.starts_with("git+")) {
+                    return Err("Registry packages need source or notice verification".into());
+                }
+                index.package((name, version, source))?;
+                continue;
+            }
+        };
         if !(package.sources || package.notices) {
             return Err("Registry snapshot package needs sources or notices".into());
         }
@@ -59,21 +88,21 @@ pub fn capture_snapshot(
         )) {
             return Err("Registry snapshot contains duplicate package requests".into());
         }
+        registry.push(package);
     }
 
-    let lock = Lock::parse(lock_bytes)?;
     let mut retained = notice_directory
         .map(|directory| load_retained(workspace_root, directory))
         .transpose()?;
     Index::check_selection(
-        requested
+        registry
             .iter()
             .filter(|package| package.notices)
             .map(|package| (package.name.as_str(), package.version.as_str())),
     )?;
-    let mut packages = Vec::with_capacity(requested.len());
+    let mut packages = Vec::with_capacity(registry.len());
     let mut notice_archives = Vec::new();
-    for package in &requested {
+    for package in registry {
         let request = PackageRequest {
             name: &package.name,
             version: &package.version,
@@ -81,7 +110,7 @@ pub fn capture_snapshot(
             manifest_path: &package.manifest_path,
         };
         let mut archive = verify_package(
-            &lock,
+            &index,
             &request,
             package.sources,
             package.notices.then_some(NoticeScope::TopLevel),

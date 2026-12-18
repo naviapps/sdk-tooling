@@ -17,7 +17,10 @@ _GIT_INSPECTION_OPTIONS = (
 )
 
 
-def _package_identity(package):
+PackageIdentity = tuple[str, str, str | None]
+
+
+def package_identity(package) -> PackageIdentity:
     return package["name"], package["version"], package.get("source")
 
 
@@ -25,13 +28,13 @@ def lock_index(data):
     """Index Cargo.lock identities and reject ambiguous entries on lookup."""
     records = {}
     for package in tomllib.loads(data.decode()).get("package", []):
-        identity = _package_identity(package)
+        identity = package_identity(package)
         records[identity] = None if identity in records else package
     return records
 
 
 def locked_package(records, package):
-    record = records.get(_package_identity(package))
+    record = records.get(package_identity(package))
     if record is None:
         raise RuntimeError("Selected dependency has no exact Cargo.lock identity")
     return record
