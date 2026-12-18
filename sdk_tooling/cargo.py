@@ -15,9 +15,8 @@ import tomllib
 from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlsplit
 
-from . import cargo_tools, registry_notices
+from . import registry_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .registry_sources import (
@@ -68,23 +67,6 @@ def notice_root(root, relative="ThirdParty"):
         if current.is_symlink():
             raise RuntimeError("Notice directory must not contain a symlink")
     return current
-
-
-def _source(value):
-    kind, separator, remote = value.partition("+")
-    url = urlsplit(remote)
-    if (
-        not separator
-        or kind not in ("registry", "sparse", "git")
-        or url.scheme not in ("https", "http", "ssh")
-        or not url.hostname
-        or url.password
-        or url.username
-        and url.scheme != "ssh"
-        or any(word in url.query.lower() for word in ("token", "password", "secret"))
-    ):
-        raise RuntimeError("Dependency source must be a credential-free remote identity")
-    return value
 
 
 def source_environment(environment):
@@ -178,48 +160,51 @@ def _graph_selection(packages, targets):
     return {"roots": list(packages), "targets": sorted(set(targets))}
 
 
-def _select_graphs(root, env, selections, *, helper_env):
+def _graph_request(root, env, selections):
     offline_env = _offline_environment(env)
     targets = dict.fromkeys(target for selection in selections for target in selection["targets"])
-    result = cargo_tools.run(
-        root,
-        "cargo-registry",
-        ["select"],
-        env=_notice_environment(env if helper_env is None else helper_env, offline=False),
-        input=json.dumps(
-            {
-                "metadata": {
-                    target: locked_metadata_output(root, target, offline_env).decode("utf-8")
-                    for target in targets
-                },
-                "selections": selections,
-            }
-        ).encode(),
-        capture_output=True,
-    )
-    if result.returncode:
-        message = result.stderr.decode(errors="replace").strip()
-        raise RuntimeError(message or "Cargo graph selection failed")
-    return json.loads(result.stdout)
+    return {
+        "metadata": {
+            target: locked_metadata_output(root, target, offline_env).decode("utf-8")
+            for target in targets
+        },
+        "selections": selections,
+    }
 
 
 class CargoDependencies:
-    """Resolve the union of explicit targets' selected normal/build closures.
-
-    Resolution is fixed at construction and uses only cached metadata. Source
-    reads verify the selected bytes or accept a verified registry snapshot.
-    """
+    """Resolve and verify the selected targets' normal and build dependencies."""
 
     @classmethod
-    def resolve_many(cls, root, env, *graphs, helper_env=None):
-        """Share Cargo metadata across selections in one preparation phase."""
+    def prepare_native(
+        cls,
+        root,
+        env,
+        packages,
+        targets,
+        *,
+        notices=None,
+        helper_env=None,
+        offline=False,
+        script_roots=False,
+    ):
+        """Capture the selected sources and optional (packages, targets, directory) notices."""
         root = Path(root).resolve()
-        selections = [_graph_selection(packages, targets) for packages, targets in graphs]
-        selected = _select_graphs(root, env, selections, helper_env=helper_env)
-        return tuple(
-            cls(root, selection["roots"], selection["targets"], env, _graph=graph)
-            for selection, graph in zip(selections, selected, strict=True)
+        selections = [_graph_selection(packages, targets)]
+        arguments = ["prepare-native"]
+        if notices is not None:
+            notice_packages, notice_targets, notice_directory = notices
+            selections.append(_graph_selection(notice_packages, notice_targets))
+            arguments.append(notice_directory)
+        request = _graph_request(root, env, selections) | {"script_roots": script_roots}
+        result = registry_notices.run_capture(
+            root,
+            arguments,
+            request,
+            env=_notice_environment(env if helper_env is None else helper_env, offline=offline),
         )
+        graph = cls(root, packages, targets, env, _graph=result["graph"])
+        return graph, registry_notices.decode_snapshot(result["snapshot"], graph.selection_digest())
 
     def __init__(
         self,
@@ -235,7 +220,12 @@ class CargoDependencies:
         self.env = _offline_environment(env)
         if _graph is None:
             selection = _graph_selection(packages, targets)
-            (_graph,) = _select_graphs(self.root, env, [selection], helper_env=helper_env)
+            (_graph,) = registry_notices.run_capture(
+                self.root,
+                ["select"],
+                _graph_request(self.root, env, [selection]),
+                env=_notice_environment(env if helper_env is None else helper_env, offline=False),
+            )
         self._graph = _graph
         self.roots, self.targets = _graph["roots"], _graph["targets"]
         self.packages = _graph["packages"]
@@ -264,15 +254,6 @@ class CargoDependencies:
     def selection_digest(self):
         return _hash(json.dumps(self._graph, sort_keys=True).encode())
 
-    def snapshot_selection(self):
-        """Pass the selected descriptors to the source verifier after checking source URLs."""
-        for package in self.packages:
-            if (source := package.get("source")) and source.startswith(
-                ("registry+", "sparse+", "git+")
-            ):
-                _source(source)
-        return self._graph
-
     def configure_remaps(self, env, *, sysroot, registry_snapshot=None):
         """Set stable remaps from the same verified inputs returned as provenance."""
         flags = rustflags(env)
@@ -297,7 +278,7 @@ class CargoDependencies:
             {
                 "name": package["name"],
                 "version": package["version"],
-                "source": _source(source),
+                "source": source,
                 "manifest_path": package["manifest_path"],
             }
             for package in self.packages

@@ -18,6 +18,7 @@ mod git_checkout;
 mod git_consumer;
 mod graph;
 mod native_outputs;
+mod remote;
 mod retained;
 mod snapshot;
 mod workspace;
@@ -32,12 +33,14 @@ pub use git_consumer::{resolve_git_checkouts, verify_inherited_notice};
 pub use graph::select_graphs;
 #[doc(hidden)]
 pub use native_outputs::native_output_inventory;
+#[doc(hidden)]
+pub use remote::require_remote_source;
 pub use retained::{
     CapturedNotices, RetainedNoticeDocument, capture_notices, verify_retained,
     verify_with_retained_notices,
 };
 #[doc(hidden)]
-pub use snapshot::{capture_graph_snapshot, capture_snapshot};
+pub use snapshot::{capture_graph_snapshot, capture_snapshot, prepare_native};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

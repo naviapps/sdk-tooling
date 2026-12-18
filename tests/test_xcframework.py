@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from unittest.mock import call as mock_call
 
 from sdk_tooling import ffi, macos_framework, rust_tools, windows, xcframework
 from sdk_tooling.__main__ import main
@@ -133,9 +134,6 @@ class NativeInputsTests(unittest.TestCase):
             files={"registry-notices.json": b"[]\n"},
             retained={},
             cache_ids={},
-        )
-        self.capture_registry = self.enterContext(
-            patch.object(ffi.FfiProduct, "capture_registry", return_value=self.registry)
         )
         self.builder = XcframeworkBuilder(self.root, symbol_prefix="fixture_", minimum_macos="26.0")
         self.production = [
@@ -424,6 +422,7 @@ class NativeInputsTests(unittest.TestCase):
 
         with (
             patch("sdk_tooling.ffi.CargoDependencies") as cargo,
+            patch.object(ffi.FfiProduct, "prepare_dependencies") as prepare,
             patch.object(subprocess, "run", side_effect=source_inspection_only),
             patch.object(xcframework, "framework_inspector") as inspector,
             patch.object(macos_framework, "verify_signature"),
@@ -433,7 +432,7 @@ class NativeInputsTests(unittest.TestCase):
         inspect.inspect_c_header.assert_called_once()
         cargo.assert_not_called()
         self.runtime_notices.assert_not_called()
-        self.capture_registry.assert_not_called()
+        prepare.assert_not_called()
         inspector.assert_not_called()
 
     def test_test_only_rust_edit_does_not_invalidate_production(self):
@@ -1106,6 +1105,9 @@ class NativeInputsTests(unittest.TestCase):
         self.write("crates/core/build.rs", "fn main() {}")
         artifacts_before = hashes(files(self.root / "Artifacts"), self.root)
         added = self.root / "crates/core/new-directory"
+        graph = Mock()
+        graph.configure_remaps.side_effect = self.fixture_remaps
+        registry = replace(self.registry, script_roots=("crates/core",))
 
         def cached_build(*args, **kwargs):
             added.mkdir(exist_ok=True)
@@ -1113,19 +1115,13 @@ class NativeInputsTests(unittest.TestCase):
 
         with (
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
-            patch.object(self.builder, "prepare_dependencies") as dependencies,
+            patch.object(self.builder, "prepare_dependencies", return_value=(graph, registry)),
             patch(
                 "sdk_tooling.xcframework.compile_darwin_slices", side_effect=cached_build
             ) as cargo,
             patch.object(self.builder, "_production_sources", return_value=self.production),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
-            graph = Mock()
-            dependencies.return_value = graph, Mock()
-            self.capture_registry.return_value = replace(
-                self.registry, script_roots=("crates/core",)
-            )
-            graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "directories changed during build"):
                 self.builder.build(self.build_environment, inspector=self.framework_inspection())
         cargo.assert_called_once()
@@ -1143,17 +1139,16 @@ class NativeInputsTests(unittest.TestCase):
         inspector = MACHO_INSPECTOR.as_posix()
         self.assertIn(inspector, before)
         after = before | {inspector: "replacement"}
+        graph = Mock()
+        graph.configure_remaps.side_effect = self.fixture_remaps
         with (
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
             patch.object(self.builder, "tool_inputs", side_effect=[before, after]),
-            patch.object(self.builder, "prepare_dependencies") as dependencies,
+            patch.object(self.builder, "prepare_dependencies", return_value=(graph, self.registry)),
             patch.object(self.builder, "_production_sources", return_value=self.production),
             patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=([], {})),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
-            graph = Mock()
-            dependencies.return_value = graph, Mock()
-            graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "tooling changed during build"):
                 self.builder.build(self.build_environment)
         publish.assert_not_called()
@@ -1166,7 +1161,7 @@ class NativeInputsTests(unittest.TestCase):
         self.receipt_tool.verify.side_effect = ValueError("unexpected Cargo artifact")
         with (
             patch.object(xcframework.sys, "platform", "darwin"),
-            patch.object(self.builder, "prepare_dependencies", return_value=(graph, Mock())),
+            patch.object(self.builder, "prepare_dependencies", return_value=(graph, self.registry)),
             patch.object(self.builder, "_production_sources", return_value=self.production),
             patch.object(xcframework, "compile_darwin_slices", return_value=([], units)),
             patch.object(macos_framework, "create_xcframework") as create,
@@ -1190,7 +1185,6 @@ class NativeInputsTests(unittest.TestCase):
         registry = replace(self.registry, files={name: original}, cache_ids={cache_key: "before"})
         changed_notices = replace(registry, files={name: b"Different"})
         changed_cache = replace(registry, cache_ids={cache_key: "after"})
-        notice_graph, final_notice_graph = Mock(), Mock()
         graph = Mock()
         final_graph = Mock()
         graph.configure_remaps.side_effect = self.fixture_remaps
@@ -1216,27 +1210,22 @@ class NativeInputsTests(unittest.TestCase):
             (registry, {"changed": True}, False, "SDK source or artifact changed"),
             (registry, {}, True, "Staged framework changed"),
         ):
-            self.capture_registry.reset_mock()
             graph.configure_remaps.reset_mock()
             final_graph.provenance.reset_mock()
             final_graph.provenance.return_value = provenance
 
-            def capture(_graph, _notice_graph, *, env, offline=False, script_roots):
-                self.assertTrue(script_roots)
+            def prepare_dependencies(env, *, targets, script_roots, offline=False):
                 if offline:
                     verify.assert_called_once()
-                    return snapshot
+                    return final_graph, snapshot
                 verify.assert_not_called()
-                return registry
+                return graph, registry
 
-            self.capture_registry.side_effect = capture
             with (
                 self.subTest(error=error),
                 patch.object(xcframework.sys, "platform", "darwin"),
                 patch.object(
-                    self.builder,
-                    "prepare_dependencies",
-                    side_effect=[(graph, notice_graph), (final_graph, final_notice_graph)],
+                    self.builder, "prepare_dependencies", side_effect=prepare_dependencies
                 ) as prepare,
                 patch.object(self.builder, "_production_sources", return_value=self.production),
                 patch.object(
@@ -1260,22 +1249,18 @@ class NativeInputsTests(unittest.TestCase):
             publish.assert_not_called()
             self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
             env = compile_slices.call_args.kwargs["env"]
-            self.assertEqual(prepare.call_count, 2)
-            first, final = self.capture_registry.call_args_list
             self.assertEqual(
-                (first.args, first.kwargs),
-                ((graph, notice_graph), {"env": env, "script_roots": True}),
-            )
-            self.assertEqual(
-                (final.args, final.kwargs),
-                (
-                    (final_graph, final_notice_graph),
-                    {"env": env, "offline": True, "script_roots": True},
-                ),
+                prepare.call_args_list,
+                [
+                    mock_call(env, targets=self.builder.targets, script_roots=True),
+                    mock_call(env, targets=self.builder.targets, offline=True, script_roots=True),
+                ],
             )
             self.assertIs(graph.configure_remaps.call_args.kwargs["registry_snapshot"], registry)
             if snapshot == registry:
                 final_graph.provenance.assert_called_once_with(registry_snapshot=snapshot)
+            else:
+                final_graph.provenance.assert_not_called()
 
     def test_build_rechecks_the_selected_compiler_before_publication(self):
         selection = str(self.compiler_launcher.relative_to(self.root))
@@ -1283,7 +1268,6 @@ class NativeInputsTests(unittest.TestCase):
         accepted = hashes(files(self.root / "Artifacts"), self.root)
         graph = Mock()
         graph.configure_remaps.side_effect = self.fixture_remaps
-        notices = Mock()
 
         def verify_staged_framework(output, record, **_):
             self.assertEqual(record["compiler"], self.compiler.report)
@@ -1298,7 +1282,7 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(
                 xcframework, "framework_inspector", return_value=nullcontext(Mock())
             ) as inspector,
-            patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
+            patch.object(self.builder, "prepare_dependencies", return_value=(graph, self.registry)),
             patch.object(self.builder, "_production_sources", return_value=self.production),
             patch.object(self.builder, "_verify_framework", side_effect=verify_staged_framework),
             patch.object(xcframework, "compile_darwin_slices", return_value=([], {})) as cargo,
@@ -1334,7 +1318,6 @@ class NativeInputsTests(unittest.TestCase):
         graph = Mock()
         graph.configure_remaps.return_value = provenance
         graph.provenance.return_value = provenance
-        notices = Mock()
         stages = [
             ("symbols", "Native exports differ"),
             ("bindings", "Generated C headers or module maps differ"),
@@ -1401,7 +1384,9 @@ class NativeInputsTests(unittest.TestCase):
             with (
                 self.subTest(failure=failure),
                 patch("sdk_tooling.xcframework.sys.platform", "darwin"),
-                patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
+                patch.object(
+                    self.builder, "prepare_dependencies", return_value=(graph, self.registry)
+                ),
                 patch.object(self.builder, "_production_sources", return_value=self.production),
                 patch.object(
                     xcframework, "compile_darwin_slices", return_value=([], baseline["cargoBuild"])

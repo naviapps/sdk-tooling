@@ -1,6 +1,8 @@
 use crate::{
     CapturedNotices, Lock, LockIndex, NoticeScope, PackageRequest, Result,
     git_build::{GitPackage, GitSource, capture_git},
+    graph::{self, Features, Graph, Package},
+    remote::require_remote_source,
     retained::{Index, load_retained, render_notices},
     sha256_hex, verify_package,
     workspace::{self, WorkspacePackage, WorkspaceSnapshot, build_path, capture_workspace},
@@ -60,32 +62,43 @@ enum RequestedPackage {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GraphRequest {
-    graph: BuildGraph,
+    graph: Graph,
     notices: Option<Vec<RegistryKey>>,
     #[serde(default)]
     script_roots: bool,
 }
 
-type Features = BTreeMap<String, Vec<String>>;
-
 #[derive(Deserialize)]
-struct BuildGraph {
-    roots: Vec<String>,
-    targets: Vec<String>,
-    packages: Vec<BuildPackage>,
-    workspace: BTreeSet<String>,
-    features: BTreeMap<String, Features>,
+struct NativeRequest {
+    #[serde(flatten)]
+    graphs: graph::Request,
+    #[serde(default)]
+    script_roots: bool,
 }
 
-#[derive(Deserialize)]
-struct BuildPackage {
-    id: String,
-    name: String,
-    version: String,
-    source: Option<String>,
-    manifest_path: String,
-    #[serde(default)]
-    targets: Vec<BuildTarget>,
+#[derive(Serialize)]
+struct NativePreparation {
+    graph: Graph,
+    snapshot: GraphSnapshot,
+}
+
+impl RegistryKey {
+    fn from_package(package: &Package, source: &str) -> Result<Self> {
+        Ok(Self {
+            name: package.name.clone(),
+            version: package.version.clone(),
+            source: source.to_owned(),
+            manifest_path: manifest_path(package)?.to_owned(),
+        })
+    }
+}
+
+fn manifest_path(package: &Package) -> Result<&str> {
+    package
+        .descriptor
+        .get("manifest_path")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "Missing Cargo package manifest path".into())
 }
 
 #[derive(Deserialize)]
@@ -181,12 +194,95 @@ pub fn capture_graph_snapshot(
     notice_directory: Option<&str>,
 ) -> Result<impl Serialize> {
     let GraphRequest {
-        mut graph,
+        graph,
         notices,
-        script_roots: capture_script_roots,
-    } = serde_json::from_slice(input)?;
+        script_roots,
+    } = serde_json::from_slice(input).map_err(|_| "Invalid Cargo graph snapshot request")?;
+    capture_selected(
+        lock_bytes,
+        &graph,
+        notices,
+        workspace_root,
+        notice_directory,
+        script_roots,
+    )
+}
+
+/// Select native build and optional notice graphs from one batch of Cargo metadata.
+pub fn prepare_native(
+    lock_bytes: &[u8],
+    input: &[u8],
+    workspace_root: &Path,
+    cwd: &Path,
+    notice_directory: Option<&str>,
+) -> Result<impl Serialize> {
+    let NativeRequest {
+        graphs,
+        script_roots,
+    } = serde_json::from_slice(input).map_err(|_| "Invalid native Cargo preparation request")?;
+    let mut graphs = graph::select(workspace_root, graphs)?.into_iter();
+    let graph = graphs
+        .next()
+        .ok_or("Missing native Cargo build selection")?;
+    let notices = graphs
+        .next()
+        .map(|graph| {
+            graph
+                .packages
+                .iter()
+                .filter_map(|package| {
+                    let source = package.source()?;
+                    is_registry(source).then(|| RegistryKey::from_package(package, source))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    if graphs.next().is_some() {
+        return Err("Native Cargo preparation accepts only build and notice selections".into());
+    }
+    let snapshot = capture_selected(
+        lock_bytes,
+        &graph,
+        notices,
+        cwd,
+        notice_directory,
+        script_roots,
+    )?;
+    Ok(NativePreparation { graph, snapshot })
+}
+
+fn is_registry(source: &str) -> bool {
+    source.starts_with("registry+") || source.starts_with("sparse+")
+}
+
+fn validate_sources(graph: &Graph) -> Result<()> {
+    for package in &graph.packages {
+        if let Some(source) = package.source() {
+            require_remote_source(source)?;
+        } else if !graph.workspace.contains(&package.id) {
+            return Err("External path patches are not immutable dependencies".into());
+        }
+    }
+    Ok(())
+}
+
+fn capture_selected(
+    lock_bytes: &[u8],
+    graph: &Graph,
+    notices: Option<Vec<RegistryKey>>,
+    workspace_root: &Path,
+    notice_directory: Option<&str>,
+    capture_script_roots: bool,
+) -> Result<GraphSnapshot> {
     if notices.is_some() != notice_directory.is_some() {
         return Err("Select both a registry notice graph and its notice directory".into());
+    }
+    validate_sources(graph)?;
+    for key in notices.iter().flatten() {
+        if !is_registry(&key.source) {
+            return Err("Expected a registry source".into());
+        }
+        require_remote_source(&key.source)?;
     }
     let lock = Lock::parse(lock_bytes)?;
     let index = lock.index();
@@ -195,30 +291,38 @@ pub fn capture_graph_snapshot(
     let mut git = Vec::new();
     let mut registry = BTreeMap::new();
     let mut selected = Vec::with_capacity(graph.packages.len());
-    for package in graph.packages {
-        let scripts = package.targets.into_iter().filter_map(|target| {
+    for package in &graph.packages {
+        let targets = package
+            .descriptor
+            .get("targets")
+            .map(Vec::<BuildTarget>::deserialize)
+            .transpose()
+            .map_err(|_| "Invalid Cargo package targets")?
+            .unwrap_or_default();
+        let scripts = targets.into_iter().filter_map(|target| {
             target
                 .kind
                 .iter()
                 .any(|kind| kind == "custom-build")
                 .then_some(target.src_path)
         });
-        let manifest_path = Path::new(&package.manifest_path);
+        let manifest_path = Path::new(manifest_path(package)?);
         let directory = manifest_path
             .parent()
             .ok_or("Missing Cargo package directory")?;
         let is_workspace = graph.workspace.contains(&package.id);
-        if is_workspace && (package.source.is_some() || !manifest_path.is_absolute()) {
+        if is_workspace && (package.source().is_some() || !manifest_path.is_absolute()) {
             return Err("Workspace package escapes the selected root".into());
         }
         let mut record = BuildDependency {
-            name: package.name,
-            version: package.version,
-            source: package.source.unwrap_or_default(),
+            name: package.name.clone(),
+            version: package.version.clone(),
+            source: package.source().unwrap_or_default().to_owned(),
             features: graph
                 .features
-                .remove(&package.id)
-                .ok_or("Missing Cargo package features")?,
+                .get(&package.id)
+                .ok_or("Missing Cargo package features")?
+                .clone(),
             inputs: BTreeMap::new(),
             checksum: None,
         };
@@ -259,14 +363,9 @@ pub fn capture_graph_snapshot(
                 directory: package_directory,
                 build_scripts,
             });
-            BuildInputs::Workspace(package.id)
+            BuildInputs::Workspace(package.id.clone())
         } else {
-            let key = RegistryKey {
-                name: record.name.clone(),
-                version: record.version.clone(),
-                source: record.source.clone(),
-                manifest_path: package.manifest_path,
-            };
+            let key = RegistryKey::from_package(package, &record.source)?;
             if record.source.starts_with("git+") {
                 git.push(GitPackage {
                     name: key.name.clone(),
@@ -276,8 +375,7 @@ pub fn capture_graph_snapshot(
                     build_scripts: scripts.collect(),
                 });
                 BuildInputs::Git(key)
-            } else if record.source.starts_with("registry+") || record.source.starts_with("sparse+")
-            {
+            } else if is_registry(&record.source) {
                 registry.insert(key.clone(), (true, false));
                 BuildInputs::Registry(key)
             } else {
@@ -313,8 +411,8 @@ pub fn capture_graph_snapshot(
     let workspace = capture_workspace(workspace_root, &snapshot.lock_digest, workspace)?;
     let git = capture_git(&index, git)?;
     build_snapshot(
-        graph.roots,
-        graph.targets,
+        graph.selection.roots.iter().cloned().collect(),
+        graph.selection.targets.iter().cloned().collect(),
         selected,
         snapshot,
         workspace,

@@ -400,27 +400,35 @@ class CargoTests(unittest.TestCase):
         ]
         self.write_lock()
         product = FfiProduct(self.root, symbol_prefix="sample_", notice_packages=("other-ffi",))
-        dependencies, notices = product.prepare_dependencies(
+        dependencies, snapshot = product.prepare_dependencies(
             self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
         )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
-        self.selection_run.assert_called_once()
-        snapshot = product.capture_registry(dependencies, notices, env=self.env)
+        self.selection_run.assert_not_called()
+        self.registry_run.assert_called_once()
+        command = self.registry_run.call_args
+        self.assertEqual(
+            command.args, (self.root, "cargo-registry", ["prepare-native", "ThirdParty"])
+        )
+        request = json.loads(command.kwargs["input"])
+        self.assertCountEqual(request["metadata"], TARGETS)
+        self.assertEqual(
+            request["selections"],
+            [
+                {"roots": ["sample-ffi"], "targets": sorted(TARGETS[:2])},
+                {"roots": ["other-ffi"], "targets": sorted(TARGETS)},
+            ],
+        )
         receipt = dependencies.configure_remaps(
             self.env.copy(), sysroot=self.sysroot, registry_snapshot=snapshot
         )
-        self.registry_run.assert_called_once()
-        request = json.loads(self.registry_run.call_args.kwargs["input"])
 
         def key(package):
             return tuple(package[name] for name in ("name", "version", "source", "manifest_path"))
 
         self.assertEqual(
-            {key(row) for row in request["graph"]["packages"] if row["source"]},
+            {key(row) for row in dependencies.packages if row["source"]},
             {key(self.registry), key(other_path), key(mirror)},
-        )
-        self.assertEqual(
-            {key(row) for row in request["notices"]}, {key(self.registry), key(notice_only)}
         )
         self.assertEqual(
             set(snapshot.cache_ids),
@@ -444,13 +452,39 @@ class CargoTests(unittest.TestCase):
         current = product.dependency_provenance(self.env, targets=TARGETS[:2])
         self.assertIn("other-ffi", {package["name"] for package in current["packages"]})
         standalone = self.registry_run.call_args
-        self.assertEqual(standalone.args, (self.root, "cargo-registry", ["snapshot-graphs"]))
+        self.assertEqual(standalone.args, (self.root, "cargo-registry", ["prepare-native"]))
         self.assertEqual(standalone.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
-        self.assertIsNone(json.loads(standalone.kwargs["input"])["notices"])
+        self.assertEqual(
+            json.loads(standalone.kwargs["input"])["selections"],
+            [{"roots": ["sample-ffi"], "targets": sorted(TARGETS[:2])}],
+        )
         self.assertEqual(
             [args[-1] for args, _ in self.calls[prepublication_calls:]], sorted(TARGETS[:2])
         )
         self.assertEqual(self.env, original_env)
+
+    def test_native_preparation_rejects_remote_credentials_before_using_source_paths(self):
+        other = self.workspace("notice-ffi", "notice")
+        notice_only = self.registry_package("notice-only")
+        self.edges[TARGETS[2]][other["id"]] = [(notice_only["id"], None)]
+        product = FfiProduct(self.root, symbol_prefix="sample_", notice_packages=("notice-ffi",))
+
+        for package, source in (
+            (self.registry, "registry+file:///invalid"),
+            (self.registry, "registry+https://private-user@example.com/index"),
+            (notice_only, "sparse+https://example.com/index?ToKeN=fixture-credential"),
+        ):
+            with (
+                self.subTest(source=source),
+                patch.dict(package, source=source, manifest_path="unusable manifest"),
+                self.assertRaisesRegex(RuntimeError, "credential-free remote identity") as error,
+            ):
+                self.write_lock()
+                product.prepare_dependencies(
+                    self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
+                )
+            self.assertNotIn(source, str(error.exception))
+            self.assertNotIn("unusable manifest", str(error.exception))
 
     def test_registry_snapshot_requires_the_exact_lock_bytes_used_in_the_receipt(self):
         dependencies = self.dependencies()
@@ -1141,7 +1175,7 @@ class CargoTests(unittest.TestCase):
                 "manifest_path": self.registry["manifest_path"],
             }
             self.assertEqual(request["notices"], [package])
-            self.assertEqual(request["graph"], dependencies.snapshot_selection())
+            self.assertEqual(request["graph"]["packages"], dependencies.packages)
             self.assertTrue(call.kwargs["capture_output"])
             helper_env = call.kwargs["env"]
             self.assertEqual(helper_env["RUSTC"], "selected compiler")

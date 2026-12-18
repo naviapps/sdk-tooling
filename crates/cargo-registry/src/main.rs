@@ -1,7 +1,7 @@
 use sdk_cargo_registry::{
     PackageRequest, Result, capture_graph_snapshot, capture_notices, capture_snapshot,
-    native_output_inventory, read_workspace_lock, resolve_git_checkouts, select_graphs,
-    verify_inherited_notice, verify_retained,
+    native_output_inventory, prepare_native, read_workspace_lock, require_remote_source,
+    resolve_git_checkouts, select_graphs, verify_inherited_notice, verify_retained,
 };
 use serde::Deserialize;
 use std::{
@@ -25,6 +25,7 @@ enum Mode<'a> {
     Capture(&'a str),
     Snapshot(Option<&'a str>),
     SnapshotGraphs(Option<&'a str>),
+    PrepareNative(Option<&'a str>),
     Select,
     ResolveGitCheckouts,
 }
@@ -64,6 +65,10 @@ fn run() -> Result<()> {
     let mode = match args.as_slice() {
         [] => Mode::Verify,
         [command] if command == "select" => Mode::Select,
+        [command] if command == "prepare-native" => Mode::PrepareNative(None),
+        [command, directory] if command == "prepare-native" => {
+            Mode::PrepareNative(Some(notice_directory(directory)?))
+        }
         [command] if command == "resolve-git-checkouts" => Mode::ResolveGitCheckouts,
         [command, directory] if command == "capture" => Mode::Capture(notice_directory(directory)?),
         [command] if command == "snapshot" => Mode::Snapshot(None),
@@ -79,7 +84,8 @@ fn run() -> Result<()> {
                 concat!(
                     "Usage: sdk-cargo-registry ",
                     "[select | resolve-git-checkouts | capture notice-directory | ",
-                    "snapshot [notice-directory] | snapshot-graphs [notice-directory]] < request.json\n",
+                    "snapshot [notice-directory] | snapshot-graphs [notice-directory] | ",
+                    "prepare-native [notice-directory]] < request.json\n",
                     "       sdk-cargo-registry verify-inherited-notice revision upstream upstream-revision notice-directory",
                 )
                     .into(),
@@ -102,6 +108,12 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let lock = read_workspace_lock(&root)?;
+    if let Mode::PrepareNative(directory) = mode {
+        let preparation = prepare_native(&lock, &input, &root, &cwd, directory)?;
+        serde_json::to_writer(&mut stdout, &preparation)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
     if let Mode::Snapshot(directory) = mode {
         let snapshot = capture_snapshot(&lock, &input, &root, directory)?;
         serde_json::to_writer(&mut stdout, &snapshot)?;
@@ -129,6 +141,9 @@ fn run() -> Result<()> {
         serde_json::to_writer(&mut stdout, &notices)?;
         writeln!(stdout)?;
     } else {
+        for request in &requests {
+            require_remote_source(request.source)?;
+        }
         verify_retained(&lock, &requests, &root)?;
         writeln!(
             stdout,

@@ -344,19 +344,34 @@ class FfiProduct:
         )
 
     def prepare_dependencies(
-        self, env, *, targets, windows_target=WINDOWS_X64_TARGET, notice_env=None
+        self,
+        env,
+        *,
+        targets,
+        windows_target=WINDOWS_X64_TARGET,
+        notice_env=None,
+        offline=False,
+        script_roots=False,
     ):
-        return CargoDependencies.resolve_many(
+        """Resolve and verify build and notice sources from the same Cargo metadata."""
+        return CargoDependencies.prepare_native(
             self.root,
             env,
-            ([self.package], targets),
-            (self.notice_packages, (*DARWIN_TARGETS, windows_target)),
+            [self.package],
+            targets,
+            notices=(
+                self.notice_packages,
+                (*DARWIN_TARGETS, windows_target),
+                self.notice_root.relative_to(self.root).as_posix(),
+            ),
             helper_env=notice_env,
+            offline=offline,
+            script_roots=script_roots,
         )
 
     def dependency_provenance(self, env, *, targets, notice_env=None):
         """Resolve fresh dependency provenance without changing compiler flags."""
-        helper_env = dict(env if notice_env is None else notice_env, CARGO_NET_OFFLINE="true")
-        graph = CargoDependencies(self.root, [self.package], targets, env, helper_env=helper_env)
-        registry = self.capture_registry(graph, env=helper_env, offline=True)
+        graph, registry = CargoDependencies.prepare_native(
+            self.root, env, [self.package], targets, helper_env=notice_env, offline=True
+        )
         return graph.provenance(registry_snapshot=registry)

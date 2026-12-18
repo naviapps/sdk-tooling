@@ -60,22 +60,31 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None, script_roo
         arguments.append(notice_directory)
         notices = notice_graph.registry_packages()
 
-    selection = graph.snapshot_selection()
-    selection_digest = graph.selection_digest()
-    result = cargo_tools.run(
+    captured = run_capture(
         graph.root,
+        arguments,
+        {"graph": graph._graph, "notices": notices, "script_roots": script_roots},
+        env=env,
+    )
+    return decode_snapshot(captured, graph.selection_digest())
+
+
+def run_capture(root, arguments, request, *, env):
+    result = cargo_tools.run(
+        root,
         "cargo-registry",
         arguments,
         env=env,
-        input=json.dumps(
-            {"graph": selection, "notices": notices, "script_roots": script_roots}
-        ).encode(),
+        input=json.dumps(request).encode(),
         capture_output=True,
     )
     if result.returncode:
         message = result.stderr.decode(errors="replace").strip()
         raise RuntimeError(message or "Cargo registry verification failed")
-    captured = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+def decode_snapshot(captured, selection_digest):
     return RegistrySnapshot(
         lock_digest=captured["lock_digest"],
         selection_digest=selection_digest,

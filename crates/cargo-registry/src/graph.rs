@@ -6,19 +6,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Deserialize, PartialEq, Serialize)]
-struct Package {
-    id: String,
-    name: String,
-    version: String,
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(super) struct Package {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) version: String,
     #[serde(flatten)]
-    descriptor: Map<String, Value>,
+    pub(super) descriptor: Map<String, Value>,
 }
 
 impl Package {
     fn sort_key(&self) -> (&str, &str, &str) {
-        let source = self.descriptor.get("source").and_then(Value::as_str);
-        (&self.name, &self.version, source.unwrap_or_default())
+        (&self.name, &self.version, self.source().unwrap_or_default())
+    }
+
+    pub(super) fn source(&self) -> Option<&str> {
+        self.descriptor.get("source").and_then(Value::as_str)
     }
 }
 
@@ -80,36 +83,37 @@ impl<'a> From<&'a Metadata> for Target<'a> {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Selection {
-    roots: BTreeSet<String>,
-    targets: BTreeSet<String>,
+pub(super) struct Selection {
+    pub(super) roots: BTreeSet<String>,
+    pub(super) targets: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
-struct Request {
+pub(super) struct Request {
     metadata: BTreeMap<String, String>,
     selections: Vec<Selection>,
 }
 
-#[derive(Serialize)]
-struct Graph<'a> {
+pub(super) type Features = BTreeMap<String, Vec<String>>;
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Graph {
     #[serde(flatten)]
-    selection: &'a Selection,
-    packages: Vec<&'a Package>,
-    workspace: BTreeSet<&'a str>,
-    features: BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a str>>>,
+    pub(super) selection: Selection,
+    pub(super) packages: Vec<Package>,
+    pub(super) workspace: BTreeSet<String>,
+    pub(super) features: BTreeMap<String, Features>,
 }
 
-impl<'a> Graph<'a> {
-    fn add_target(
+impl Graph {
+    fn add_target<'a>(
         &mut self,
         selected: &mut HashMap<&'a str, &'a Package>,
-        name: &'a str,
+        name: &str,
         target: &Target<'a>,
-        roots: &BTreeSet<String>,
     ) -> Result<()> {
         let mut pending = Vec::new();
-        for root in roots {
+        for root in &self.selection.roots {
             let mut matching = target.members.iter().filter_map(|id| {
                 let package = target.packages.get(id.as_str())?;
                 (package.name == *root).then_some(id.as_str())
@@ -140,14 +144,17 @@ impl<'a> Graph<'a> {
                 }
             } else {
                 // Existing receipts use a stable package sort after depth-first traversal.
-                self.packages.push(package);
+                self.packages.push(package.clone());
             }
             if members.contains(id) {
-                self.workspace.insert(id);
+                self.workspace.insert(id.to_owned());
             }
-            let mut features: Vec<_> = node.features.iter().map(String::as_str).collect();
+            let mut features = node.features.clone();
             features.sort_unstable();
-            self.features.entry(id).or_default().insert(name, features);
+            self.features
+                .entry(id.to_owned())
+                .or_default()
+                .insert(name.to_owned(), features);
             pending.extend(node.deps.iter().filter_map(|dependency| {
                 dependency
                     .dep_kinds
@@ -162,10 +169,18 @@ impl<'a> Graph<'a> {
 
 /// Admit locked Cargo metadata and select each requested normal and build graph.
 pub fn select_graphs(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
-    let Request {
+    let request =
+        serde_json::from_slice(input).map_err(|_| "Invalid Cargo graph selection request")?;
+    Ok(serde_json::to_vec(&select(root, request)?)?)
+}
+
+pub(super) fn select(
+    root: &Path,
+    Request {
         metadata,
         selections,
-    } = serde_json::from_slice(input).map_err(|_| "Invalid Cargo graph selection request")?;
+    }: Request,
+) -> Result<Vec<Graph>> {
     let metadata: BTreeMap<_, _> = metadata
         .into_iter()
         .map(|(name, document)| {
@@ -180,7 +195,7 @@ pub fn select_graphs(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
         .map(|(name, metadata)| (name.as_str(), Target::from(metadata)))
         .collect();
     let mut graphs = Vec::new();
-    for selection in &selections {
+    for selection in selections {
         if selection.roots.is_empty() || selection.targets.is_empty() {
             return Err("Select package names and at least one target".into());
         }
@@ -191,17 +206,18 @@ pub fn select_graphs(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
             features: BTreeMap::new(),
         };
         let mut selected = HashMap::new();
-        for name in &selection.targets {
+        for name in graph.selection.targets.clone() {
             let (&name, target) = targets
                 .get_key_value(name.as_str())
                 .ok_or("Missing Cargo metadata for selected target")?;
-            graph.add_target(&mut selected, name, target, &selection.roots)?;
+            graph.add_target(&mut selected, name, target)?;
         }
-        graph.packages.sort_by_key(|package| package.sort_key());
+        graph
+            .packages
+            .sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
         graphs.push(graph);
     }
-    // Serialize while the selected descriptors still borrow from the metadata.
-    Ok(serde_json::to_vec(&graphs)?)
+    Ok(graphs)
 }
 
 pub(super) fn require_workspace(

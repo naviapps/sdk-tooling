@@ -530,10 +530,11 @@ The native builder stores the original license and notice bodies verbatim in eac
 framework's `Resources/ThirdPartyNotices.txt`. Windows packages carry the individual
 originals and their generated `registry-notices.json` index. The host
 `sdk-cargo-registry` helper checks each selected archive against `Cargo.lock` and
-verifies the unpacked source tree. When a dependency contributes to both build
-inputs and distribution notices, each capture verifies it once. The helper returns
-the portable dependency record and the local compiler remaps from that same
-capture. Notice staging uses the captured original bytes. The capture also
+verifies the unpacked source tree. Each capture runs locked, offline Cargo
+metadata once per target across the build and notice selections. The helper
+selects both graphs from that metadata and verifies each shared dependency once.
+It returns the portable dependency record and the local compiler remaps from
+the same capture. Notice staging uses the captured original bytes. The capture also
 fingerprints the workspace lockfile, toolchain and Cargo
 configuration, selected manifests and build scripts. For locked Cargo Git
 dependencies, it checks the cached checkout and compares selected file bytes to

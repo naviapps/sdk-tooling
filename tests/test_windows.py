@@ -485,21 +485,31 @@ class WindowsPublicationTests(unittest.TestCase):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
-        graph, notice_graph, compiled_graph = Mock(), object(), Mock()
+        graph, compiled_graph = Mock(), Mock()
+        build_registry = RegistrySnapshot(
+            "lock digest",
+            "selection digest",
+            {},
+            (),
+            {},
+            {},
+            {FIXTURE_BUILD_REGISTRY: "initial build cache"},
+        )
 
-        def prepare_dependencies(_env, *, targets, windows_target, notice_env):
+        def prepare_dependencies(_env, *, targets, windows_target, notice_env, offline=False):
             self.assertEqual(targets, [windows_target])
             dependencies = fixture_dependencies(*targets)
             graph.configure_remaps.return_value = dependencies
             graph.provenance.return_value = dependencies
-            compiled_graph.provenance.return_value = dependencies
-            return graph, notice_graph
+            return graph, replace(
+                build_registry,
+                cache_ids=build_registry.cache_ids
+                | {FIXTURE_NOTICE_REGISTRY: "initial notice cache"},
+            )
 
-        def capture_registry(_graph, notice_graph=None, *, env, offline=False):
-            cache_ids = {FIXTURE_BUILD_REGISTRY: "initial build cache"}
-            if notice_graph is not None:
-                cache_ids[FIXTURE_NOTICE_REGISTRY] = "initial notice cache"
-            return RegistrySnapshot("lock digest", "selection digest", {}, (), {}, {}, cache_ids)
+        def prepare_compiled_dependencies(_root, _env, _packages, targets, *, helper_env, offline):
+            compiled_graph.provenance.return_value = fixture_dependencies(*targets)
+            return compiled_graph, build_registry
 
         builder = SimpleNamespace(
             root=root,
@@ -513,10 +523,8 @@ class WindowsPublicationTests(unittest.TestCase):
             notice_root=root / "ThirdParty",
             symbol_prefix="fixture_",
             prepare_dependencies=Mock(side_effect=prepare_dependencies),
+            prepare_compiled_dependencies=Mock(side_effect=prepare_compiled_dependencies),
             graph=graph,
-            notice_graph=notice_graph,
-            compiled_graph=compiled_graph,
-            capture_registry=Mock(side_effect=capture_registry),
             capture_notices=Mock(
                 return_value=original
                 | {
@@ -686,7 +694,9 @@ class WindowsPublicationTests(unittest.TestCase):
         builder.runtime_report = compiler_report(target)
         with (
             patch.object(windows, "sys", SimpleNamespace(platform="win32")),
-            patch.object(windows, "CargoDependencies", return_value=builder.compiled_graph),
+            patch.object(
+                windows.CargoDependencies, "prepare_native", builder.prepare_compiled_dependencies
+            ),
             patch("sdk_tooling.windows.compile_units", side_effect=self.compile),
             patch("sdk_tooling.windows.cargo_build_receipt", return_value=nullcontext(Mock())),
             patch("sdk_tooling.windows.probe_abi", side_effect=probe),
@@ -785,7 +795,9 @@ class WindowsPublicationTests(unittest.TestCase):
 
         with (
             patch.object(windows, "sys", SimpleNamespace(platform="win32")),
-            patch.object(windows, "CargoDependencies", return_value=builder.compiled_graph),
+            patch.object(
+                windows.CargoDependencies, "prepare_native", builder.prepare_compiled_dependencies
+            ),
             patch.object(windows, "host_architecture", return_value="arm64"),
             patch.object(windows, "native_msvc_environment", side_effect=msvc) as select_msvc,
             patch.object(
@@ -1064,29 +1076,28 @@ class WindowsPublicationTests(unittest.TestCase):
     def test_windows_artifact_contains_notice_snapshot_without_writing_source(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         builder = self.fixture(root)
-        graph, notice_graph = builder.graph, builder.notice_graph
+        graph = builder.graph
         sources = hashes([root / "LICENSE", *files(root / "ThirdParty")], root)
         target = MSVC_TARGETS["arm64"]
         result = self.build(builder)
 
-        self.assertEqual(builder.prepare_dependencies.call_count, 2)
-        first_graphs, last_graphs = builder.prepare_dependencies.call_args_list
-        for call in (first_graphs, last_graphs):
+        prepared, installed = builder.prepare_dependencies.call_args_list
+        for call in (prepared, installed):
             self.assertEqual(call.kwargs["targets"], [target])
             self.assertEqual(call.kwargs["windows_target"], target)
-        initial, compiled, installed = builder.capture_registry.call_args_list
         initial_runtime, installed_runtime = builder.capture_runtime_notices.call_args_list
-        self.assertEqual(first_graphs.kwargs["notice_env"], initial_runtime.args[0])
-        self.assertEqual(
-            last_graphs.kwargs["notice_env"],
-            dict(initial_runtime.args[0], CARGO_NET_OFFLINE="true"),
+        self.assertEqual(prepared.kwargs["notice_env"], initial_runtime.args[0])
+        self.assertEqual(installed.kwargs["notice_env"], installed_runtime.args[0])
+        self.assertNotIn("offline", prepared.kwargs)
+        self.assertTrue(installed.kwargs["offline"])
+        builder.prepare_compiled_dependencies.assert_called_once_with(
+            root,
+            prepared.args[0],
+            [builder.package],
+            [target],
+            helper_env=initial_runtime.args[0],
+            offline=True,
         )
-        self.assertEqual(initial.args, (graph, notice_graph))
-        self.assertEqual(initial.kwargs, {"env": initial_runtime.args[0]})
-        self.assertEqual(compiled.args, (builder.compiled_graph,))
-        self.assertEqual(compiled.kwargs, {"env": initial_runtime.args[0], "offline": True})
-        self.assertEqual(installed.args, (graph, notice_graph))
-        self.assertEqual(installed.kwargs, {"env": installed_runtime.args[0], "offline": True})
 
         self.assertEqual(builder.capture_notices.call_count, 2)
         initial, recheck = builder.capture_notices.call_args_list
@@ -1136,19 +1147,19 @@ class WindowsPublicationTests(unittest.TestCase):
                 def publish_changed(stage, destination, verify):
                     def verify_changed():
                         if changed in {"registry", "notice cache alias"}:
-                            capture_registry = builder.capture_registry
+                            prepare_dependencies = builder.prepare_dependencies
 
-                            def capture(*args, **kwargs):
+                            def prepare(*args, **kwargs):
                                 if changed == "registry":
                                     raise ValueError(diagnostic)
-                                snapshot = capture_registry(*args, **kwargs)
-                                return replace(
+                                graph, snapshot = prepare_dependencies(*args, **kwargs)
+                                return graph, replace(
                                     snapshot,
                                     cache_ids=snapshot.cache_ids
                                     | {FIXTURE_NOTICE_REGISTRY: "different canonical cache"},
                                 )
 
-                            with patch.object(builder, "capture_registry", side_effect=capture):
+                            with patch.object(builder, "prepare_dependencies", side_effect=prepare):
                                 verify()
                             return
                         path = destination / changed
@@ -1180,17 +1191,15 @@ class WindowsPublicationTests(unittest.TestCase):
         builder = self.fixture(root)
         result = self.build(builder)
         original = hashes(files(result), result)
-        capture_registry = builder.capture_registry.side_effect
+        prepare_compiled = builder.prepare_compiled_dependencies.side_effect
 
-        def capture(graph, notice_graph=None, **kwargs):
-            snapshot = capture_registry(graph, notice_graph, **kwargs)
-            if notice_graph is None:
-                snapshot = replace(
-                    snapshot, cache_ids={FIXTURE_BUILD_REGISTRY: "different canonical cache"}
-                )
-            return snapshot
+        def prepare_changed(*args, **kwargs):
+            graph, snapshot = prepare_compiled(*args, **kwargs)
+            return graph, replace(
+                snapshot, cache_ids={FIXTURE_BUILD_REGISTRY: "different canonical cache"}
+            )
 
-        builder.capture_registry.side_effect = capture
+        builder.prepare_compiled_dependencies.side_effect = prepare_changed
         probe = Mock()
         with self.assertRaisesRegex(ValueError, "dependencies changed during the Windows build"):
             self.build(builder, probe=probe)
@@ -1293,7 +1302,11 @@ class WindowsPublicationTests(unittest.TestCase):
             with (
                 self.subTest(failure=failure),
                 patch.object(windows, "sys", SimpleNamespace(platform="win32")),
-                patch.object(windows, "CargoDependencies", return_value=builder.compiled_graph),
+                patch.object(
+                    windows.CargoDependencies,
+                    "prepare_native",
+                    builder.prepare_compiled_dependencies,
+                ),
                 patch("sdk_tooling.windows.host_architecture", return_value=host),
                 patch(
                     "sdk_tooling.windows.subprocess.check_output",
@@ -1313,8 +1326,8 @@ class WindowsPublicationTests(unittest.TestCase):
                 ) as evidence,
             ):
                 builder.prepare_dependencies.reset_mock()
+                builder.prepare_compiled_dependencies.reset_mock()
                 builder.capture_runtime_notices.reset_mock()
-                builder.capture_registry.reset_mock()
                 builder.capture_notices.reset_mock()
 
                 def build():
@@ -1331,6 +1344,7 @@ class WindowsPublicationTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, failure):
                         build()
                     builder.prepare_dependencies.assert_not_called()
+                    builder.prepare_compiled_dependencies.assert_not_called()
                     run.assert_not_called()
                     evidence.assert_not_called()
                     if host == "x64" or selected_tools != tools:
@@ -1372,10 +1386,15 @@ class WindowsPublicationTests(unittest.TestCase):
                     for call in builder.capture_runtime_notices.call_args_list:
                         self.assertEqual(call.args[0]["LIB"], "native ARM64 libs")
                         self.assertEqual(Path(call.args[0]["RUSTC"]), rustc)
-                    initial, compiled, recheck = builder.capture_registry.call_args_list
-                    for call in (initial, compiled, recheck):
-                        self.assertEqual(call.kwargs["env"]["LIB"], "native ARM64 libs")
-                        self.assertEqual(Path(call.kwargs["env"]["RUSTC"]), rustc)
+                    initial, recheck = builder.prepare_dependencies.call_args_list
+                    compiled = builder.prepare_compiled_dependencies.call_args
+                    for helper_env in (
+                        initial.kwargs["notice_env"],
+                        compiled.kwargs["helper_env"],
+                        recheck.kwargs["notice_env"],
+                    ):
+                        self.assertEqual(helper_env["LIB"], "native ARM64 libs")
+                        self.assertEqual(Path(helper_env["RUSTC"]), rustc)
                     self.assertNotIn("offline", initial.kwargs)
                     self.assertTrue(compiled.kwargs["offline"])
                     self.assertTrue(recheck.kwargs["offline"])

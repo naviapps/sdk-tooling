@@ -455,8 +455,7 @@ class XcframeworkBuilder(FfiProduct):
         if not compiler_report.startswith("rustc " + self.compiler + " "):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
         before = self.build_sources(windows=False)
-        graph, notice_graph = self.prepare_dependencies(env, targets=self.targets)
-        registry = self.capture_registry(graph, notice_graph, env=env, script_roots=True)
+        graph, registry = self.prepare_dependencies(env, targets=self.targets, script_roots=True)
         notice_files = self.capture_notices(registry, runtime_files)
         dependencies = graph.configure_remaps(
             env, sysroot=compiler.sysroot, registry_snapshot=registry
@@ -556,11 +555,8 @@ class XcframeworkBuilder(FfiProduct):
                 raise ValueError(
                     "Rust compiler changed during build; staged output was not installed"
                 )
-            final_graph, final_notice_graph = self.prepare_dependencies(
-                env, targets=self.targets, notice_env=dict(env, CARGO_NET_OFFLINE="true")
-            )
-            final_registry = self.capture_registry(
-                final_graph, final_notice_graph, env=env, offline=True, script_roots=True
+            final_graph, final_registry = self.prepare_dependencies(
+                env, targets=self.targets, offline=True, script_roots=True
             )
             if self.capture_notices(final_registry, final_runtime_files) != notice_files:
                 raise ValueError(
