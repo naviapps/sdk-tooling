@@ -397,6 +397,17 @@ dependencies = [
 [[package]]
 name = "sdk-macos-inspector"
 version = "0.1.0"
+dependencies = [
+ "caseless",
+ "hex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+ "unicode-normalization",
+]
 
 [[package]]
 name = "sdk-quality"

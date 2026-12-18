@@ -1,142 +1,128 @@
-"""Share verified native product snapshots between owned macOS SDK checkouts."""
+"""Restore or retain native snapshots around the immutable macOS producer."""
 
+import json
 import os
-import re
 import shutil
 import stat
-import tempfile
-from contextlib import contextmanager
+import subprocess
 from pathlib import Path
 
-from . import artifacts, macos_cache_key, macos_framework, macos_source, manifest
+from . import artifacts, cargo_tools, macos_framework, macos_source, manifest
 
 CACHE_DIRECTORY_ENV = "SDK_MACOS_FRAMEWORK_CACHE"
-# Preserve the cache fingerprint independently of the standalone source catalog.
-_KEY_INPUTS = {
-    "macos-cache-key": macos_cache_key,
-    "macos-framework": macos_framework,
-    "macos-source": macos_source,
-    "manifest": manifest,
+_HELPER_ENV = {
+    "CARGO_HOME",
+    "CARGO_NET_OFFLINE",
+    "DEVELOPER_DIR",
+    "HOME",
+    "PATH",
+    "RUSTUP_AUTO_INSTALL",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "TMPDIR",
 }
+_CACHE_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
 
 
-def private_directory(path, *, create=False):
-    if create:
-        path.mkdir(mode=0o700, exist_ok=True)
+def _private_directory(path):
+    path.mkdir(mode=0o700, exist_ok=True)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         raise ValueError(f"Expected an owned directory without shared write access: {path}")
 
 
-class MacOSFrameworkCache:
-    """Cache only a clean pinned checkout's producer-verified artifacts."""
-
-    def __init__(self, directory):
-        self.directory = Path(directory)
-        self._tooling_inputs = {
-            name: artifacts.file_sha256(Path(module.__file__))
-            for name, module in _KEY_INPUTS.items()
+class _CacheTool:
+    def __init__(self, directory, producer, package, revision, products, environment):
+        target = directory / ".tooling"
+        _private_directory(directory)
+        _private_directory(target)
+        build_environment = {
+            name: value for name, value in environment.items() if name in _HELPER_ENV
+        }
+        build_environment.update(
+            RUSTC_WRAPPER="",
+            RUSTC_WORKSPACE_WRAPPER="",
+            CARGO_ENCODED_RUSTFLAGS="",
+        )
+        self.executable = cargo_tools.build_executable(
+            cargo_tools.source_root(),
+            "macos-inspector",
+            "sdk-macos-cache",
+            env=build_environment,
+            target_dir=target,
+        )
+        self.request = {
+            "directory": str(directory),
+            "checkout": str(producer.root),
+            "package": package,
+            "revision": revision,
+            "producer": producer.tooling_revision,
+            "product": producer.product,
+            "products": products,
+            "tooling": {
+                path.name: artifacts.file_sha256(path)
+                for path in (
+                    Path(__file__),
+                    *(
+                        Path(module.__file__)
+                        for module in (macos_framework, macos_source, manifest)
+                    ),
+                )
+            },
         }
 
-    @contextmanager
-    def _slot(self, package):
-        if not self.directory.is_absolute() or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", package):
-            raise ValueError("Expected an absolute cache path and simple SDK name")
-        # macOS temporary paths can have an aliased parent (/tmp or /var).
-        # Resolve the parent without accepting a linked cache directory.
-        directory = self.directory.parent.resolve() / self.directory.name
-        private_directory(directory, create=True)
-        lock = directory / f".{package}-lock"
-        private_directory(lock, create=True)
-        with artifacts.build_lock(lock):
-            yield directory / package
+    def run(self, environment, *, expected_key=None):
+        return subprocess.run(
+            [self.executable],
+            input=json.dumps(self.request | {"expected_key": expected_key}).encode(),
+            cwd=self.request["checkout"],
+            env=environment,
+            capture_output=True,
+            check=True,
+            timeout=45,
+        ).stdout
 
-    def _copy(self, source, destination, products):
-        private_directory(source)
-        destination.mkdir(mode=0o700)
-        for bundle, receipt in products:
-            bundle_path = source / bundle
-            receipt_path = source / receipt
-            private_directory(bundle_path)
-            if not stat.S_ISREG(receipt_path.lstat().st_mode):
-                raise ValueError("Expected a regular framework receipt")
-            for _ in macos_framework.framework_members(bundle_path):
-                pass
-            shutil.copytree(bundle_path, destination / bundle, symlinks=True)
-            shutil.copy2(receipt_path, destination / receipt)
 
-    def restore(self, package, key, destination, products):
-        if os.path.lexists(destination):
-            return False
-        try:
-            with self._slot(package) as slot:
-                private_directory(slot)
-                marker = slot / "key"
-                info = marker.lstat()
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_size != len(key)
-                    or marker.read_bytes() != key.encode("ascii")
-                ):
-                    return False
-                with tempfile.TemporaryDirectory(
-                    prefix=".restore-frameworks-", dir=destination.parent
-                ) as temp:
-                    staged = Path(temp) / "Artifacts"
-                    self._copy(slot / "Artifacts", staged, products)
-                    if os.path.lexists(destination):
-                        return False
-                    staged.rename(destination)
-        except (OSError, RuntimeError, ValueError):
-            return False
-        return True
-
-    def publish(self, package, key, source, products):
-        with self._slot(package) as slot:
-            if os.path.lexists(slot):
-                private_directory(slot)
-            # One staging directory per SDK bounds leftovers after interruption.
-            staging = slot.with_name(f".{slot.name}-pending")
-            if os.path.lexists(staging):
-                private_directory(staging)
-                shutil.rmtree(staging)
-            staging.mkdir(mode=0o700)
-            try:
-                staged = staging / "snapshot"
-                staged.mkdir(mode=0o700)
-                self._copy(source, staged / "Artifacts", products)
-                (staged / "key").write_bytes(key.encode("ascii"))
-                artifacts.publish(staged, slot, lambda: private_directory(slot))
-            finally:
-                shutil.rmtree(staging)
+class MacOSFrameworkCache:
+    def __init__(self, directory):
+        self.directory = Path(directory)
 
     def prepare(self, producer, package, revision, products, *, verify_source):
-        """Restore into a cold checkout or build and publish. False means use the usual path."""
+        """Restore into a cold checkout or build and publish. False uses the usual path."""
         destination = producer.root / "Artifacts"
         if (
-            os.path.lexists(destination)
+            os.name != "posix"
+            or os.path.lexists(destination)
             or not self.directory.is_absolute()
             or self.directory.resolve().is_relative_to(producer.root)
             or not verify_source()
         ):
             return False
-        key = macos_cache_key.build_key(producer, revision, self._tooling_inputs)
-        if key is None:
+        try:
+            environment = producer.selected_environment()
+            if environment is None:
+                return False
+            directory = self.directory.parent.resolve() / self.directory.name
+            tool = _CacheTool(directory, producer, package, revision, products, environment)
+            result = json.loads(tool.run(environment))
+        except _CACHE_ERRORS:
             return False
-
-        if self.restore(package, key, destination, products):
-            if producer.verify(check=False) and verify_source():
+        key, installed = result["key"], result["installed"]
+        if installed is not None:
+            if producer.verify(check=False, env=environment) and verify_source():
                 print(f"Reused verified pinned SDK frameworks: {package}", flush=True)
                 return True
+            current = destination.lstat()
+            if (current.st_dev, current.st_ino) != (installed["device"], installed["inode"]):
+                raise ValueError("SDK artifacts changed during cache verification")
             shutil.rmtree(destination)
 
         producer.ensure(available=False)
-        if (
-            verify_source()
-            and macos_cache_key.build_key(producer, revision, self._tooling_inputs) == key
-        ):
+        if verify_source():
             try:
-                self.publish(package, key, destination, products)
-            except (OSError, RuntimeError, ValueError):
+                environment = producer.selected_environment()
+                if environment is not None:
+                    tool.run(environment, expected_key=key)
+            except _CACHE_ERRORS:
                 print(f"Could not retain pinned SDK frameworks: {package}", flush=True)
         return True

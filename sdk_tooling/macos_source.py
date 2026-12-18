@@ -75,14 +75,18 @@ class MacOSSourceCheckout:
         if self._offline:
             self._environment["UV_OFFLINE"] = "true"
 
-    def _run(self, *arguments, check=True, **options):
+    def _run(self, *arguments, check=True, env=None, **options):
         return subprocess.run(
-            arguments, cwd=self.root, env=self._environment, check=check, **options
+            arguments,
+            cwd=self.root,
+            env=self._environment if env is None else env,
+            check=check,
+            **options,
         )
 
-    def _run_producer(self, mode, *, check=True):
+    def _run_producer(self, mode, *, check=True, env=None):
         selection = () if self.product is None else ("--product", self.product)
-        return self._run(*_PRODUCER, *selection, mode, check=check)
+        return self._run(*_PRODUCER, *selection, mode, check=check, env=env)
 
     def _select_compiler(self, *, check):
         self._environment["PATH"] = self._path
@@ -106,11 +110,11 @@ class MacOSSourceCheckout:
         )
         return True
 
-    def verify(self, *, check=True):
+    def verify(self, *, check=True, env=None):
         """Verify existing outputs and return false on a failed check when requested."""
-        if not self._select_compiler(check=check):
+        if env is None and not self._select_compiler(check=check):
             return False
-        return self._run_producer("--verify", check=check).returncode == 0
+        return self._run_producer("--verify", check=check, env=env).returncode == 0
 
     def selected_environment(self):
         """Inspect the installed producer toolchain without changing preparation state."""
