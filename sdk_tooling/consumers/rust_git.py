@@ -341,7 +341,7 @@ def _verify_packages(
     if locked_packages is not None:
         operation = "Cargo.lock and metadata"
         evidence.extend(_package_fields(locked_packages, kind="locked-package"))
-    elif binary_root is not None:
+    if binary_root is not None:
         operation = f"Windows {operation}"
     if graph:
         operation += " mode"
@@ -547,17 +547,20 @@ def _run_rust(
                     )
                     print(f"Inherited Git notice {directory} matches {package} at {pin}.")
     target_flags = ["--target", target] if target else []
+    platform = target or host_target
     metadata_command = [cargo, "metadata", "--format-version", "1"]
-    default_metadata = None
-    if modes or target:
-        # Resolve one lockfile that covers the later filtered metadata queries.
+    if platform:
+        metadata_command.extend(("--filter-platform", platform))
+    if modes:
+        # Resolve one lockfile covering the feature selections before checking each mode.
         run([cargo, "fetch", *target_flags], cwd=client, env=env)
+        default_metadata = None
     else:
-        # With one unfiltered graph, metadata also writes the fresh lockfile and downloads sources.
+        # One metadata command writes the complete lockfile and fetches the selected graph.
         default_metadata = run(metadata_command, cwd=client, env=env).stdout
     lock = (client / "Cargo.lock").read_bytes()
     locked_packages = tomllib.loads(lock.decode())["package"]
-    if default_metadata is None:
+    if modes:
         _verify_packages(
             verifier,
             locked_packages,
@@ -569,7 +572,6 @@ def _run_rust(
     owned = work / "files"
     owned.mkdir()
     outputs = {}
-    platform = target or host_target
     host_evidence = {"windows_host": windows_host} if windows_host else {}
     for mode, selection in (modes or {None: ConsumerMode((), packages)}).items():
         flags = ["--no-default-features"] if mode else []
@@ -578,13 +580,7 @@ def _run_rust(
         metadata_output = default_metadata
         if metadata_output is None:
             metadata_output = run(
-                [
-                    *metadata_command,
-                    "--locked",
-                    "--offline",
-                    *(["--filter-platform", platform] if platform else []),
-                    *flags,
-                ],
+                [*metadata_command, "--locked", "--offline", *flags],
                 cwd=client,
                 env=env,
             ).stdout

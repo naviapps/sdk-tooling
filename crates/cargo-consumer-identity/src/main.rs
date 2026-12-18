@@ -13,6 +13,7 @@ mod pe_header;
 const PUBLIC_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const LOCK_AND_METADATA: &str = "Cargo.lock and metadata";
 const WINDOWS_METADATA: &str = "Windows Cargo metadata";
+const WINDOWS_LOCK_AND_METADATA: &str = "Windows Cargo.lock and metadata";
 
 struct Package<'a> {
     id: &'a str,
@@ -34,8 +35,10 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
     let mut fields = input.split('\0');
     let mode = operation.strip_suffix(" mode");
     let operation = mode.unwrap_or(operation);
+    let select_windows_binary = matches!(operation, WINDOWS_METADATA | WINDOWS_LOCK_AND_METADATA);
+    let includes_lock = matches!(operation, LOCK_AND_METADATA | WINDOWS_LOCK_AND_METADATA);
     let label = match operation {
-        LOCK_AND_METADATA if mode.is_none() => "Cargo metadata",
+        LOCK_AND_METADATA | WINDOWS_LOCK_AND_METADATA if mode.is_none() => "Cargo metadata",
         WINDOWS_METADATA => "Cargo metadata",
         _ => operation,
     };
@@ -71,7 +74,7 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
                 exact_registry_version(version)
                     .ok_or("Invalid pinned Cargo fixture registry version")?,
             )),
-            ("locked-package", name, source, version, "") if operation == LOCK_AND_METADATA => {
+            ("locked-package", name, source, version, "") if includes_lock => {
                 locked_packages.push(Package {
                     id: "",
                     name,
@@ -98,7 +101,7 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
                 });
             }
             ("fixture", default, "", "", "")
-                if operation == WINDOWS_METADATA && fixture_default.is_none() =>
+                if select_windows_binary && fixture_default.is_none() =>
             {
                 fixture_default = Some(default);
             }
@@ -106,7 +109,7 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
             _ => return Err("Invalid Cargo package evidence record".into()),
         }
     }
-    if operation == LOCK_AND_METADATA {
+    if includes_lock {
         verify_identities("Cargo.lock", &locked_packages, &git, &registry)?;
     }
     let roots = match roots {
@@ -132,7 +135,7 @@ fn verify(operation: &str, input: &str) -> Result<Verification, String> {
             Err(message) => Verification::RejectedGraph(message),
         });
     }
-    Ok(if operation == WINDOWS_METADATA {
+    Ok(if select_windows_binary {
         Verification::Selection(format!("={binary}"))
     } else {
         Verification::Identity

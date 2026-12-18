@@ -1148,7 +1148,8 @@ class InstalledConsumersTests(unittest.TestCase):
         identity = git_package_identity(GIT_URL, revision)
         original = rust_git._run_rust
         ambiguous = "Select the external Rust fixture binary with default-run"
-        wrong_identity = "must retain the exact public SDK Git identities"
+        wrong_lock = "Cargo.lock must retain the exact public SDK Git identities"
+        wrong_metadata = "Cargo metadata must retain the exact public SDK Git identities"
 
         def verify(operation, fields, **options):
             actions.append(operation)
@@ -1184,7 +1185,11 @@ class InstalledConsumersTests(unittest.TestCase):
                 if action == "--print":
                     self.assertEqual(command[2:], ["target-libdir", "--target", target])
                     return SimpleNamespace(stdout=str(stdlib))
-                if action == "fetch":
+                if action == "metadata":
+                    self.assertNotIn("--locked", command)
+                    self.assertNotIn("--offline", command)
+                    self.assertEqual(command[-2:], ["--filter-platform", target])
+                    self.assertFalse((cwd / "Cargo.lock").exists())
                     manifest = tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))
                     self.assertEqual(manifest["package"]["default-run"], "selected")
                     self.assertEqual(manifest["bin"], [{"name": "selected", "path": "src/main.rs"}])
@@ -1192,11 +1197,13 @@ class InstalledConsumersTests(unittest.TestCase):
                         (cwd / "src/main.rs").read_bytes(),
                         (root / "fixtures/consumers/rust/src/main.rs").read_bytes(),
                     )
+                    lock_source = (
+                        "git+https://unlisted.example/sdk" if failure == wrong_lock else identity
+                    )
                     (cwd / "Cargo.lock").write_text(
                         f'[[package]]\nname = "{packages[0]}"\nsource = "{identity}"\n'
+                        f'[[package]]\nname = "inactive-target"\nsource = "{lock_source}"\n'
                     )
-                if action == "metadata":
-                    self.assertEqual(command[-2:], ["--filter-platform", target])
                     manifest = Path(env["CARGO_HOME"]) / "Cargo.toml"
                     manifest.touch()
                     return SimpleNamespace(
@@ -1209,7 +1216,7 @@ class InstalledConsumersTests(unittest.TestCase):
                                         "id": "sdk-dependency",
                                         "name": packages[0],
                                         "source": "wrong-source"
-                                        if failure == wrong_identity
+                                        if failure == wrong_metadata
                                         else identity,
                                         "targets": [{"name": "dependency", "kind": ["bin"]}],
                                         "manifest_path": str(manifest),
@@ -1218,7 +1225,7 @@ class InstalledConsumersTests(unittest.TestCase):
                                         "id": "client-package",
                                         "name": "outside-client",
                                         "default_run": None
-                                        if failure in (ambiguous, wrong_identity)
+                                        if failure in (ambiguous, wrong_metadata)
                                         else "selected",
                                         "targets": [
                                             {"name": "other", "kind": ["bin"]},
@@ -1230,10 +1237,9 @@ class InstalledConsumersTests(unittest.TestCase):
                             }
                         )
                     )
-                if action in {"fetch", "build"}:
-                    self.assertEqual(command[command.index("--target") + 1], target)
-                    self.assertEqual("--locked" in command, action == "build")
                 if action == "build":
+                    self.assertEqual(command[command.index("--target") + 1], target)
+                    self.assertIn("--locked", command)
                     self.assertIn("--offline", command)
                     self.assertEqual(command[command.index("--bin") + 1], "selected")
                     program = Path(env["CARGO_TARGET_DIR"]) / target / "debug" / "selected.exe"
@@ -1262,7 +1268,8 @@ class InstalledConsumersTests(unittest.TestCase):
             ("arm64", "x64", "x64", False, True, "Install the pinned Rust standard library"),
             ("x64", "x64", "x64", True, False, "successful native build"),
             ("x64", "x64", "x64", True, True, ambiguous),
-            ("x64", "x64", "x64", True, True, wrong_identity),
+            ("x64", "x64", "x64", True, True, wrong_lock),
+            ("x64", "x64", "x64", True, True, wrong_metadata),
             (
                 "x64",
                 "arm64",
@@ -1313,10 +1320,10 @@ class InstalledConsumersTests(unittest.TestCase):
             if failure:
                 self.assertNotIn("execute", actions)
                 self.assertNotIn("execution", evidence.get("rust", {}))
-                if failure in (ambiguous, wrong_identity):
+                if failure in (ambiguous, wrong_lock, wrong_metadata):
                     retained = failure == ambiguous
                     self.assertNotIn("build", actions)
-                    self.assertEqual(actions.count("Windows Cargo metadata"), 1)
+                    self.assertEqual(actions.count("Windows Cargo.lock and metadata"), 1)
                     self.assertEqual("rust" in evidence, retained)
                     self.assertEqual(report.with_suffix(".Cargo.lock").is_file(), retained)
                     self.assertEqual(report.with_suffix(".cargo-metadata.json").is_file(), retained)
@@ -1338,10 +1345,8 @@ class InstalledConsumersTests(unittest.TestCase):
                 + (["--print"] if host != target_arch else [])
                 + [
                     "fixture-dependencies",
-                    "fetch",
-                    "Cargo.lock",
                     "metadata",
-                    "Windows Cargo metadata",
+                    "Windows Cargo.lock and metadata",
                     "build",
                     "select-executable",
                     "execute",

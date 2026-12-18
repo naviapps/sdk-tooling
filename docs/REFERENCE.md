@@ -957,8 +957,10 @@ writable path.
 The fresh, file-only Git configuration contains the declared mirrors. The lock
 and metadata accept Git packages only from the exact declared SDK revisions,
 including workspace crates from those revisions.
-For a single unfiltered consumer, one Cargo metadata command produces both
-records and the Rust verifier checks both against the same pins in one invocation.
+For the default consumer check, one Cargo metadata command produces the complete
+lock and the consumer graph, filtered to the selected target on Windows. The
+Rust verifier checks both against the same pins in one invocation and selects
+the fixture binary on Windows.
 
 The Rust consumer compiles the package identity verifier from the selected
 tooling checkout with the pinned Rust compiler before creating the fresh Cargo
