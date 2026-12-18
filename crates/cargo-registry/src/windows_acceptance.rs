@@ -6,7 +6,7 @@ use crate::{
     graph::CargoMetadata,
     is_link,
     remote::require_canonical_git_url,
-    sha256_hex,
+    sha256_hex, support_inputs,
     workspace::input_file,
 };
 use serde::Deserialize;
@@ -32,6 +32,8 @@ enum Request {
     Plan {
         root: PathBuf,
         workspace: PathBuf,
+        tooling_root: PathBuf,
+        rust_root: PathBuf,
         options: Options,
     },
     CaptureSource {
@@ -41,14 +43,27 @@ enum Request {
         cargo_metadata: CargoMetadata,
         git: PathBuf,
     },
+    VerifySupport {},
     CaptureConsumer {},
     CaptureFixtures {},
     NextFixture {
         output: Option<PathBuf>,
     },
     Finish {
-        output: Option<PathBuf>,
+        output: PathBuf,
+        context: ReceiptContext,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptContext {
+    source: String,
+    fingerprint: Option<String>,
+    host: String,
+    os: String,
+    run: Option<String>,
+    attempt: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -112,6 +127,13 @@ struct AdmittedPlan {
     root: PathBuf,
     workspace: PathBuf,
     normalized_sha256: String,
+    support: SupportInputs,
+}
+
+struct SupportInputs {
+    tooling_root: PathBuf,
+    rust_root: PathBuf,
+    hashes: BTreeMap<String, String>,
 }
 
 enum Fixtures {
@@ -191,11 +213,17 @@ impl Acceptance {
             Request::Plan {
                 root,
                 workspace,
+                tooling_root,
+                rust_root,
                 options,
             } => {
                 let manifest = read_input(&root, MANIFEST)?;
                 let normalized = normalized_manifest(&manifest)?;
                 let plan = plan(&normalized, options)?;
+                let hashes = support_inputs(&root, &tooling_root, &rust_root)?;
+                if hashes.get(MANIFEST) != Some(&sha256_hex(&manifest)) {
+                    return Err(SOURCE_CHANGED.into());
+                }
                 let build = (!matches!(&plan.fixtures, Fixtures::Probes { run } if run.is_empty()))
                     .then(|| {
                         json!({
@@ -208,7 +236,6 @@ impl Acceptance {
                     "name": plan.name,
                     "check": plan.check,
                     "build": build,
-                    "manifest_sha256": sha256_hex(&manifest),
                     "disable_incremental": plan.disable_incremental,
                     "detached_source": plan.detached_source,
                     "consumer_report": plan.run_consumer.then(|| inputs::consumer_report(&workspace)),
@@ -218,6 +245,11 @@ impl Acceptance {
                     root,
                     workspace,
                     normalized_sha256: sha256_hex(normalized.as_bytes()),
+                    support: SupportInputs {
+                        tooling_root,
+                        rust_root,
+                        hashes,
+                    },
                 };
                 *self = Self {
                     admitted: Some(admitted),
@@ -230,10 +262,14 @@ impl Acceptance {
                 cargo_metadata,
                 git,
             } => self.verify_git_sources(&cargo_metadata, &git),
+            Request::VerifySupport {} => {
+                self.admitted()?.verify_support()?;
+                Ok(Value::Null)
+            }
             Request::CaptureConsumer {} => self.capture_consumer(),
             Request::CaptureFixtures {} => self.capture_fixtures(),
             Request::NextFixture { output } => self.next_fixture(output.as_deref()),
-            Request::Finish { output } => self.finish(output.as_deref()),
+            Request::Finish { output, context } => self.finish(&output, context),
         }
     }
 
@@ -245,6 +281,7 @@ impl Acceptance {
 
     fn capture_source(&mut self, root: PathBuf) -> Result<Value> {
         let admitted = self.admitted()?;
+        admitted.verify_support()?;
         let plan = &admitted.plan;
         if plan.detached_source {
             let manifest = read_input(&root, MANIFEST)?;
@@ -299,9 +336,10 @@ impl Acceptance {
         Ok(source)
     }
 
-    fn verify_inputs(&self, plan: &Plan) -> Result<&SourceInputs> {
+    fn verify_inputs(&self, admitted: &AdmittedPlan) -> Result<&SourceInputs> {
         let source = self.verified_source()?;
-        if source_hashes(&source.root, plan)? != source.hashes {
+        admitted.verify_support()?;
+        if source_hashes(&source.root, &admitted.plan)? != source.hashes {
             return Err(SOURCE_CHANGED.into());
         }
         Ok(source)
@@ -366,7 +404,7 @@ impl Acceptance {
         let admitted = self.admitted()?;
         let inventory = self.fixtures()?;
         if index == 0 {
-            self.verify_inputs(&admitted.plan)?;
+            self.verify_inputs(admitted)?;
         } else if self.fixture_output.as_deref() != output {
             return Err("Windows Rust fixture output changed during acceptance".into());
         }
@@ -389,16 +427,30 @@ impl Acceptance {
             .ok_or("Capture the Windows Rust fixture executables first".into())
     }
 
-    fn finish(&self, output: Option<&Path>) -> Result<Value> {
+    fn finish(&self, output: &Path, context: ReceiptContext) -> Result<Value> {
         if self.next_fixture.is_some() {
             return Err("Complete the Windows Rust fixtures first".into());
         }
-        if self.fixture_output.is_some() && self.fixture_output.as_deref() != output {
+        if self.fixture_output.is_some() && self.fixture_output.as_deref() != Some(output) {
             return Err("Windows Rust fixture output changed during acceptance".into());
         }
-        let plan = &self.admitted()?.plan;
-        let mut fields = Map::new();
-        let source = self.verify_inputs(plan)?;
+        let admitted = self.admitted()?;
+        let plan = &admitted.plan;
+        let source = self.verify_inputs(admitted)?;
+        let mut fields: Map<String, Value> = [
+            ("source", json!(context.source)),
+            ("workspaceFingerprint", json!(context.fingerprint)),
+            ("target", json!(TARGET)),
+            ("runtime", json!("win-x64")),
+            ("hostArchitecture", json!(context.host)),
+            ("supportInputs", json!(admitted.support.hashes)),
+            ("os", json!(context.os)),
+            ("run", json!(context.run)),
+            ("attempt", json!(context.attempt)),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
         if !source.hashes.is_empty() {
             fields.insert("rustInputs".into(), json!(source.hashes));
         }
@@ -453,14 +505,26 @@ impl Acceptance {
             }
             _ => {}
         }
+        let filename = format!("{}.json", plan.name);
         if let Some(evidence) = self.consumer_evidence(plan)? {
-            let output = output.ok_or("Expected a Windows Rust consumer evidence directory")?;
-            let hashes = evidence.stage(output, &format!("{}.json", plan.name))?;
+            let hashes = evidence.stage(output, &filename)?;
             fields.insert("rustConsumer".into(), json!(hashes));
         } else if plan.rust_consumer {
             fields.insert("rustConsumer".into(), Value::Null);
         }
-        Ok(Value::Object(fields))
+        inputs::publish_receipt(output, &filename, &Value::Object(fields))?;
+        Ok(serde_json::to_value(output.join(filename))?)
+    }
+}
+
+impl AdmittedPlan {
+    fn verify_support(&self) -> Result<()> {
+        let support = &self.support;
+        if support_inputs(&self.root, &support.tooling_root, &support.rust_root)? != support.hashes
+        {
+            return Err(SOURCE_CHANGED.into());
+        }
+        Ok(())
     }
 }
 

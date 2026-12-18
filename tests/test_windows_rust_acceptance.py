@@ -8,12 +8,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import patch
 
-from sdk_tooling import cargo_tools
+from sdk_tooling import artifacts, cargo_tools, windows
 from sdk_tooling import windows_rust_acceptance as driver
 from sdk_tooling.__main__ import main
-from sdk_tooling.adapters import support_inputs
 from tests.git_fixtures import fixture_git
 
 COMMIT = "a" * 40
@@ -44,7 +43,7 @@ def setUpModule():
 class WindowsRustAcceptanceTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(
-            patch.object(driver.cargo_tools, "build_executable", return_value=native_validator)
+            patch.object(cargo_tools, "build_executable", return_value=native_validator)
         )
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.environment = {
@@ -55,10 +54,10 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
             "VM_RUNNER_SOURCE_FINGERPRINT": FINGERPRINT,
             "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER": "wrong runner",
         }
-        self.enterContext(patch.object(driver.windows, "host_architecture", return_value="arm64"))
+        self.enterContext(patch.object(windows, "host_architecture", return_value="arm64"))
         self.select_environment = self.enterContext(
             patch.object(
-                driver.windows,
+                windows,
                 "native_msvc_environment",
                 side_effect=lambda _, values, **options: (
                     dict(values, PATH="selected MSVC environment"),
@@ -66,144 +65,8 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                 ),
             )
         )
-        self.support = self.enterContext(
-            patch.object(driver, "support_inputs", return_value={"fixture": "c" * 64})
-        )
-
-    def test_fixture_executable_and_inventory_bind_x64_build_output(self):
-        executable = self.root / "fixture.exe"
-        header = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0"
-        executable.write_bytes(header + struct.pack("<H", 0x8664))
-        self.assertEqual(driver.fixture_executable(self.root, executable.name), executable)
-        inventory = driver.FixtureInventory(self.root, iter((executable,)))
-        self.assertEqual(
-            inventory.hashes, {executable.name: driver.artifacts.file_sha256(executable)}
-        )
-        inventory.verify_unchanged("Fixture changed")
-
-        executable.write_bytes(header + struct.pack("<H", 0xAA64))
-        with self.assertRaisesRegex(ValueError, "Fixture changed"):
-            inventory.verify_unchanged("Fixture changed")
-        with self.assertRaisesRegex(ValueError, "Expected target-native x64"):
-            driver.fixture_executable(self.root, executable.name)
-        with self.assertRaisesRegex(ValueError, "Expected an ordinary file"):
-            driver.fixture_executable(self.root, "../fixture.exe")
-
-    def test_detached_cargo_commands_and_windows_x64_receipt(self):
-        self.environment["RUNNER_TEMP"] = str(self.root)
-        staged = self.root / "staged"
-        manifest = staged / "fixture/Cargo.toml"
-        build = self.root / "build"
-        acceptance = driver.RustAcceptance(self.root, self.environment, disable_incremental=True)
-        self.select_environment.assert_called_once_with(
-            "arm64", self.environment, target_architecture="x64"
-        )
-        expected_env = self.environment | {
-            "PATH": "selected MSVC environment",
-            "RUSTUP_AUTO_INSTALL": "0",
-            "CARGO_INCREMENTAL": "0",
-        }
-        del expected_env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER"]
-        with patch.object(driver.subprocess, "run") as run:
-            acceptance.fetch(cwd=staged)
-            acceptance.check("--workspace", cwd=staged)
-            acceptance.fetch("--manifest-path", manifest, cwd=staged)
-            acceptance.build("--manifest-path", manifest, "--release", target_dir=build, cwd=staged)
-            acceptance.run("fixture.exe", "target.exe")
-        options = ("--workspace", "--target", TARGET, "--locked", "--offline")
-        self.assertEqual(
-            run.call_args_list,
-            [
-                call(
-                    ("cargo", "fetch", "--locked", "--target", TARGET),
-                    cwd=staged,
-                    env=expected_env,
-                    check=True,
-                ),
-                call(
-                    ("cargo", "clippy", *options, "--all-targets", "--", "-D", "warnings"),
-                    cwd=staged,
-                    env=expected_env,
-                    check=True,
-                ),
-                call(("cargo", "test", *options), cwd=staged, env=expected_env, check=True),
-                call(
-                    ("cargo", "fetch", "--locked", "--target", TARGET, "--manifest-path", manifest),
-                    cwd=staged,
-                    env=expected_env,
-                    check=True,
-                ),
-                call(
-                    (
-                        "cargo",
-                        "build",
-                        "--manifest-path",
-                        manifest,
-                        "--release",
-                        "--target",
-                        TARGET,
-                        "--target-dir",
-                        build,
-                        "--locked",
-                        "--offline",
-                    ),
-                    cwd=staged,
-                    env=expected_env,
-                    check=True,
-                ),
-                call(("fixture.exe", "target.exe"), cwd=self.root, env=expected_env, check=True),
-            ],
-        )
-        with patch.object(driver.platform, "platform", return_value="Windows-fixture"):
-            output = acceptance.output("test-")
-            receipt = output / "test.json"
-            acceptance.verify_source("Sources changed")
-            acceptance.write_receipt(receipt, {"fixture": "passed"})
-        self.assertEqual(output.parent, self.root / "sdk-acceptance")
-        self.assertEqual(
-            json.loads(receipt.read_bytes()),
-            {
-                "source": COMMIT,
-                "workspaceFingerprint": FINGERPRINT,
-                "target": TARGET,
-                "runtime": "win-x64",
-                "hostArchitecture": "arm64",
-                "supportInputs": {"fixture": "c" * 64},
-                "os": "Windows-fixture",
-                "run": "42",
-                "attempt": "2",
-                "fixture": "passed",
-            },
-        )
-        with self.assertRaisesRegex(ValueError, "distinct extra receipt fields"):
-            acceptance.write_receipt(receipt, {"source": "different source"})
-        self.assertEqual(json.loads(receipt.read_bytes())["source"], COMMIT)
-
-    def test_rechecks_original_source_and_support_independent_of_child_env(self):
-        acceptance = driver.RustAcceptance(self.root, self.environment)
-        self.assertNotIn("CARGO_INCREMENTAL", acceptance.env)
-        acceptance.env["VM_RUNNER_SOURCE_FINGERPRINT"] = "d" * 64
-        acceptance.verify_source("Inputs changed")
-        self.environment["VM_RUNNER_SOURCE_FINGERPRINT"] = "e" * 64
-        with self.assertRaisesRegex(ValueError, "Inputs changed"):
-            acceptance.verify_source("Inputs changed")
-        self.environment["VM_RUNNER_SOURCE_FINGERPRINT"] = FINGERPRINT
-        self.support.return_value = {"fixture": "f" * 64}
-        with self.assertRaisesRegex(ValueError, "Inputs changed"):
-            acceptance.verify_source("Inputs changed")
-
-    @unittest.skipIf(os.name == "nt", "creating symlinks on Windows can require privileges")
-    def test_rejects_output_parent_replaced_with_symlink_after_preparation(self):
-        acceptance = driver.RustAcceptance(self.root, self.environment)
-        outside = self.root / "other"
-        outside.mkdir()
-        (self.root / ".native-build").symlink_to(outside, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "requires its own directory"):
-            acceptance.output("test-")
-        self.assertEqual(list(outside.iterdir()), [])
 
     def declare(self, *, report=False):
-        self.support.side_effect = support_inputs
         (self.root / "sdk-tooling.toml").write_text(
             f"""
             [checks.windows_rust]
@@ -238,7 +101,7 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         source.write_text("// owned fixture\n", encoding="utf-8")
         return source
 
-    def simulate_fixture(self, *, before_run=None, after_run=None, report=REPORT):
+    def simulate_fixture(self, *, after_build=None, after_run=None, report=REPORT):
         commands = []
 
         def run(command, *, cwd, env, check):
@@ -254,11 +117,10 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
             if command[:2] == ("cargo", "build"):
                 build = command[command.index("--target-dir") + 1] / TARGET / "debug/examples"
                 build.mkdir(parents=True)
-                header = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
                 for name in (CONTROLLER, CHILD):
-                    (build / name).write_bytes(header)
-                if before_run:
-                    before_run()
+                    (build / name).write_bytes(X64_PE)
+                if after_build:
+                    after_build(env)
             elif command[0] != "cargo":
                 controller, child, *evidence = command
                 self.assertEqual((controller.name, child.name), (CONTROLLER, CHILD))
@@ -277,30 +139,121 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
 
     def test_manifest_runs_owned_lifecycle_and_records_rust_inputs(self):
         source = self.declare()
+        self.environment["RUNNER_TEMP"] = str(self.root)
+        support = self.root / "fixtures/acceptance/windows/setup.ps1"
+        support.parent.mkdir(parents=True)
+        support.write_text("# owned fixture\n", encoding="utf-8")
         commands = self.simulate_fixture()
         with self.assertRaisesRegex(ValueError, "--desktop requires"):
             driver.accept_manifest(self.root, self.environment, desktop=True)
-        receipt = driver.accept_manifest(self.root, self.environment)
-        self.assertEqual(
-            [command[1] for command in commands[:4]], ["fetch", "clippy", "test", "build"]
+        with patch.object(driver.platform, "platform", return_value="Windows-fixture"):
+            receipt = driver.accept_manifest(self.root, self.environment)
+        self.select_environment.assert_called_once_with(
+            "arm64", self.environment, target_architecture="x64"
         )
-        self.assertEqual(commands[1][2:4], ("-p", "fixture"))
-        self.assertEqual(commands[3][2:5], ("-p", "fixture", "--examples"))
+        expected_env = self.environment | {
+            "PATH": "selected MSVC environment",
+            "RUSTUP_AUTO_INSTALL": "0",
+            "CARGO_INCREMENTAL": "0",
+        }
+        del expected_env["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER"]
+        for invoked in driver.subprocess.run.call_args_list:
+            self.assertEqual(invoked.kwargs["env"], expected_env)
+
         controller, target = commands[4]
+        build_dir = commands[3][commands[3].index("--target-dir") + 1]
+        check = ("-p", "fixture", "--target", TARGET, "--locked", "--offline")
+        self.assertEqual(
+            commands,
+            [
+                ("cargo", "fetch", "--locked", "--target", TARGET),
+                ("cargo", "clippy", *check, "--all-targets", "--", "-D", "warnings"),
+                ("cargo", "test", *check),
+                (
+                    "cargo",
+                    "build",
+                    "-p",
+                    "fixture",
+                    "--examples",
+                    "--target",
+                    TARGET,
+                    "--target-dir",
+                    build_dir,
+                    "--locked",
+                    "--offline",
+                ),
+                (controller, target),
+            ],
+        )
         self.assertFalse(controller.exists())
         self.assertFalse(target.exists())
+        self.assertEqual(receipt.parent.parent, self.root / "sdk-acceptance")
+        self.assertEqual(receipt.name, "fixture-windows.json")
         evidence = json.loads(receipt.read_bytes())
-        self.assertEqual(evidence["source"], COMMIT)
-        self.assertEqual(evidence["acceptance"], ["owned lifecycle"])
+        provenance = {
+            "source": COMMIT,
+            "workspaceFingerprint": FINGERPRINT,
+            "target": TARGET,
+            "runtime": "win-x64",
+            "hostArchitecture": "arm64",
+            "os": "Windows-fixture",
+            "run": "42",
+            "attempt": "2",
+            "acceptance": ["owned lifecycle"],
+        }
+        self.assertEqual({name: evidence[name] for name in provenance}, provenance)
+        rust_source = "crates/cargo-registry/src/windows_acceptance.rs"
+        support_paths = {
+            "sdk-tooling.toml": self.root / "sdk-tooling.toml",
+            support.relative_to(self.root).as_posix(): support,
+            "@sdk-tooling/sdk_tooling/windows_rust_acceptance.py": Path(driver.__file__),
+            f"@sdk-tooling/{rust_source}": cargo_tools.source_root() / rust_source,
+        }
         self.assertEqual(
-            evidence["supportInputs"]["sdk-tooling.toml"],
-            driver.artifacts.file_sha256(self.root / "sdk-tooling.toml"),
+            {name: evidence["supportInputs"][name] for name in support_paths},
+            {name: artifacts.file_sha256(path) for name, path in support_paths.items()},
         )
-        self.assertEqual(set(evidence["desktopExecutables"]), {CONTROLLER, CHILD})
+        self.assertEqual(
+            evidence["desktopExecutables"],
+            dict.fromkeys((CONTROLLER, CHILD), hashlib.sha256(X64_PE).hexdigest()),
+        )
         self.assertEqual(
             evidence["rustInputs"]["crates/fixture/src/lib.rs"],
-            driver.artifacts.file_sha256(source),
+            artifacts.file_sha256(source),
         )
+
+    def test_manifest_rechecks_original_source_independently_of_child_environment(self):
+        self.declare()
+        replace_original = False
+
+        def replace_fingerprint(child_environment):
+            environment = self.environment if replace_original else child_environment
+            environment["VM_RUNNER_SOURCE_FINGERPRINT"] = "d" * 64
+
+        commands = self.simulate_fixture(after_build=replace_fingerprint)
+        receipt = driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(json.loads(receipt.read_bytes())["workspaceFingerprint"], FINGERPRINT)
+
+        replace_original = True
+        commands.clear()
+        with self.assertRaisesRegex(ValueError, "sources or tools changed"):
+            driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [receipt])
+
+    @unittest.skipIf(os.name == "nt", "creating symlinks on Windows can require privileges")
+    def test_rejects_output_parent_replaced_with_symlink_after_preparation(self):
+        self.declare()
+        outside = self.root / "other"
+        outside.mkdir()
+
+        def redirect_output(_environment):
+            (self.root / ".native-build").symlink_to(outside, target_is_directory=True)
+
+        self.simulate_fixture(after_build=redirect_output)
+        with self.assertRaisesRegex(ValueError, "requires its own directory"):
+            driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(list(outside.iterdir()), [])
 
     def test_manifest_skips_or_records_the_optional_desktop_report(self):
         self.declare(report=True)
@@ -317,7 +270,7 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         self.assertEqual(report.read_bytes(), REPORT)
         self.assertEqual(
             json.loads(receipt.read_bytes())["desktopFixture"],
-            {"result": json.loads(REPORT), "sha256": driver.artifacts.file_sha256(report)},
+            {"result": json.loads(REPORT), "sha256": artifacts.file_sha256(report)},
         )
 
     def test_manifest_rejects_a_failed_desktop_report(self):
@@ -335,7 +288,6 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires? an owned interactive Windows desktop"):
             driver.accept_manifest(self.root, self.environment, desktop=True)
         self.select_environment.assert_not_called()
-        self.support.assert_not_called()
 
     def test_detached_build_binds_workspace_pins_and_rejects_source_drift(self):
         self.declare(report=True)
@@ -576,34 +528,39 @@ fn main() {
     def test_manifest_rechecks_inputs_before_running_the_fixture(self):
         source = self.declare()
         commands = self.simulate_fixture(
-            before_run=lambda: source.write_text("// changed\n", encoding="utf-8")
+            after_build=lambda _: source.write_text("// changed\n", encoding="utf-8")
         )
         with self.assertRaisesRegex(ValueError, "sources or tools changed"):
             driver.accept_manifest(self.root, self.environment)
         self.assertEqual(len(commands), 4)
         self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
-    def test_manifest_rejects_settings_that_differ_from_the_initial_support_inputs(self):
+    def test_manifest_rejects_settings_changed_after_admission_before_cargo(self):
         self.declare()
         manifest = self.root / "sdk-tooling.toml"
         commands = self.simulate_fixture()
+        request = driver._NativeAcceptance.request
 
-        def capture_changed_manifest(root):
-            manifest.write_bytes(manifest.read_bytes() + b"\n# settings changed\n")
-            return support_inputs(root)
+        def change_settings(native, operation, **arguments):
+            result = request(native, operation, **arguments)
+            if operation == "plan":
+                manifest.write_bytes(manifest.read_bytes() + b"\n# settings changed\n")
+            return result
 
-        self.support.side_effect = capture_changed_manifest
-        with self.assertRaisesRegex(ValueError, "sources or tools changed"):
+        with (
+            patch.object(driver._NativeAcceptance, "request", change_settings),
+            self.assertRaisesRegex(ValueError, "sources or tools changed"),
+        ):
             driver.accept_manifest(self.root, self.environment)
         self.assertEqual(commands, [])
         self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
-    def test_manifest_rejects_changed_settings_before_running_the_fixture(self):
+    def test_manifest_rejects_changed_support_inputs_before_running_the_fixture(self):
         self.declare()
-        manifest = self.root / "sdk-tooling.toml"
-        commands = self.simulate_fixture(
-            before_run=lambda: manifest.write_bytes(manifest.read_bytes() + b"\n# changed\n")
-        )
+        support = self.root / "fixtures/acceptance/windows/setup.ps1"
+        support.parent.mkdir(parents=True)
+        support.write_text("# initial\n", encoding="utf-8")
+        commands = self.simulate_fixture(after_build=lambda _: support.write_bytes(b"# changed\n"))
         with self.assertRaisesRegex(ValueError, "sources or tools changed"):
             driver.accept_manifest(self.root, self.environment)
         self.assertEqual(len(commands), 4)
@@ -617,7 +574,6 @@ fn main() {
         self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
     def declare_probe_workspace(self, *, rust_consumer=True):
-        self.support.side_effect = support_inputs
         (self.root / "sdk-tooling.toml").write_text(
             f"""
             [checks.rust_c]
@@ -885,7 +841,6 @@ fn main() {
         self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
     def declare_single_fixture(self):
-        self.support.side_effect = support_inputs
         manifest = self.root / "sdk-tooling.toml"
         manifest.write_text(
             f"""
@@ -968,7 +923,7 @@ fn main() {
                 self.assertEqual(evidence["source"], COMMIT)
                 self.assertEqual(evidence["workspaceFingerprint"], FINGERPRINT)
                 self.assertEqual(
-                    evidence["supportInputs"][manifest.name], driver.artifacts.file_sha256(manifest)
+                    evidence["supportInputs"][manifest.name], artifacts.file_sha256(manifest)
                 )
                 self.assertEqual(
                     evidence["fixtureExecutables"], {SINGLE: hashlib.sha256(X64_PE).hexdigest()}
@@ -1015,7 +970,6 @@ fn main() {
             ):
                 driver.accept_manifest(self.root, self.environment | markers, packaged_desktop=True)
         self.select_environment.assert_not_called()
-        self.support.assert_not_called()
 
     def test_msix_rejects_fixture_changes_before_and_after_packaged_execution(self):
         self.declare_single_fixture()

@@ -8,27 +8,9 @@ import tomllib
 from importlib import import_module
 from pathlib import Path
 
-from . import cargo_tools
-from .artifacts import hashes
-from .git_context import REPOSITORY_VARIABLES_SOURCE, repository_environment
-from .manifest import MANIFEST
+from .git_context import repository_environment
 
 _TOOLING_ROOT = Path(__file__).resolve().parents[1]
-_SOURCE_EXCLUSIONS = "sdk_tooling/source-excludes.txt"
-_EXCLUDED = frozenset(
-    (cargo_tools.source_root() / _SOURCE_EXCLUSIONS).read_text(encoding="utf-8").splitlines()
-)
-_FIXTURE_SOURCE_EXTENSIONS = {
-    ".c",
-    ".h",
-    ".in",
-    ".json",
-    ".ps1",
-    ".py",
-    ".rs",
-    ".swift",
-    ".toml",
-}
 _FIXTURE_BOOTSTRAP = """
 from pathlib import Path
 import runpy
@@ -106,44 +88,3 @@ def git(root, *arguments):
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise RuntimeError("SDK source Git operation failed") from None
-
-
-def support_inputs(root=None):
-    root = Path(root or Path.cwd()).resolve(strict=True)
-    package = _TOOLING_ROOT / "sdk_tooling"
-    tooling = [
-        path
-        for path in package.rglob("*.py")
-        if not _EXCLUDED.intersection(path.relative_to(package).parts[:-1])
-    ]
-    rust_root = cargo_tools.source_root(package=package)
-    rust_helpers = (
-        _SOURCE_EXCLUSIONS,
-        REPOSITORY_VARIABLES_SOURCE,
-        "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
-        "crates/c_header.rs",
-        "crates/macos-inspector/src/lib.rs",
-        "crates/pe_header.rs",
-        "crates/windows-pe/src/lib.rs",
-    )
-    inputs = {
-        "@sdk-tooling/" + key: value
-        for key, value in (
-            hashes(tooling, _TOOLING_ROOT)
-            | hashes((rust_root / name for name in rust_helpers), rust_root)
-            | cargo_tools.c_declaration_inputs(package=package)
-            | cargo_tools.registry_inputs(package=package)
-        ).items()
-    }
-    declarations = [root / name for name in (MANIFEST, "mise.toml") if (root / name).is_file()]
-    distribution_scripts = sorted((root / "distribution").glob("*.py"))
-    fixture_inputs = []
-    for fixture in (root / "fixtures/consumers", root / "fixtures/acceptance"):
-        for directory, subdirectories, filenames in fixture.walk():
-            subdirectories[:] = [name for name in subdirectories if name not in _EXCLUDED]
-            fixture_inputs.extend(
-                directory / name
-                for name in filenames
-                if name == "Cargo.lock" or Path(name).suffix in _FIXTURE_SOURCE_EXTENSIONS
-            )
-    return inputs | hashes([*declarations, *distribution_scripts, *fixture_inputs], root)

@@ -777,8 +777,8 @@ capture on an owned Windows worker. The `[checks.windows_rust]` declaration in
 arrays, and executable paths relative to Cargo's x64 target directory. The
 gate builds SDK Tooling's locked Rust helper once, using the host Rust target.
 One helper process validates the declaration, schedules the fixture build and
-commands, retains the source and fixture hashes, checks the x64 PE machines,
-and returns the verified receipt fields. The host runs the commands with the
+commands, verifies the source, tooling and fixture hashes, checks the x64 PE
+machines, and publishes the receipt. The host runs the commands with the
 selected x64 MSVC environment. The gate fetches the SDK's locked graph, runs
 offline Clippy and tests, and builds the selected fixtures in a fresh target
 directory.
@@ -829,12 +829,6 @@ file, plus files under the selected input directories, excluding Cargo `target`
 directories. `acceptance` records SDK-defined check descriptions.
 `disable_incremental = true` sets `CARGO_INCREMENTAL=0`. The gate rechecks source,
 support inputs and fixture hashes before publishing the named receipt.
-
-Custom Rust drivers that need a separate staged checkout can use
-`windows_rust_acceptance.RustAcceptance` directly. Its Cargo and fixture
-methods accept an explicit `cwd`. Use `fixture_executable` and
-`FixtureInventory` to validate and bind the built executables. Call
-`verify_source` and `FixtureInventory.verify_unchanged` before publishing.
 
 Run the [isolated CLI at the producer revision](../README.md#use-a-pinned-revision)
 declared in the SDK's `sdk-tooling.toml` on each build host.

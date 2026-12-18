@@ -223,6 +223,19 @@ fn stage_file(
     Ok(())
 }
 
+pub(super) fn publish_receipt(output: &Path, name: &str, receipt: &Value) -> Result<()> {
+    let relative = relative_path(name)?;
+    if name.contains('/') {
+        return Err("Expected a Windows Rust receipt file name".into());
+    }
+    let output = ordinary_directory(output)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&output)?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), receipt)?;
+    temporary.as_file_mut().write_all(b"\n")?;
+    temporary.persist_noclobber(output.join(relative))?;
+    Ok(())
+}
+
 pub(super) fn desktop_report(evidence: &Path) -> Result<Value> {
     let evidence = ordinary_directory(evidence)?;
     let bytes = fs::read(ordinary_file(&evidence, Path::new("result.json"))?)?;
@@ -343,6 +356,32 @@ mod tests {
     }
 
     #[test]
+    fn publishes_complete_receipt_without_replacing_existing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().canonicalize().unwrap();
+        let name = "receipt.json";
+        let path = output.join(name);
+        let receipt = json!({"z": "passed", "a": [1]});
+        let nested = output.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(publish_receipt(&output, "nested/receipt.json", &receipt).is_err());
+        fs::remove_dir(nested).unwrap();
+
+        fs::write(&path, b"existing receipt").unwrap();
+        assert!(publish_receipt(&output, name, &receipt).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"existing receipt");
+        assert_eq!(output.read_dir().unwrap().count(), 1);
+
+        fs::remove_file(&path).unwrap();
+        publish_receipt(&output, name, &receipt).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"{\n  \"a\": [\n    1\n  ],\n  \"z\": \"passed\"\n}\n"
+        );
+        assert_eq!(output.read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
     fn report_matches_the_parsed_bytes_and_requires_a_passed_status() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -421,6 +460,7 @@ mod tests {
         assert!(fixture_inventory(&linked.join("child"), &["fixture.exe".into()], None).is_err());
         assert!(fixture_inventory(&root, &["linked/child/fixture.exe".into()], None).is_err());
         assert!(desktop_report(&linked.join("child")).is_err());
+        assert!(publish_receipt(&linked.join("child"), "receipt.json", &json!({})).is_err());
         assert!(ConsumerEvidence::capture(&linked).is_err());
         let report = consumer_report(&root);
         fs::create_dir(report.parent().unwrap()).unwrap();

@@ -818,7 +818,7 @@ class WindowsPublicationTests(unittest.TestCase):
             patch.object(rust_tools, "subprocess", SimpleNamespace(run=run_helper)),
             patch.object(windows_delivery, "subprocess"),
             patch.object(windows_delivery, "acceptance_source", return_value=("commit", "hash")),
-            patch.object(windows_delivery, "support_inputs", return_value={}),
+            patch.object(windows_delivery, "_support_inventory", return_value=nullcontext(dict)),
             patch.object(windows_delivery, "ffi_product", return_value=builder),
             patch.object(windows_delivery.c_headers, "prepare_generated"),
             patch.object(windows_delivery, "_run_c_fixtures"),

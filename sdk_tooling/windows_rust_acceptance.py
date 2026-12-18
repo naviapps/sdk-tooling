@@ -3,22 +3,24 @@
 import json
 import os
 import platform
-import shutil
 import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import mkdtemp
 
-from . import artifacts, cargo_tools, sdk_checks, vm_environment, windows
-from .adapters import support_inputs
+from . import sdk_checks, vm_environment
 from .cargo import _notice_environment, git_metadata_environment
 from .cargo_build import rustflags
-from .distribution import ordinary_file
 from .git_context import detached_checkout, verify_checkout_revision
-from .manifest import MANIFEST
 from .registry_sources import CARGO_METADATA_FAILURE, cargo_metadata_request
-from .windows_acceptance import RID, TARGET, acceptance_source, x64_environment
+from .windows_acceptance import (
+    TARGET,
+    TOOLING_ROOT,
+    acceptance_source,
+    stage_registry,
+    x64_environment,
+)
 from .windows_msvc import first_developer_file
 from .workspaces import temporary_workspace
 
@@ -33,39 +35,14 @@ def acceptance_output(root, environment):
     return vm_environment.artifacts_dir(environment) or Path(root) / ".native-build"
 
 
-def fixture_executable(directory, name):
-    """Return an ordinary x64 PE fixture executable from the build output."""
-    executable = ordinary_file(directory, name)
-    windows.require_pe_machine(executable, "x64")
-    return executable
-
-
-class FixtureInventory:
-    """Capture the fixture bytes used for the receipt and verify them after execution."""
-
-    def __init__(self, directory, executables, *, staged_hashes=None):
-        self._directory = directory
-        self._executables = tuple(executables)
-        self.hashes = (
-            artifacts.hashes(self._executables, self._directory)
-            if staged_hashes is None
-            else staged_hashes
-        )
-
-    def verify_unchanged(self, error_message):
-        if artifacts.hashes(self._executables, self._directory) != self.hashes:
-            raise ValueError(error_message)
-
-
-class RustAcceptance:
-    """Check one pinned source and run its SDK-owned fixtures on Windows x64."""
+class _WindowsCommands:
+    """Run admitted commands with the selected Windows x64 host tools."""
 
     def __init__(self, root, environment, *, disable_incremental=False, isolated_checkout=False):
         self.root = Path(root).resolve(strict=True)
         self._environment = environment
         self._isolated_checkout = isolated_checkout
         self.commit, self._fingerprint = self._source_identity()
-        self._support = support_inputs(self.root)
         self._output_parent = acceptance_output(self.root, environment)
         self._require_ordinary_output()
         self.host, self.env, _ = x64_environment(environment)
@@ -104,29 +81,19 @@ class RustAcceptance:
         return Path(mkdtemp(dir=self._output_parent, prefix=prefix)).resolve()
 
     def verify_source(self, error_message):
-        """Check that the original source identity and supporting files have not changed."""
-        if (
-            self._source_identity() != (self.commit, self._fingerprint)
-            or support_inputs(self.root) != self._support
-        ):
+        """Check that the original checkout or source capture still has the same identity."""
+        if self._source_identity() != (self.commit, self._fingerprint):
             raise ValueError(error_message)
 
-    def write_receipt(self, path, fields):
-        """Write the standard provenance and the SDK's verified fixture evidence."""
-        receipt = {
+    def receipt_context(self):
+        return {
             "source": self.commit,
-            "workspaceFingerprint": self._fingerprint,
-            "target": TARGET,
-            "runtime": RID,
-            "hostArchitecture": self.host,
-            "supportInputs": self._support,
+            "fingerprint": self._fingerprint,
+            "host": self.host,
             "os": platform.platform(),
             "run": self.env.get("GITHUB_RUN_ID"),
             "attempt": self.env.get("GITHUB_RUN_ATTEMPT"),
         }
-        if receipt.keys() & fields.keys():
-            raise ValueError("SDK fixture must supply only distinct extra receipt fields")
-        artifacts.write_json(path, receipt | fields)
 
     def _source_identity(self):
         return acceptance_source(
@@ -148,19 +115,13 @@ class _NativeAcceptance:
     def __init__(self, root, environment, workspace):
         self._root = root
         self._env = _notice_environment(environment, offline=False)
-        binary = cargo_tools.build_executable(
-            cargo_tools.source_root(),
-            "cargo-registry",
-            "sdk-cargo-registry",
-            env=self._env,
-            target_dir=root / "target" / "sdk-tooling",
+        self.rust_root, self._checked_executable = stage_registry(
+            root, self._env, workspace / "tools"
         )
-        self.executable = workspace / "tools" / binary.name
-        artifacts.stage_file(binary, self.executable)
-        shutil.copymode(binary, self.executable)
 
     @contextmanager
     def session(self):
+        self.executable = self._checked_executable()
         with subprocess.Popen(
             [self.executable, "windows-rust"],
             cwd=self._root,
@@ -230,10 +191,16 @@ def accept_manifest(
         workspace = workspace.resolve()
         native = _NativeAcceptance(root, environment, workspace)
         with native.session():
-            plan = native.request("plan", root=root, workspace=workspace, options=options)
-            receipt, acceptance, fields = _accept_plan(root, environment, workspace, native, plan)
-        acceptance.write_receipt(receipt, fields)
-    print(f"Windows x64 Rust acceptance passed for {plan['name']} on {acceptance.host}.")
+            plan = native.request(
+                "plan",
+                root=root,
+                workspace=workspace,
+                tooling_root=TOOLING_ROOT,
+                rust_root=native.rust_root,
+                options=options,
+            )
+            receipt, host = _accept_plan(root, environment, workspace, native, plan)
+    print(f"Windows x64 Rust acceptance passed for {plan['name']} on {host}.")
     print(f"Accepted Windows evidence: {receipt}")
     return receipt
 
@@ -241,14 +208,12 @@ def accept_manifest(
 def _accept_plan(root, environment, workspace, native, plan):
     source_changed = "Windows Rust sources or tools changed during acceptance"
     detached = plan["detached_source"]
-    acceptance = RustAcceptance(
+    acceptance = _WindowsCommands(
         root,
         environment,
         disable_incremental=plan["disable_incremental"],
         isolated_checkout=detached,
     )
-    if acceptance._support.get(MANIFEST) != plan["manifest_sha256"]:
-        raise ValueError(source_changed)
 
     def verify_original():
         acceptance.verify_source(source_changed)
@@ -275,6 +240,7 @@ def _accept_plan(root, environment, workspace, native, plan):
     acceptance.check(*plan["check"], cwd=source)
     if (consumer_report := plan["consumer_report"]) is not None:
         verify_original()
+        native.request("verify-support")
         sdk_checks._check_rust_consumer(
             root=root,
             argv=[
@@ -309,11 +275,9 @@ def _accept_plan(root, environment, workspace, native, plan):
             while (command := native.request("next-fixture", output=output)) is not None:
                 _run_scheduled(acceptance, command)
     verify_checkouts()
-    if consumer_report is not None and output is None:
-        output = acceptance.output(f"{name}-")
-    fields = native.request("finish", output=output)
     output = output or acceptance.output(f"{name}-")
-    return output / f"{name}.json", acceptance, fields
+    receipt = native.request("finish", output=output, context=acceptance.receipt_context())
+    return Path(receipt), acceptance.host
 
 
 def accept_command(args, *, root):

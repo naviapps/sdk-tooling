@@ -42,38 +42,6 @@ class AdapterTests(unittest.TestCase):
                     self.assertEqual(json.loads(result), expected)
             self.assertFalse(list(distribution.glob("__pycache__")))
 
-    def test_distribution_support_records_fixture_sources_without_build_outputs(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            sources = [
-                "sdk-tooling.toml",
-                "distribution/verify_windows.py",
-                "fixtures/consumers/rust/Cargo.toml.in",
-                "fixtures/consumers/swift/Package.swift",
-                "fixtures/consumers/c/main.c",
-                "fixtures/acceptance/macos/acceptance.py",
-                "fixtures/acceptance/windows/Cargo.lock",
-                "fixtures/acceptance/windows/src/main.rs",
-                "fixtures/acceptance/windows/verify-package.ps1",
-            ]
-            for name in [
-                *sources,
-                "distribution/tests/test_distribution.py",
-                "fixtures/consumers/swift/.build/workspace-state.json",
-                "fixtures/acceptance/windows/target/debug/build.rs",
-            ]:
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"initial")
-
-            evidence = adapters.support_inputs(root)
-            self.assertEqual({name for name in evidence if not name.startswith("@")}, set(sources))
-            self.assertIn("@sdk-tooling/sdk_tooling/consumers/rust_c.py", evidence)
-            self.assertIn("@sdk-tooling/crates/git-repository-variables.txt", evidence)
-            fixture = "fixtures/acceptance/windows/verify-package.ps1"
-            (root / fixture).write_bytes(b"modified")
-            self.assertNotEqual(adapters.support_inputs(root)[fixture], evidence[fixture])
-
     def test_python_fixtures_cannot_escape_the_selected_checkout(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory).resolve()

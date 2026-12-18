@@ -166,24 +166,21 @@ fn rejects_mixed_invalid_and_untyped_declarations() {
 fn binds_the_manifest_bytes_and_accepts_detached_windows_line_endings() {
     let checkout = tempfile::tempdir().unwrap();
     let root = checkout.path().canonicalize().unwrap();
+    let detached = root.join("detached");
+    fs::create_dir(&detached).unwrap();
     let manifest = format!("{DECLARATION}executable = 'release/app.exe'\ndetached_source = true\n");
     fs::write(root.join(MANIFEST), &manifest).unwrap();
     let mut acceptance = Acceptance::default();
-    let first = acceptance
-        .request(Request::Plan {
-            root: root.clone(),
-            workspace: root.clone(),
-            options: Options::default(),
-        })
-        .unwrap();
-    assert_eq!(first["manifest_sha256"], sha256_hex(manifest.as_bytes()));
-    let captured_source = || Request::CaptureSource { root: root.clone() };
-    fs::write(root.join(MANIFEST), manifest.replace('\n', "\r\n")).unwrap();
+    acceptance.request(plan_request(&root)).unwrap();
+    let captured_source = || Request::CaptureSource {
+        root: detached.clone(),
+    };
+    fs::write(detached.join(MANIFEST), manifest.replace('\n', "\r\n")).unwrap();
     assert_eq!(
         acceptance.request(captured_source()).unwrap(),
         json!({ "needs_metadata": false })
     );
-    fs::write(root.join(MANIFEST), format!("{manifest}\n# changed")).unwrap();
+    fs::write(detached.join(MANIFEST), format!("{manifest}\n# changed")).unwrap();
     assert_eq!(
         acceptance
             .request(captured_source())
@@ -191,6 +188,29 @@ fn binds_the_manifest_bytes_and_accepts_detached_windows_line_endings() {
             .to_string(),
         SOURCE_CHANGED
     );
+    fs::write(detached.join(MANIFEST), &manifest).unwrap();
+    fs::write(root.join(MANIFEST), manifest.replace('\n', "\r\n")).unwrap();
+    assert_eq!(
+        acceptance
+            .request(captured_source())
+            .unwrap_err()
+            .to_string(),
+        SOURCE_CHANGED
+    );
+}
+
+fn plan_request(root: &Path) -> Request {
+    let tooling_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    Request::Plan {
+        root: root.to_owned(),
+        workspace: root.to_owned(),
+        rust_root: tooling_root.clone(),
+        tooling_root,
+        options: Options::default(),
+    }
 }
 
 #[test]
@@ -203,13 +223,7 @@ fn verifies_declared_git_pins_before_fixtures_or_receipt() {
     )
     .unwrap();
     let mut acceptance = Acceptance::default();
-    acceptance
-        .request(Request::Plan {
-            root: root.clone(),
-            workspace: root.clone(),
-            options: Options::default(),
-        })
-        .unwrap();
+    acceptance.request(plan_request(&root)).unwrap();
     let capture = |acceptance: &mut Acceptance, git: &str, rev: &str| {
         fs::write(
             root.join("Cargo.toml"),
@@ -245,11 +259,22 @@ fn verifies_declared_git_pins_before_fixtures_or_receipt() {
     );
     for request in [
         Request::CaptureFixtures {},
-        Request::Finish { output: None },
+        Request::Finish {
+            output: root.clone(),
+            context: ReceiptContext {
+                source: "a".repeat(40),
+                fingerprint: None,
+                host: "x64".into(),
+                os: "test".into(),
+                run: None,
+                attempt: None,
+            },
+        },
     ] {
         assert_eq!(
             acceptance.request(request).unwrap_err().to_string(),
             "Verify the Windows Rust Git sources first"
         );
     }
+    assert!(!root.join("sdk-windows.json").exists());
 }

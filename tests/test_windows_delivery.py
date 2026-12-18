@@ -11,11 +11,45 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, DEFAULT, Mock, call, patch, sentinel
 
-from sdk_tooling import artifacts, windows, windows_delivery
+from sdk_tooling import artifacts, cargo_tools, windows, windows_delivery
 from tests.filesystem_fixtures import symlink_or_skip
 
 
 class WindowsDeliveryTests(unittest.TestCase):
+    def test_support_inventory_runs_the_staged_helper_against_selected_roots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            binary = root / "sdk-cargo-registry.exe"
+            binary.write_bytes(b"compiled support helper")
+            tooling_root = Path(windows_delivery.__file__).resolve().parents[1]
+            rust_root = root / "site-packages/sdk_tooling/rust-source"
+            with (
+                patch.object(cargo_tools, "source_root", return_value=rust_root),
+                patch.object(cargo_tools, "build_executable", return_value=binary) as build,
+                patch.object(windows_delivery.windows, "_native_tool_environment", return_value={}),
+                patch.object(
+                    windows_delivery.subprocess,
+                    "check_output",
+                    return_value=b'{"support": "digest"}',
+                ) as run,
+                windows_delivery._support_inventory(root, {}) as capture,
+            ):
+                self.assertEqual(capture(), {"support": "digest"})
+                executable = run.call_args.args[0][0]
+                self.assertNotEqual(executable, binary)
+                self.assertEqual(executable.read_bytes(), binary.read_bytes())
+                run.assert_called_once_with(
+                    [executable, "support-inputs", root, tooling_root, rust_root],
+                    cwd=root,
+                    env=build.call_args.kwargs["env"],
+                )
+                executable.write_bytes(b"replaced helper")
+                with self.assertRaisesRegex(ValueError, "helper changed"):
+                    capture()
+                run.assert_called_once()
+            build.assert_called_once()
+            self.assertFalse(executable.exists())
+
     def test_native_staging_keeps_previous_library_if_source_differs_from_receipt(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -325,8 +359,11 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.headers = stack.enter_context(
             patch.object(windows_delivery.c_headers, "prepare_generated")
         )
-        self.support = stack.enter_context(
-            patch.object(windows_delivery, "support_inputs", return_value={"SDK": "unchanged"})
+        self.support = Mock(return_value={"SDK": "unchanged"})
+        self.support_inventory = stack.enter_context(
+            patch.object(
+                windows_delivery, "_support_inventory", return_value=nullcontext(self.support)
+            )
         )
         self.command = stack.enter_context(patch.object(windows_delivery, "subprocess")).run
         self.compile_c = stack.enter_context(patch.object(windows_delivery.c_compiler, "compile_c"))
@@ -733,6 +770,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.assertEqual(host, "arm64")
         self.headers.assert_called_once_with(self.root, env=self.env)
         self.windows["native_msvc_environment"].assert_called_once()
+        self.support_inventory.assert_called_once_with(self.root, self.env)
         self.assertEqual(opened, ["PE", "Cargo"])
         self.assertEqual(closed, ["Cargo", "PE"])
         self.assertEqual(
@@ -811,6 +849,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.verify_receipt.assert_not_called()
         self.compile_c.assert_not_called()
         self.command.assert_called_once()
+        self.assertEqual(self.support.call_count, 2)
         self.assertFalse(self.evidence.exists())
 
     def test_c_only_can_leave_workspace_checks_and_publication_to_the_caller(self):

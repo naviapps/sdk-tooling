@@ -2,12 +2,38 @@
 
 import os
 import re
+import shutil
+from pathlib import Path
 
-from . import vm_environment, windows
+from . import artifacts, cargo_tools, vm_environment, windows
+from .distribution import ordinary_file
 from .git_context import checkout_status
 
 TARGET = windows.MSVC_TARGETS["x64"]
 RID = "win-x64"
+TOOLING_ROOT = Path(__file__).resolve().parents[1]
+
+
+def stage_registry(root, environment, workspace):
+    """Build the locked registry helper and stage bytes to verify before execution."""
+    rust_root = cargo_tools.source_root()
+    binary = cargo_tools.build_executable(
+        rust_root,
+        "cargo-registry",
+        "sdk-cargo-registry",
+        env=environment,
+        target_dir=root / "target" / "sdk-tooling",
+    )
+    executable = workspace / binary.name
+    digest = artifacts.stage_file(binary, executable)
+    shutil.copymode(binary, executable)
+
+    def checked_executable():
+        if artifacts.file_sha256(ordinary_file(workspace, executable.name)) != digest:
+            raise ValueError("The Windows acceptance helper changed during inspection")
+        return executable
+
+    return rust_root, checked_executable
 
 
 def x64_environment(environment, *, configure=None):

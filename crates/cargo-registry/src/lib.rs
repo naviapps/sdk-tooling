@@ -23,6 +23,7 @@ mod native_outputs;
 mod remote;
 mod retained;
 mod snapshot;
+mod support_inputs;
 mod windows_acceptance;
 mod workspace;
 
@@ -49,6 +50,8 @@ pub use snapshot::{
     capture_snapshot, prepare_native, prepare_native_from_workspace, verify_selected_notices,
     verify_selected_notices_from_workspace,
 };
+#[doc(hidden)]
+pub use support_inputs::support_inputs;
 #[doc(hidden)]
 pub use windows_acceptance::run_windows_rust_admission;
 

@@ -1,25 +1,27 @@
 """Build and accept native Windows x64 artifacts."""
 
+import json
 import platform
 import re
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
 from . import artifacts, c_compiler, c_headers, rust_tools, vm_environment, windows
-from .adapters import support_inputs
+from .cargo import _notice_environment
 from .distribution import ordinary_file
 from .ffi import CARGO_BUILD_RECEIPT, NOTICE_TARGETS
 from .manifest import read_section
 from .native_plan import ffi_product, sdk_relative_path
 from .windows_acceptance import RID as RID
 from .windows_acceptance import TARGET as TARGET
+from .windows_acceptance import TOOLING_ROOT, stage_registry, x64_environment
 from .windows_acceptance import acceptance_source as acceptance_source
-from .windows_acceptance import x64_environment
 from .workspaces import temporary_workspace
 
 
@@ -249,21 +251,45 @@ def accept_x64(
         source_inputs=source_inputs,
         stage_extra=stage_extra,
     )
-    session = _AcceptanceSession(
-        root, environment, require_fingerprint, configure_environment, build_only=build_only
-    )
-    fixture_inputs = None if build_only else _fixture_inputs(session.root, acceptance)
-    session.prepare(validate_dependencies)
-    _accept_product(
-        session,
-        acceptance,
-        ffi_product(session.root, product),
-        fixture_inputs,
-        workspace_checks=workspace_checks,
-        build_only=build_only,
-        inspect=inspect,
-    )
-    return session.host
+    with ExitStack() as resources:
+        session = _AcceptanceSession(
+            root,
+            environment,
+            require_fingerprint,
+            configure_environment,
+            resources=resources,
+            build_only=build_only,
+        )
+        fixture_inputs = None if build_only else _fixture_inputs(session.root, acceptance)
+        session.prepare(validate_dependencies)
+        _accept_product(
+            session,
+            acceptance,
+            ffi_product(session.root, product),
+            fixture_inputs,
+            workspace_checks=workspace_checks,
+            build_only=build_only,
+            inspect=inspect,
+        )
+        return session.host
+
+
+@contextmanager
+def _support_inventory(root, environment):
+    env = _notice_environment(windows._native_tool_environment(environment), offline=False)
+    with temporary_workspace(None, prefix="sdk-support-") as workspace:
+        rust_root, checked_executable = stage_registry(root, env, workspace.resolve())
+
+        def capture():
+            return json.loads(
+                subprocess.check_output(
+                    [checked_executable(), "support-inputs", root, TOOLING_ROOT, rust_root],
+                    cwd=root,
+                    env=env,
+                )
+            )
+
+        yield capture
 
 
 class _AcceptanceSession:
@@ -274,6 +300,7 @@ class _AcceptanceSession:
         require_fingerprint,
         configure_environment=None,
         *,
+        resources,
         build_only=False,
     ):
         self.root = Path(root).resolve(strict=True)
@@ -282,7 +309,8 @@ class _AcceptanceSession:
         )
         self._require_fingerprint = require_fingerprint
         self.source = None if build_only else self.source_identity()
-        self.support = support_inputs(self.root)
+        self.capture_support = resources.enter_context(_support_inventory(self.root, self.env))
+        self.support = self.capture_support()
 
     def run(self, *command, cwd=None, timeout=None):
         subprocess.run(command, cwd=cwd or self.root, env=self.env, check=True, timeout=timeout)
@@ -342,48 +370,53 @@ def accept_x64_batch(root, acceptances, *, environment=None):
         if acceptance.minimum_windows_build is not None:
             _require_minimum_windows_build(acceptance.minimum_windows_build)
 
-    session = _AcceptanceSession(root, environment, require_fingerprint=True)
-    root, env = session.root, session.env
-    natives = [ffi_product(root, product) for product in products]
-    fixture_inputs = [_fixture_inputs(root, acceptance) for acceptance in acceptances]
-    session.prepare()
+    with ExitStack() as resources:
+        session = _AcceptanceSession(
+            root, environment, require_fingerprint=True, resources=resources
+        )
+        root, env = session.root, session.env
+        natives = [ffi_product(root, product) for product in products]
+        fixture_inputs = [_fixture_inputs(root, acceptance) for acceptance in acceptances]
+        session.prepare()
 
-    def product_inputs():
-        return [
-            (
-                dict((acceptance.source_inputs or native.build_sources)()),
-                _header_inputs(native),
+        def product_inputs():
+            return [
+                (
+                    dict((acceptance.source_inputs or native.build_sources)()),
+                    _header_inputs(native),
+                )
+                for native, acceptance in zip(natives, acceptances, strict=True)
+            ]
+
+        prepared_inputs = product_inputs()
+
+        def verify_product_inputs():
+            if product_inputs() != prepared_inputs or any(
+                _fixture_inputs(root, acceptance) != inputs
+                for acceptance, inputs in zip(acceptances, fixture_inputs, strict=True)
+            ):
+                raise ValueError("SDK product inputs changed during Windows acceptance")
+
+        rust_tools.select_build_rustc(root, env, compiler="rustc")
+        tooling = windows.tool_inputs()
+        scan = resources.enter_context(
+            windows.pe_inspector(
+                cwd=root,
+                env=env,
+                target=TARGET,
+                digest=tooling[windows.PE_INSPECTOR.as_posix()],
+                header_digest=tooling[rust_tools.C_HEADER_SOURCE.as_posix()],
+                pe_header_digest=tooling[rust_tools.PE_HEADER_SOURCE.as_posix()],
             )
-            for native, acceptance in zip(natives, acceptances, strict=True)
-        ]
-
-    prepared_inputs = product_inputs()
-
-    def verify_product_inputs():
-        if product_inputs() != prepared_inputs or any(
-            _fixture_inputs(root, acceptance) != inputs
-            for acceptance, inputs in zip(acceptances, fixture_inputs, strict=True)
-        ):
-            raise ValueError("SDK product inputs changed during Windows acceptance")
-
-    rust_tools.select_build_rustc(root, env, compiler="rustc")
-    tooling = windows.tool_inputs()
-    with (
-        windows.pe_inspector(
-            cwd=root,
-            env=env,
-            target=TARGET,
-            digest=tooling[windows.PE_INSPECTOR.as_posix()],
-            header_digest=tooling[rust_tools.C_HEADER_SOURCE.as_posix()],
-            pe_header_digest=tooling[rust_tools.PE_HEADER_SOURCE.as_posix()],
-        ) as scan,
-        windows._cargo_receipt(
-            root,
-            env,
-            tooling[CARGO_BUILD_RECEIPT.as_posix()],
-            target=windows.MSVC_TARGETS[session.host],
-        ) as receipt_tool,
-    ):
+        )
+        receipt_tool = resources.enter_context(
+            windows._cargo_receipt(
+                root,
+                env,
+                tooling[CARGO_BUILD_RECEIPT.as_posix()],
+                target=windows.MSVC_TARGETS[session.host],
+            )
+        )
         helpers = {"receipt_tool": receipt_tool, "expected_tool_inputs": tooling}
 
         def inspect(native, acceptance, path):
@@ -409,7 +442,7 @@ def accept_x64_batch(root, acceptances, *, environment=None):
                 verify_product_inputs=verify_product_inputs,
                 helper_options=helpers,
             )
-    return session.host
+        return session.host
 
 
 def _header_inputs(native):
@@ -451,7 +484,7 @@ def _accept_product(
         **(helper_options or {}),
     ) as build:
         if build_only:
-            if support_inputs(root) != support:
+            if session.capture_support() != support:
                 raise ValueError("SDK inputs changed during the Windows build")
             return
 
@@ -507,7 +540,7 @@ def _accept_product(
             def verify_source():
                 if (
                     session.source_identity() != session.source
-                    or support_inputs(root) != support
+                    or session.capture_support() != support
                     or _fixture_inputs(root, acceptance) != fixture_inputs
                 ):
                     raise ValueError("SDK inputs changed during Windows acceptance")

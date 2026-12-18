@@ -1,7 +1,7 @@
 use sdk_cargo_registry::{
     PackageRequest, Result, capture_notices, capture_snapshot, installed_consumer,
     native_output_inventory, prepare_native_from_workspace, read_workspace_lock,
-    require_remote_source, run_windows_rust_admission, verify_retained,
+    require_remote_source, run_windows_rust_admission, support_inputs, verify_retained,
     verify_selected_notices_from_workspace,
 };
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use std::{
     env,
     ffi::OsStr,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -49,6 +49,19 @@ fn run() -> Result<()> {
     if matches!(args.as_slice(), [command] if command == "windows-rust") {
         return run_windows_rust_admission(io::stdin().lock(), io::stdout().lock());
     }
+    if let [command, root, tooling_root, rust_root] = args.as_slice()
+        && command == "support-inputs"
+    {
+        let inputs = support_inputs(
+            Path::new(root),
+            Path::new(tooling_root),
+            Path::new(rust_root),
+        )?;
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &inputs)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
     let mode = match args.as_slice() {
         [] => Mode::Verify,
         [command] if command == "verify-selected-notices" => Mode::VerifySelectedNotices,
@@ -67,7 +80,8 @@ fn run() -> Result<()> {
                 "[verify-selected-notices | capture notice-directory | ",
                 "snapshot [notice-directory] | ",
                 "prepare-native [notice-directory]] < request.json\n",
-                "       sdk-cargo-registry windows-rust < requests.jsonl",
+                "       sdk-cargo-registry windows-rust < requests.jsonl\n",
+                "       sdk-cargo-registry support-inputs sdk-root tooling-root rust-root",
             )
             .into());
         }
