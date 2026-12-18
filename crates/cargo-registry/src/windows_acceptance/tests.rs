@@ -179,7 +179,10 @@ fn binds_the_manifest_bytes_and_accepts_detached_windows_line_endings() {
     assert_eq!(first["manifest_sha256"], sha256_hex(manifest.as_bytes()));
     let captured_source = || Request::CaptureSource { root: root.clone() };
     fs::write(root.join(MANIFEST), manifest.replace('\n', "\r\n")).unwrap();
-    acceptance.request(captured_source()).unwrap();
+    assert_eq!(
+        acceptance.request(captured_source()).unwrap(),
+        json!({ "needs_metadata": false })
+    );
     fs::write(root.join(MANIFEST), format!("{manifest}\n# changed")).unwrap();
     assert_eq!(
         acceptance
@@ -188,4 +191,62 @@ fn binds_the_manifest_bytes_and_accepts_detached_windows_line_endings() {
             .to_string(),
         SOURCE_CHANGED
     );
+}
+
+#[test]
+fn verifies_declared_git_pins_before_fixtures_or_receipt() {
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path().canonicalize().unwrap();
+    fs::write(
+        root.join(MANIFEST),
+        format!("{DECLARATION}executable = 'release/app.exe'\ngit_dependencies = ['sdk']\n"),
+    )
+    .unwrap();
+    let mut acceptance = Acceptance::default();
+    acceptance
+        .request(Request::Plan {
+            root: root.clone(),
+            workspace: root.clone(),
+            options: Options::default(),
+        })
+        .unwrap();
+    let capture = |acceptance: &mut Acceptance, git: &str, rev: &str| {
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[workspace.dependencies]\nsdk = {{ git = '{git}', rev = '{rev}' }}"),
+        )
+        .unwrap();
+        acceptance.request(Request::CaptureSource { root: root.clone() })
+    };
+    assert_eq!(
+        capture(&mut acceptance, "https://example.invalid/sdk", "main")
+            .unwrap_err()
+            .to_string(),
+        "Cargo Git dependencies require full immutable revisions"
+    );
+    assert_eq!(
+        capture(
+            &mut acceptance,
+            "https://token@example.invalid/sdk",
+            &"a".repeat(40)
+        )
+        .unwrap_err()
+        .to_string(),
+        "Select a canonical HTTPS Git URL without credentials, query or fragment"
+    );
+    assert_eq!(
+        capture(
+            &mut acceptance,
+            "https://example.invalid/sdk",
+            &"a".repeat(40)
+        )
+        .unwrap(),
+        json!({ "needs_metadata": true })
+    );
+    for request in [Request::CaptureFixtures {}, Request::Finish {}] {
+        assert_eq!(
+            acceptance.request(request).unwrap_err().to_string(),
+            "Verify the Windows Rust Git sources first"
+        );
+    }
 }

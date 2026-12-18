@@ -19,9 +19,9 @@ struct CheckoutRequest {
 }
 
 #[derive(Deserialize)]
-struct Pin {
-    git: String,
-    rev: String,
+pub(super) struct Pin {
+    pub(super) git: String,
+    pub(super) rev: String,
 }
 
 #[derive(Deserialize)]
@@ -43,13 +43,27 @@ struct Package {
 pub fn resolve_git_checkouts(root: &Path, input: &[u8]) -> Result<BTreeMap<String, PathBuf>> {
     let request: CheckoutRequest =
         serde_json::from_slice(input).map_err(|_| "Invalid Cargo Git checkout request")?;
+    resolve_pinned_checkouts(
+        root,
+        &request.metadata,
+        &request.dependencies,
+        Path::new("git"),
+    )
+}
+
+pub(super) fn resolve_pinned_checkouts(
+    root: &Path,
+    metadata: &str,
+    pins: &BTreeMap<String, Pin>,
+    git: &Path,
+) -> Result<BTreeMap<String, PathBuf>> {
     let metadata: Metadata =
-        serde_json::from_str(&request.metadata).map_err(|_| "Invalid Cargo metadata")?;
+        serde_json::from_str(metadata).map_err(|_| "Invalid Cargo metadata")?;
     graph::require_workspace(root, &metadata.workspace_root)?;
     let lock = Lock::parse(&read_workspace_lock(root)?)?;
     let index = lock.index();
     let mut checkouts = BTreeMap::<String, PathBuf>::new();
-    for (name, pin) in request.dependencies {
+    for (name, pin) in pins {
         if !git_checkout::is_commit_id(&pin.rev) {
             return Err("Cargo Git dependencies require full immutable revisions".into());
         }
@@ -57,7 +71,7 @@ pub fn resolve_git_checkouts(root: &Path, input: &[u8]) -> Result<BTreeMap<Strin
         let mut matching = metadata
             .packages
             .iter()
-            .filter(|package| package.name == name);
+            .filter(|package| &package.name == name);
         let package = match (matching.next(), matching.next()) {
             (Some(package), None) if package.source.as_deref() == Some(&expected) => package,
             _ => {
@@ -67,7 +81,7 @@ pub fn resolve_git_checkouts(root: &Path, input: &[u8]) -> Result<BTreeMap<Strin
             }
         };
         index
-            .package((&name, &package.version, Some(&expected)))
+            .package((name, &package.version, Some(&expected)))
             .map_err(|_| "Selected dependency has no exact Cargo.lock identity")?;
         let manifest = &package.manifest_path;
         if !manifest.is_absolute()
@@ -81,16 +95,17 @@ pub fn resolve_git_checkouts(root: &Path, input: &[u8]) -> Result<BTreeMap<Strin
         let crate_dir = manifest
             .parent()
             .ok_or("Cargo Git dependency requires a crate directory")?;
-        let checkout = git_checkout::checkout_root(crate_dir, &pin.rev).map_err(|error| {
-            format!("Cargo checkout for {name} differs from its pinned revision: {error}")
-        })?;
+        let checkout =
+            git_checkout::checkout_root_with_git(crate_dir, &pin.rev, git).map_err(|error| {
+                format!("Cargo checkout for {name} differs from its pinned revision: {error}")
+            })?;
         if let Some(previous) = checkouts.get(&pin.git) {
             // On Windows the same checkout can be spelled differently across manifests.
             if previous != &checkout && previous.canonicalize()? != checkout.canonicalize()? {
                 return Err("Each Cargo Git repository requires one resolved checkout".into());
             }
         } else {
-            checkouts.insert(pin.git, checkout);
+            checkouts.insert(pin.git.clone(), checkout);
         }
     }
     Ok(checkouts)

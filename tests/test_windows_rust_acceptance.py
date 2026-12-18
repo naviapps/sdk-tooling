@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -343,12 +344,34 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
             + 'detached_source = true\ngit_dependencies = ["sdk", "sdk-windows"]\n',
             encoding="utf-8",
         )
-        revision = "1" * 40
-        pin = {"git": "https://example.invalid/sdk", "rev": revision}
+        dependencies = ("sdk", "sdk-windows")
+        checkout = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        unrelated = checkout / "unrelated"
+        unrelated.mkdir()
+        for root in (checkout, unrelated):
+            fixture_git(root, "init", "--object-format=sha1")
+            for package in dependencies:
+                manifest_path = root / package / "Cargo.toml"
+                manifest_path.parent.mkdir()
+                manifest_path.write_text(f'[package]\nname = "{package}"\n', encoding="utf-8")
+            fixture_git(root, "add", "--all")
+            fixture_git(root, "commit", "-m", f"Dependency {root.name}")
+        revision = fixture_git(checkout, "rev-parse", "HEAD")
+        url = "https://example.invalid/sdk"
+        source_id = f"git+{url}?rev={revision}#{revision}"
         (self.root / "Cargo.toml").write_text(
             "[workspace.dependencies]\n"
-            f'sdk = {{ git = "{pin["git"]}", rev = "{revision}" }}\n'
-            f'sdk-windows = {{ git = "{pin["git"]}", rev = "{revision}" }}\n',
+            + "".join(
+                f'{name} = {{ git = "{url}", rev = "{revision}" }}\n' for name in dependencies
+            ),
+            encoding="utf-8",
+        )
+        (self.root / "Cargo.lock").write_text(
+            "version = 4\n"
+            + "".join(
+                f'[[package]]\nname = "{name}"\nversion = "1.0.0"\nsource = "{source_id}"\n'
+                for name in dependencies
+            ),
             encoding="utf-8",
         )
         (self.root / ".gitignore").write_text("/local-only\n", encoding="utf-8")
@@ -361,12 +384,23 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         environment = {
             "GITHUB_SHA": commit,
             "GIT_CONFIG_GLOBAL": str(evidence / "gitconfig"),
+            "GIT_DIR": str(evidence / "unrelated"),
+            "GH_TOKEN": "test-token",
             "VM_RUNNER_ARTIFACTS_DIR": str(evidence),
         }
+        git = Path(shutil.which("git")).resolve(strict=True)
         real_run = subprocess.run
+        real_check_output = subprocess.check_output
         fixture_bytes = {name: X64_PE + name.encode() for name in (CONTROLLER, CHILD)}
 
-        for failure in (None, "pin mismatch", "changed source"):
+        failures = {
+            "invalid metadata": "Invalid Cargo metadata",
+            "wrong workspace": "Cargo resolved a different workspace root",
+            "pin mismatch": "Cargo metadata must select one immutable sdk dependency",
+            "lock mismatch": "no exact Cargo.lock identity",
+            "wrong checkout": "Cargo checkout for sdk differs",
+        }
+        for failure in (None, *failures, "changed source"):
             with self.subTest(failure=failure):
                 actions = []
                 tree = None
@@ -405,28 +439,67 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                         report.mkdir()
                         (report / "result.json").write_bytes(REPORT)
 
-                def verify_pins(root, pins, *, target, environment, inspect):
-                    actions.append("git pins")
-                    self.assertEqual(root, tree)
-                    self.assertEqual(pins, {"sdk": pin, "sdk-windows": pin})
-                    self.assertEqual(target, TARGET)
-                    self.assertEqual(environment["RUSTUP_AUTO_INSTALL"], "0")
-                    self.assertTrue(callable(inspect))
-                    if failure == "pin mismatch":
-                        raise ValueError(failure)
+                def metadata(command, *, cwd, env, **options):
+                    if command[0] == "git":
+                        return real_check_output(command, cwd=cwd, env=env, **options)
+                    actions.append("metadata")
+                    self.assertEqual(cwd, tree)
+                    self.assertEqual(
+                        command,
+                        [
+                            "cargo",
+                            "metadata",
+                            "--locked",
+                            "--offline",
+                            "--format-version",
+                            "1",
+                            "--filter-platform",
+                            TARGET,
+                        ],
+                    )
+                    self.assertEqual(env["PATH"], "selected MSVC environment")
+                    self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+                    self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+                    self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
+                    self.assertNotIn("GIT_DIR", env)
+                    self.assertNotIn("GH_TOKEN", env)
+                    self.assertEqual(options, {"stderr": subprocess.PIPE, "timeout": 120})
+                    if failure == "invalid metadata":
+                        return b"not JSON"
+                    sources = unrelated if failure == "wrong checkout" else checkout
+                    return json.dumps(
+                        {
+                            "workspace_root": str(
+                                evidence if failure == "wrong workspace" else cwd
+                            ),
+                            "packages": [
+                                {
+                                    "name": name,
+                                    "version": "2.0.0" if failure == "lock mismatch" else "1.0.0",
+                                    "source": source_id.replace("?rev=", "?branch=")
+                                    if failure == "pin mismatch"
+                                    else source_id,
+                                    "manifest_path": str(sources / name / "Cargo.toml"),
+                                }
+                                for name in dependencies
+                            ],
+                        }
+                    ).encode()
 
                 previous_receipts = set(evidence.rglob("fixture-windows.json"))
                 with (
                     patch.object(driver.subprocess, "run", side_effect=run),
                     patch.object(driver.platform, "platform", return_value="Windows-fixture"),
-                    patch.object(driver, "locked_git_checkouts", side_effect=verify_pins),
+                    patch.object(driver.subprocess, "check_output", side_effect=metadata),
+                    patch.object(driver, "first_developer_file", return_value=git) as find_git,
+                    patch.object(driver.subprocess, "Popen", wraps=subprocess.Popen) as spawn,
                     patch.dict(
                         os.environ, {"GIT_DIR": "/elsewhere", "Git_Work_Tree": "/elsewhere"}
                     ),
                 ):
-                    expected = ["fetch", "git pins"]
-                    if failure == "pin mismatch":
-                        with self.assertRaisesRegex(ValueError, failure):
+                    expected = ["fetch", "metadata"]
+                    if failure in failures:
+                        with self.assertRaisesRegex(ValueError, failures[failure]):
                             driver.accept_manifest(self.root, environment, desktop=True)
                     else:
                         expected.extend(("clippy", "test", "build"))
@@ -450,6 +523,15 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                                 },
                             )
                             expected.append("desktop")
+                find_git.assert_called_once_with("selected MSVC environment", "git.exe")
+                self.assertEqual(
+                    [
+                        args[0][1]
+                        for args, _ in spawn.call_args_list
+                        if Path(args[0][0]).stem == "sdk-cargo-registry"
+                    ],
+                    ["windows-rust"],
+                )
                 self.assertEqual(actions, expected)
                 self.assertFalse(tree.parent.exists())
                 if failure:
@@ -802,6 +884,7 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                 self.assertEqual(
                     evidence["fixtureExecutables"], {SINGLE: hashlib.sha256(X64_PE).hexdigest()}
                 )
+                self.assertNotIn("gitSources", evidence)
                 self.assertIs(evidence["packagedDesktop"], packaged)
 
     def test_single_fixture_rejects_a_staged_non_x64_pe_before_execution(self):

@@ -10,6 +10,41 @@ pub fn require_remote_source(source: &str) -> Result<()> {
     }
 }
 
+/// Apply the same literal HTTPS URL rules as the consumer's source_url check.
+pub(super) fn require_canonical_git_url(url: &str) -> Result<()> {
+    let invalid = "Select a canonical HTTPS Git URL without credentials, query or fragment";
+    let (authority, path) = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or(invalid)?;
+    let (host, port) = authority
+        .split_once(':')
+        .map_or((authority, None), |(host, port)| (host, Some(port)));
+    if host.len() > 253
+        || !host.split('.').all(canonical_dns_label)
+        || !port.is_none_or(|port| !port.starts_with('0') && port != "443" && valid_port(port))
+        || !path.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.eq_ignore_ascii_case(".git")
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte))
+        })
+    {
+        return Err(invalid.into());
+    }
+    Ok(())
+}
+
+fn canonical_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    bytes.len() <= 63
+        && bytes.first().is_some_and(alphanumeric)
+        && bytes.last().is_some_and(alphanumeric)
+        && bytes.iter().all(|byte| alphanumeric(byte) || *byte == b'-')
+}
+
 fn is_remote_source(source: &str) -> bool {
     let Some((kind, url)) = source.split_once('+') else {
         return false;
@@ -62,4 +97,36 @@ fn host_without_credentials(authority: &str) -> bool {
 
 fn valid_port(port: &str) -> bool {
     port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_canonical_git_url;
+
+    #[test]
+    fn requires_literal_https_source_urls() {
+        for url in [
+            "https://git.example.invalid/Owner/project.git",
+            "https://git-lab.example.invalid:8443/Owner/foo_bar~2.git",
+        ] {
+            assert!(require_canonical_git_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "ssh://git.example.invalid/a",
+            "https://Git.example.invalid/a",
+            "https://git..example.invalid/a",
+            "https://git-.example.invalid/a",
+            "https://git.example.invalid:443/a",
+            "https://git.example.invalid:08443/a",
+            "https://git.example.invalid:65536/a",
+            "https://git.example.invalid/a//b",
+            "https://git.example.invalid/a/../b",
+            "https://git.example.invalid/a/.GiT",
+            "https://git.example.invalid/a%2Fb",
+            "https://git.example.invalid/a?rev=main",
+            "https://git.example.invalid/a#main",
+        ] {
+            assert!(require_canonical_git_url(url).is_err(), "{url}");
+        }
+    }
 }

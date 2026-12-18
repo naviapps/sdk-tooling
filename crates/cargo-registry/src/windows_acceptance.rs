@@ -1,9 +1,14 @@
 //! Plan the SDK's declared Windows Rust verification and admit its evidence.
 
 use crate::{
-    Result, check_relative_path, git_checkout, is_link, sha256_hex, workspace::input_file,
+    Result, check_relative_path, git_checkout,
+    git_consumer::{Pin, resolve_pinned_checkouts},
+    is_link,
+    remote::require_canonical_git_url,
+    sha256_hex,
+    workspace::input_file,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
@@ -30,6 +35,10 @@ enum Request {
     },
     CaptureSource {
         root: PathBuf,
+    },
+    VerifyGitSources {
+        metadata: String,
+        git: PathBuf,
     },
     CaptureFixtures {},
     NextFixture {
@@ -122,12 +131,6 @@ struct Probe {
     arguments: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Pin {
-    git: String,
-    rev: String,
-}
-
 #[derive(Deserialize)]
 struct WorkspaceManifest {
     workspace: Workspace,
@@ -151,6 +154,7 @@ struct Acceptance {
 struct SourceInputs {
     root: PathBuf,
     hashes: BTreeMap<String, String>,
+    pending_git_pins: BTreeMap<String, Pin>,
 }
 
 #[doc(hidden)]
@@ -217,6 +221,7 @@ impl Acceptance {
                 Ok(response)
             }
             Request::CaptureSource { root } => self.capture_source(root),
+            Request::VerifyGitSources { metadata, git } => self.verify_git_sources(&metadata, &git),
             Request::CaptureFixtures {} => self.capture_fixtures(),
             Request::NextFixture { output } => self.next_fixture(output.as_deref()),
             Request::Finish {} => self.finish(),
@@ -240,16 +245,52 @@ impl Acceptance {
             }
         }
         let hashes = source_hashes(&root, plan)?;
-        let pins = git_pins(&root, &plan.git_dependencies)?;
-        self.source = Some(SourceInputs { root, hashes });
-        Ok(serde_json::to_value(pins)?)
+        let pending_git_pins = git_pins(&root, &plan.git_dependencies)?;
+        let needs_metadata = !pending_git_pins.is_empty();
+        self.source = Some(SourceInputs {
+            root,
+            hashes,
+            pending_git_pins,
+        });
+        Ok(json!({ "needs_metadata": needs_metadata }))
     }
 
-    fn verify_inputs(&self, plan: &Plan) -> Result<&BTreeMap<String, String>> {
+    fn verify_git_sources(&mut self, metadata: &str, git: &Path) -> Result<Value> {
+        let source = self
+            .source
+            .as_mut()
+            .ok_or("Capture the Windows Rust source inputs first")?;
+        if source.pending_git_pins.is_empty() || !git.is_absolute() {
+            return Err(
+                "Expected pending Windows Rust Git sources and an absolute Git executable".into(),
+            );
+        }
+        resolve_pinned_checkouts(
+            &source.root.canonicalize()?,
+            metadata,
+            &source.pending_git_pins,
+            git,
+        )?;
+        let revisions = std::mem::take(&mut source.pending_git_pins)
+            .into_iter()
+            .map(|(name, pin)| (name, pin.rev))
+            .collect::<BTreeMap<_, _>>();
+        Ok(json!(revisions))
+    }
+
+    fn verified_source(&self) -> Result<&SourceInputs> {
         let source = self
             .source
             .as_ref()
             .ok_or("Capture the Windows Rust source inputs first")?;
+        if !source.pending_git_pins.is_empty() {
+            return Err("Verify the Windows Rust Git sources first".into());
+        }
+        Ok(source)
+    }
+
+    fn verify_inputs(&self, plan: &Plan) -> Result<&BTreeMap<String, String>> {
+        let source = self.verified_source()?;
         if source_hashes(&source.root, plan)? != source.hashes {
             return Err(SOURCE_CHANGED.into());
         }
@@ -258,6 +299,7 @@ impl Acceptance {
 
     fn capture_fixtures(&mut self) -> Result<Value> {
         let admitted = self.admitted()?;
+        self.verified_source()?;
         let plan = &admitted.plan;
         let workspace = &admitted.workspace;
         let names = match &plan.fixtures {
@@ -616,6 +658,7 @@ fn git_pins(root: &Path, packages: &[String]) -> Result<BTreeMap<String, Pin>> {
             if !git_checkout::is_commit_id(&pin.rev) {
                 return Err("Cargo Git dependencies require full immutable revisions".into());
             }
+            require_canonical_git_url(&pin.git)?;
             Ok((name.clone(), pin))
         })
         .collect()

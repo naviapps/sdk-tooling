@@ -811,8 +811,9 @@ Set `detached_source = true` to build from a shallow checkout of the exact clean
 local SDK revision, then stage the checked executables in a clean directory. The
 gate rechecks both checkouts before publishing. `git_dependencies` lists
 packages declared in Cargo's `workspace.dependencies`. After the locked fetch,
-the gate verifies their resolved x64 checkouts against the manifest and lockfile
-and records the verified revisions under `gitSources`.
+the same helper uses locked offline x64 Cargo metadata to verify the resolved
+checkouts against the manifest and lockfile. The receipt records the verified
+revisions under `gitSources`.
 
 Set `input_packages` to record the workspace lockfile, manifest and toolchain
 file, plus files under the selected input directories, excluding Cargo `target`

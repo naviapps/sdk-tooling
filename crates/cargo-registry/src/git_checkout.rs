@@ -23,14 +23,24 @@ pub(super) fn is_commit_id(revision: &str) -> bool {
 }
 
 pub(super) fn checkout_root(crate_dir: &Path, revision: &str) -> Result<PathBuf> {
+    checkout_root_with_git(crate_dir, revision, Path::new("git"))
+}
+
+pub(super) fn checkout_root_with_git(
+    crate_dir: &Path,
+    revision: &str,
+    git: &Path,
+) -> Result<PathBuf> {
     if !is_commit_id(revision) {
         return Err("Git dependency requires a full immutable commit SHA".into());
     }
     let mismatch = "Git dependency differs from its locked revision";
-    let output = inspect(
+    let output = inspect_with_input(
         crate_dir,
         "Git checkout identity",
         &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"],
+        None,
+        git,
     )?;
     let (location, head) = std::str::from_utf8(&output)
         .map_err(|_| mismatch)?
@@ -144,11 +154,12 @@ pub(super) fn cat_notice_blobs(root: &Path, input: Vec<u8>) -> Result<Vec<u8>> {
         "Git inherited notice bytes",
         &["cat-file", "--batch"],
         Some(input),
+        Path::new("git"),
     )
 }
 
 fn inspect(root: &Path, operation: &str, arguments: &[&str]) -> Result<Vec<u8>> {
-    inspect_with_input(root, operation, arguments, None)
+    inspect_with_input(root, operation, arguments, None, Path::new("git"))
 }
 
 fn inspect_with_input(
@@ -156,11 +167,12 @@ fn inspect_with_input(
     operation: &str,
     arguments: &[&str],
     input: Option<Vec<u8>>,
+    git: &Path,
 ) -> Result<Vec<u8>> {
     let failed =
         |reason| format!("Offline Cargo dependency inspection failed ({operation}): {reason}");
     let communication = "could not start or communicate with the subprocess";
-    let mut command = Command::new("git");
+    let mut command = Command::new(git);
     command
         .current_dir(root)
         .arg("-c")

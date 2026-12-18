@@ -115,37 +115,33 @@ def workspace_git_pins(root, names):
     return pins
 
 
+def locked_git_metadata(root, target, environment):
+    """Read locked metadata without inheriting credentials or Git checkout overrides."""
+    env = dict(_offline_environment(repository_environment(environment)), RUSTUP_AUTO_INSTALL="0")
+    return locked_metadata_output(root, target, env).decode("utf-8")
+
+
 def locked_git_checkouts(
-    root, dependencies, *, target="host-tuple", environment=None, target_dir=None, inspect=None
+    root, dependencies, *, target="host-tuple", environment=None, target_dir=None
 ):
     """Locate exact Git packages using the producer's locked offline Cargo metadata."""
     if not dependencies:
         return {}
     root = Path(root).resolve(strict=True)
-    env = repository_environment(environment)
-    metadata_env = dict(_offline_environment(env), RUSTUP_AUTO_INSTALL="0")
     pins = {
         name: {"git": source_url(pin["git"]), "rev": pin["rev"]}
         for name, pin in dependencies.items()
     }
-    metadata = locked_metadata_output(root, target, metadata_env).decode("utf-8")
+    metadata = locked_git_metadata(root, target, environment)
     request = json.dumps({"metadata": metadata, "dependencies": pins}).encode()
-    inspection_env = _notice_environment(env, offline=True)
-    if inspect is None:
-        result = run_git_inspection(
-            root,
-            ["resolve-git-checkouts"],
-            env=inspection_env,
-            target=target
-            if os.name == "nt" and target.endswith("-pc-windows-msvc")
-            else "host-tuple",
-            target_dir=target_dir,
-            input_bytes=request,
-        )
-    else:
-        result = inspect(
-            "resolve-git-checkouts", root=root, env=inspection_env, input_bytes=request
-        )
+    result = run_git_inspection(
+        root,
+        ["resolve-git-checkouts"],
+        env=_notice_environment(repository_environment(environment), offline=True),
+        target=target if os.name == "nt" and target.endswith("-pc-windows-msvc") else "host-tuple",
+        target_dir=target_dir,
+        input_bytes=request,
+    )
     return {url: Path(path) for url, path in json.loads(result).items()}
 
 

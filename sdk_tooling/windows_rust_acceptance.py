@@ -8,17 +8,17 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from subprocess import run as run_inspector
 from tempfile import mkdtemp
 
 from . import artifacts, cargo_tools, vm_environment, windows
 from .adapters import support_inputs, tooling_command
-from .cargo import _notice_environment, locked_git_checkouts
+from .cargo import _notice_environment, locked_git_metadata
 from .cargo_build import rustflags
 from .distribution import ordinary_file
 from .git_context import detached_checkout, verify_checkout_revision
 from .manifest import MANIFEST
 from .windows_acceptance import RID, TARGET, acceptance_source, x64_environment
+from .windows_msvc import first_developer_file
 from .workspaces import temporary_workspace
 
 
@@ -158,22 +158,6 @@ class _NativeAcceptance:
         artifacts.stage_file(binary, self._executable)
         shutil.copymode(binary, self._executable)
 
-    def invoke(self, operation, *, root, env, input_bytes):
-        result = run_inspector(
-            [self._executable, operation],
-            cwd=root,
-            env=env,
-            input=input_bytes,
-            capture_output=True,
-        )
-        if result.returncode:
-            message = result.stderr.decode("utf-8", errors="replace").strip()
-            prefix = "Registry notices: "
-            if not message.startswith(prefix):
-                raise RuntimeError("Windows Rust source or artifact inspection failed")
-            raise ValueError(message.removeprefix(prefix))
-        return result.stdout
-
     @contextmanager
     def session(self):
         with subprocess.Popen(
@@ -274,13 +258,14 @@ def _accept_plan(root, environment, workspace, native, plan):
             verify_checkout_revision(source, acceptance.commit)
 
     fields = {}
-    pins = native.request("capture-source", root=source)
+    source_inputs = native.request("capture-source", root=source)
     acceptance.fetch(cwd=source)
-    if pins:
-        locked_git_checkouts(
-            source, pins, target=TARGET, environment=acceptance.env, inspect=native.invoke
-        )
-        fields["gitSources"] = {package: pin["rev"] for package, pin in pins.items()}
+    if source_inputs["needs_metadata"]:
+        git = first_developer_file(acceptance.env["PATH"], "git.exe")
+        if git is None:
+            raise ValueError("The selected MSVC developer environment must provide Git")
+        metadata = locked_git_metadata(source, TARGET, acceptance.env)
+        fields["gitSources"] = native.request("verify-git-sources", metadata=metadata, git=git)
     acceptance.check(*plan["check"], cwd=source)
     consumer_files = None
     consumer_directory = workspace / "rust-consumer"
