@@ -26,6 +26,7 @@ from sdk_tooling.cargo import (
 from sdk_tooling.ffi import FfiProduct
 from sdk_tooling.rust_tools import select_build_rustc
 from tests.filesystem_fixtures import symlink_or_skip
+from tests.git_fixtures import fixture_git
 
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-pc-windows-msvc")
@@ -116,10 +117,12 @@ class CargoTests(unittest.TestCase):
         (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n')
         self.cache = self.base / "cargo/registry"
         self.env = {
-            "PATH": "/fake/bin",
+            "PATH": os.environ["PATH"],
             "CARGO_HOME": str(self.cache.parent),
             "GH_TOKEN": "management-secret",
         }
+        if os.name == "nt":
+            self.env["SystemRoot"] = os.environ["SystemRoot"]
         self.descriptors = {}
         self.locked = []
         self.registry_records = {}
@@ -137,8 +140,6 @@ class CargoTests(unittest.TestCase):
             ]
         self.sysroot = self.base / "installed compiler"
         self.sysroot.mkdir()
-        self.git_root = None
-        self.git_dirty = b""
         self.calls = []
         self.command_patch = patch.object(subprocess, "check_output", side_effect=self.command)
         self.command_patch.start()
@@ -219,19 +220,30 @@ class CargoTests(unittest.TestCase):
         self.assertTrue(capture_output)
         self.assertNotIn("GH_TOKEN", env)
         return subprocess.run(
-            [self.registry_helper, *arguments], cwd=root, input=input, capture_output=True
+            [self.registry_helper, *arguments], cwd=root, env=env, input=input, capture_output=True
         )
 
     def add_git(self, *, root_crate=False):
+        return self.commit_git_source(self.create_git_source(root_crate=root_crate))
+
+    def create_git_source(self, *, root_crate=False):
         self.git_root = self.base / "private checkout"
         crate = self.git_root if root_crate else self.git_root / "crates/private"
         (crate / "src").mkdir(parents=True)
+        fixture_git(self.git_root, "init", "--quiet", "--object-format=sha1")
+        fixture_git(self.git_root, "config", "core.autocrlf", "false")
+        fixture_git(self.git_root, "config", "core.symlinks", "true")
         if not root_crate:
             (self.git_root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/private"]\n')
         (crate / "Cargo.toml").write_text('[package]\nname = "private-dep"\nversion = "0.3.0"\n')
         (crate / "src/lib.rs").write_text("pub fn private_source() {}\n")
         (crate / "build.rs").write_text("fn main() {}\n")
-        self.git_sha = "a" * 40
+        return crate
+
+    def commit_git_source(self, crate):
+        fixture_git(self.git_root, "add", "--all")
+        fixture_git(self.git_root, "commit", "--quiet", "-m", "Fixture")
+        self.git_sha = fixture_git(self.git_root, "rev-parse", "HEAD")
         source = (
             "git+https://github.com/naviapps/LicenseKit.git?rev="
             + self.git_sha
@@ -250,24 +262,7 @@ class CargoTests(unittest.TestCase):
         self.locked.append({"name": "private-dep", "version": "0.3.0", "source": source})
         for target in TARGETS:
             self.edges[target][self.ffi["id"]].append((package["id"], None))
-        self.refresh_git_tree()
         return package
-
-    def refresh_git_tree(self):
-        entries = []
-        for path in sorted(self.git_root.rglob("*")):
-            if path.is_symlink() or path.is_file():
-                data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()
-                mode = b"120000" if path.is_symlink() else b"100644"
-                blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
-                entries.append(
-                    mode
-                    + b" blob "
-                    + blob.encode()
-                    + b"\t"
-                    + path.relative_to(self.git_root).as_posix().encode()
-                )
-        self.git_tree = b"\0".join(entries) + b"\0"
 
     def command(self, arguments, **options):
         self.calls.append((arguments, options))
@@ -298,20 +293,15 @@ class CargoTests(unittest.TestCase):
                     "resolve": {"nodes": nodes},
                 }
             ).encode()
-        if arguments[0] == "git":
-            inspection = list(registry_sources._GIT_INSPECTION_OPTIONS)
-            if arguments[1 : 1 + len(inspection)] == inspection:
-                arguments = ["git", *arguments[1 + len(inspection) :]]
-            if arguments[1:4] == ["rev-parse", "--show-toplevel", "--verify"] and arguments[-1] in (
-                "HEAD",
-                "HEAD^{commit}",
-            ):
-                return f"{self.git_root}\n{self.git_sha}\n".encode()
-            if arguments[1] == "status":
-                return self.git_dirty
-            if arguments[1:3] == ["--literal-pathspecs", "ls-tree"]:
-                self.assertEqual(arguments[3:6], ["-rz", "--full-tree", self.git_sha])
-                return self.git_tree
+        if arguments == [
+            "git",
+            *registry_sources._GIT_INSPECTION_OPTIONS,
+            "rev-parse",
+            "--show-toplevel",
+            "--verify",
+            "HEAD^{commit}",
+        ]:
+            return subprocess.run(arguments, stdout=subprocess.PIPE, check=True, **options).stdout
         self.fail("Unexpected native command in fixture: " + repr(arguments))
 
     def write_lock(self):
@@ -716,33 +706,37 @@ class CargoTests(unittest.TestCase):
             }
         }
         self.write_lock()
-        self.git_sha = "b" * 40
-        with (
-            patch.object(subprocess, "check_output", side_effect=self.command),
-            self.assertRaisesRegex(ValueError, "checkout for private-dep differs"),
-        ):
+        fixture_git(self.git_root, "commit", "--quiet", "--allow-empty", "-m", "Another revision")
+        with self.assertRaisesRegex(ValueError, "checkout for private-dep differs"):
             cargo_module.locked_git_checkouts(
                 self.root, checkout, target=TARGETS[0], environment=self.env
             )
 
     def test_locked_git_checkout_resolves_nested_manifest_within_reported_root(self):
-        self.add_git()
+        package = self.add_git()
         url = "https://github.com/naviapps/LicenseKit.git"
         checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
         self.write_lock()
-        self.git_dirty = b" M crates/private/src/lib.rs\0"
-        with patch.object(subprocess, "check_output", side_effect=self.command):
-            self.assertEqual(
-                cargo_module.locked_git_checkouts(
-                    self.root, checkout, target=TARGETS[0], environment=self.env
-                ),
-                {url: self.git_root},
+        (Path(package["manifest_path"]).parent / "src/lib.rs").write_text("dirty but discoverable")
+        self.assertEqual(
+            cargo_module.locked_git_checkouts(
+                self.root, checkout, target=TARGETS[0], environment=self.env
+            ),
+            {url: self.git_root},
+        )
+
+        def report_unrelated_root(arguments, **options):
+            if arguments[0] == "git":
+                return f"{self.root}\n{self.git_sha}\n".encode()
+            return self.command(arguments, **options)
+
+        with (
+            patch.object(subprocess, "check_output", side_effect=report_unrelated_root),
+            self.assertRaisesRegex(ValueError, "manifest is outside its checkout"),
+        ):
+            cargo_module.locked_git_checkouts(
+                self.root, checkout, target=TARGETS[0], environment=self.env
             )
-            self.git_root = self.root  # The reported checkout does not contain the cached crate.
-            with self.assertRaisesRegex(ValueError, "manifest is outside its checkout"):
-                cargo_module.locked_git_checkouts(
-                    self.root, checkout, target=TARGETS[0], environment=self.env
-                )
 
     def test_git_requires_exact_lock_identity_clean_head_and_source_bytes(self):
         self.add_git()
@@ -752,15 +746,30 @@ class CargoTests(unittest.TestCase):
         self.assertIn("Cargo.toml", private["inputs"])
         self.assertIn("crates/private/build.rs", private["inputs"])
         self.assertNotIn(str(self.base), json.dumps(private))
-        self.git_dirty = b" M crates/private/src/lib.rs\0"
+        (self.git_root / "crates/private/src/lib.rs").write_text("changed source")
         with self.assertRaisesRegex(RuntimeError, "must be clean"):
             dependencies.provenance()
 
     def test_git_unreported_dirty_bytes_are_compared_to_commit_objects(self):
         self.add_git()
         dependencies = self.dependencies()
-        (self.git_root / "crates/private/src/lib.rs").write_text("edited but status omitted it")
+        relative = "crates/private/src/lib.rs"
+        fixture_git(self.git_root, "update-index", "--assume-unchanged", relative)
+        (self.git_root / relative).write_text("edited but status omitted it")
+        self.assertEqual(fixture_git(self.git_root, "status", "--porcelain=v1"), "")
         with self.assertRaisesRegex(RuntimeError, "bytes differ"):
+            dependencies.provenance()
+
+    def test_git_staged_change_is_dirty_when_worktree_bytes_match_the_commit(self):
+        self.add_git()
+        dependencies = self.dependencies()
+        relative = "crates/private/src/lib.rs"
+        path = self.git_root / relative
+        original = path.read_bytes()
+        path.write_bytes(b"staged change\n")
+        fixture_git(self.git_root, "add", "--", relative)
+        path.write_bytes(original)
+        with self.assertRaisesRegex(RuntimeError, "must be clean"):
             dependencies.provenance()
 
     def assert_git_cargo_marker_preserves_source_inventory(self, *, root_crate):
@@ -768,22 +777,7 @@ class CargoTests(unittest.TestCase):
         dependencies = self.dependencies()
         before = dependencies.provenance()
         (self.git_root / ".cargo-ok").write_bytes(b"ok")
-        self.git_dirty = b"?? .cargo-ok\0"
         self.assertEqual(dependencies.provenance(), before)
-        self.assertTrue(
-            any(
-                arguments
-                == [
-                    "git",
-                    *registry_sources._GIT_INSPECTION_OPTIONS,
-                    "status",
-                    "--porcelain=v1",
-                    "--untracked-files=all",
-                    "-z",
-                ]
-                for arguments, _ in self.calls
-            )
-        )
 
     def test_git_subcrate_accepts_only_cargo_root_marker_without_new_source_inputs(self):
         self.assert_git_cargo_marker_preserves_source_inventory(root_crate=False)
@@ -791,31 +785,90 @@ class CargoTests(unittest.TestCase):
     def test_git_root_crate_accepts_only_cargo_root_marker_without_new_source_inputs(self):
         self.assert_git_cargo_marker_preserves_source_inventory(root_crate=True)
 
-    def test_git_other_untracked_or_modified_paths_are_not_cargo_markers(self):
+    def test_git_other_untracked_paths_are_not_cargo_markers(self):
         self.add_git()
         dependencies = self.dependencies()
-        for report in (
-            b"?? other-untracked\0",
-            b"?? .cargo-ok\0?? other-untracked\0",
-            b"?? crates/private/.cargo-ok\0",
-            b" M .cargo-ok\0",
+        for paths in (
+            ("other-untracked",),
+            (".cargo-ok", "other-untracked"),
+            ("crates/private/.cargo-ok",),
         ):
-            with self.subTest(report=report):
-                self.git_dirty = report
-                with self.assertRaisesRegex(RuntimeError, "must be clean"):
-                    dependencies.provenance()
+            with self.subTest(paths=paths):
+                for path in paths:
+                    (self.git_root / path).write_bytes(b"ok")
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "must be clean"):
+                        dependencies.provenance()
+                finally:
+                    for path in paths:
+                        (self.git_root / path).unlink()
+
+    def test_git_modified_tracked_cargo_root_marker_is_rejected(self):
+        crate = self.create_git_source()
+        marker = self.git_root / ".cargo-ok"
+        marker.write_bytes(b"committed")
+        self.commit_git_source(crate)
+        dependencies = self.dependencies()
+        marker.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "must be clean"):
+            dependencies.provenance()
 
     def test_git_cargo_root_marker_does_not_hide_dirty_source(self):
         self.add_git()
         dependencies = self.dependencies()
         (self.git_root / ".cargo-ok").write_bytes(b"ok")
         (self.git_root / "crates/private/src/lib.rs").write_bytes(b"changed source\n")
-        self.git_dirty = b"?? .cargo-ok\0 M crates/private/src/lib.rs\0"
         with self.assertRaisesRegex(RuntimeError, "must be clean"):
             dependencies.provenance()
 
-    def test_git_dependency_ignores_tracked_framework_symlinks_and_unrelated_sdk_files(self):
-        self.add_git()
+    def test_git_dependency_only_verifies_selected_crate_and_ancestor_manifests(self):
+        crate = self.create_git_source()
+        relative = "crates/unrelated/src/lib.rs"
+        unrelated = self.git_root / relative
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_text("// independent SDK crate\n")
+        self.commit_git_source(crate)
+        dependencies = self.dependencies()
+        result = dependencies.provenance()
+        private = next(p for p in result["packages"] if p["name"] == "private-dep")
+        self.assertEqual(
+            private["inputs"],
+            {
+                path: sha((self.git_root / path).read_bytes())
+                for path in (
+                    "Cargo.toml",
+                    "crates/private/Cargo.toml",
+                    "crates/private/build.rs",
+                    "crates/private/src/lib.rs",
+                )
+            },
+        )
+        fixture_git(self.git_root, "update-index", "--assume-unchanged", relative)
+        unrelated.write_text("// unselected bytes differing from their commit\n")
+        self.assertEqual(dependencies.provenance(), result)
+
+    def test_git_dependency_verifies_a_shared_build_script(self):
+        crate = self.create_git_source()
+        manifest = crate / "Cargo.toml"
+        manifest.write_text(manifest.read_text() + 'build = "../../shared.rs"\n')
+        path = self.git_root / "shared.rs"
+        path.write_text("fn main() {}\n")
+        self.commit_git_source(crate)
+        dependencies = self.dependencies()
+        private = next(
+            package
+            for package in dependencies.provenance()["packages"]
+            if package["name"] == "private-dep"
+        )
+        self.assertEqual(private["inputs"]["shared.rs"], sha(path.read_bytes()))
+
+        fixture_git(self.git_root, "update-index", "--assume-unchanged", "shared.rs")
+        path.write_text('fn main() { println!("changed shared input"); }\n')
+        with self.assertRaisesRegex(RuntimeError, "bytes differ"):
+            dependencies.provenance()
+
+    def test_git_dependency_ignores_tracked_framework_symlinks_outside_selected_crate(self):
+        crate = self.create_git_source()
         framework = (
             self.git_root
             / "Artifacts/CLicenseKit.xcframework/macos-arm64_x86_64/CLicenseKit.framework"
@@ -823,70 +876,63 @@ class CargoTests(unittest.TestCase):
         (framework / "Versions/A/Headers").mkdir(parents=True)
         (framework / "Versions/A/Headers/license.h").write_text("// prebuilt framework header\n")
         (framework / "Versions/A/CLicenseKit").write_bytes(b"prebuilt Mach-O fixture")
-        unrelated = self.git_root / "crates/unrelated/src/lib.rs"
-        unrelated.parent.mkdir(parents=True)
-        unrelated.write_text("// independent SDK crate\n")
-        self.refresh_git_tree()
-        dependencies = self.dependencies()
-        read = cargo_module._read
-
-        def selected_reads_only(path):
-            if "Artifacts" in path.parts or "unrelated" in path.parts:
-                raise AssertionError("Unselected SDK source/artifact was read")
-            return read(path)
-
-        with patch("sdk_tooling.cargo._read", side_effect=selected_reads_only):
-            result = dependencies.provenance()
-        private = next(p for p in result["packages"] if p["name"] == "private-dep")
-        self.assertIn("crates/private/src/lib.rs", private["inputs"])
-        self.assertIn("Cargo.toml", private["inputs"])
-        self.assertFalse(
-            any("Artifacts" in path or "unrelated" in path for path in private["inputs"])
+        symlink_or_skip(self, framework / "Versions/Current", "A", target_is_directory=True)
+        symlink_or_skip(
+            self, framework / "Headers", "Versions/Current/Headers", target_is_directory=True
         )
-        with self.subTest(fixture="tracked framework symlinks"):
-            symlink_or_skip(self, framework / "Versions/Current", "A", target_is_directory=True)
-            symlink_or_skip(
-                self, framework / "Headers", "Versions/Current/Headers", target_is_directory=True
-            )
-            symlink_or_skip(self, framework / "CLicenseKit", "Versions/Current/CLicenseKit")
-            self.refresh_git_tree()
-            with patch("sdk_tooling.cargo._read", side_effect=selected_reads_only):
-                self.assertEqual(dependencies.provenance(), result)
+        symlink_or_skip(self, framework / "CLicenseKit", "Versions/Current/CLicenseKit")
+        self.commit_git_source(crate)
+        result = self.dependencies().provenance()
+        private = next(p for p in result["packages"] if p["name"] == "private-dep")
+        self.assertTrue(all(not path.startswith("Artifacts/") for path in private["inputs"]))
 
     def test_git_selected_source_symlink_is_rejected_without_following_its_target(self):
-        self.add_git()
+        crate = self.create_git_source()
         outside = self.base / "outside.rs"
         outside.write_text("private outside bytes")
-        path = self.git_root / "crates/private/src/lib.rs"
+        path = crate / "src/lib.rs"
         path.unlink()
         symlink_or_skip(self, path, outside)
-        self.refresh_git_tree()
+        self.commit_git_source(crate)
         with self.assertRaisesRegex(RuntimeError, "link|regular file"):
             self.dependencies().provenance()
 
     def test_git_selected_source_directory_link_is_rejected(self):
-        self.add_git()
+        crate = self.create_git_source()
         outside = self.base / "outside-source"
         outside.mkdir()
         (outside / "other.rs").write_text("outside")
-        symlink_or_skip(
-            self, self.git_root / "crates/private/src/alias", outside, target_is_directory=True
-        )
-        self.refresh_git_tree()
-        with self.assertRaisesRegex(RuntimeError, "contains a link"):
+        symlink_or_skip(self, crate / "src/alias", outside, target_is_directory=True)
+        self.commit_git_source(crate)
+        with self.assertRaisesRegex(RuntimeError, "link|regular file"):
+            self.dependencies().provenance()
+
+    def test_git_selected_source_submodule_is_rejected(self):
+        crate = self.create_git_source()
+        nested = crate / "src/nested"
+        nested.mkdir()
+        fixture_git(nested, "init", "--quiet", "--object-format=sha1")
+        fixture_git(nested, "commit", "--quiet", "--allow-empty", "-m", "Nested fixture")
+        self.commit_git_source(crate)
+        self.assertEqual(fixture_git(self.git_root, "status", "--porcelain=v1"), "")
+        with self.assertRaisesRegex(RuntimeError, "submodule"):
             self.dependencies().provenance()
 
     def test_git_missing_tracked_selected_source_cannot_pass_as_a_smaller_inventory(self):
         self.add_git()
         dependencies = self.dependencies()
         dependencies.provenance()
-        (self.git_root / "crates/private/src/lib.rs").unlink()
+        relative = "crates/private/src/lib.rs"
+        fixture_git(self.git_root, "update-index", "--assume-unchanged", relative)
+        (self.git_root / relative).unlink()
         with self.assertRaisesRegex(RuntimeError, "regular file"):
             dependencies.provenance()
 
     def test_git_inventory_rejects_ignored_build_inputs_outside_the_commit(self):
         self.add_git()
+        (self.git_root / ".git/info/exclude").write_text("/crates/private/src/ignored.rs\n")
         (self.git_root / "crates/private/src/ignored.rs").write_text("not committed")
+        self.assertEqual(fixture_git(self.git_root, "status", "--porcelain=v1"), "")
         with self.assertRaisesRegex(RuntimeError, "uncommitted build inputs"):
             self.dependencies().provenance()
 
@@ -894,6 +940,7 @@ class CargoTests(unittest.TestCase):
         self.add_git()
         dependencies = self.dependencies()
         dependencies.configure_remaps({}, sysroot=self.sysroot)
+        fixture_git(self.git_root, "update-index", "--assume-unchanged", "crates/private/build.rs")
         (self.git_root / "crates/private/build.rs").write_text("changed after validation")
         with self.assertRaisesRegex(RuntimeError, "bytes differ"):
             dependencies.provenance()
@@ -901,9 +948,17 @@ class CargoTests(unittest.TestCase):
     def test_git_wrong_revision_is_rejected(self):
         self.add_git()
         dependencies = self.dependencies()
-        self.git_sha = "b" * 40
+        fixture_git(self.git_root, "commit", "--quiet", "--allow-empty", "-m", "Another revision")
         with self.assertRaisesRegex(RuntimeError, "locked revision"):
             dependencies.provenance()
+
+    def test_git_source_rejects_an_extra_fragment_delimiter_in_the_locked_identity(self):
+        package = self.add_git()
+        base, _, revision = package["source"].partition("#")
+        invalid = f"{base}#extra#{revision}"
+        package["source"] = self.locked[-1]["source"] = invalid
+        with self.assertRaisesRegex(RuntimeError, "full immutable commit SHA"):
+            self.dependencies().provenance()
 
     def test_lock_identity_drift_is_rejected(self):
         self.add_git()
@@ -934,22 +989,10 @@ class CargoTests(unittest.TestCase):
         env = {"RUSTFLAGS": '-C debuginfo=1 --cfg feature="example"'}
         original = env["RUSTFLAGS"]
         self.calls.clear()
-        with patch.object(cargo_module, "_read", wraps=cargo_module._read) as read:
-            self.assertEqual(dependencies.configure_remaps(env, sysroot=self.sysroot), published)
-        self.assertEqual(
-            [call.args[0] for call in read.call_args_list],
-            [self.root / "Cargo.lock", self.git_root / "crates/private/Cargo.toml"],
-        )
-        git_commands = [args for args, _ in self.calls if args[0] == "git"]
-        self.assertEqual(len(git_commands), len(self.calls))
-        self.assertEqual(len(git_commands), 3)
-        prefix = ["git", *registry_sources._GIT_INSPECTION_OPTIONS]
-        self.assertTrue(all(args[: len(prefix)] == prefix for args in git_commands))
-        self.assertEqual(git_commands[0][len(prefix)], "rev-parse")
-        self.assertEqual(git_commands[1][len(prefix)], "status")
-        self.assertEqual(
-            git_commands[2][len(prefix) : len(prefix) + 2], ["--literal-pathspecs", "ls-tree"]
-        )
+        self.registry_run.reset_mock()
+        self.assertEqual(dependencies.configure_remaps(env, sysroot=self.sysroot), published)
+        self.assertEqual(self.calls, [])
+        self.registry_run.assert_called_once()
         flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
         self.assertEqual(flags[:3], ["-C", "debuginfo=1", "--cfg"])
         self.assertIn('feature="example"', flags)
@@ -957,12 +1000,12 @@ class CargoTests(unittest.TestCase):
         for path in (
             self.root,
             self.sysroot,
-            self.git_root,
             Path(self.registry["manifest_path"]).parent,
         ):
             self.assertTrue(
                 any(flag.startswith("--remap-path-prefix=" + str(path) + "=") for flag in flags)
             )
+        self.assertIn(f"--remap-path-prefix={self.git_root}=/cargo/git/{self.git_sha}", flags)
         dependencies.configure_remaps(env, sysroot=self.sysroot)
         self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), flags)
 
@@ -1059,6 +1102,7 @@ class CargoTests(unittest.TestCase):
                 {
                     "sources": [package],
                     "notices": [package],
+                    "git": [],
                     "workspace": [
                         {
                             "id": self.core["id"],
@@ -1138,28 +1182,18 @@ class CargoTests(unittest.TestCase):
             self.assertEqual(command.call_args.kwargs["timeout"], 120)
             self.assertEqual(command.call_args.kwargs["stderr"], subprocess.PIPE)
 
-    def test_git_status_timeout_identifies_the_worktree_check_and_stops_inspection(self):
+    def test_git_provenance_ignores_inherited_repository_overrides(self):
         self.add_git()
         dependencies = self.dependencies()
-        prefix = ["git", *registry_sources._GIT_INSPECTION_OPTIONS]
-
-        def command(arguments, **options):
-            if arguments[: len(prefix) + 1] == [*prefix, "status"]:
-                raise subprocess.TimeoutExpired(arguments, 120, stderr=b"fixture-private-path")
-            return self.command(arguments, **options)
-
-        with (
-            patch.object(subprocess, "check_output", side_effect=command) as run,
-            self.assertRaises(RuntimeError) as error,
-        ):
-            dependencies.provenance()
-        self.assertEqual(
-            str(error.exception),
-            "Offline Cargo dependency inspection failed (Git worktree status): timed out",
-        )
-        self.assertEqual(
-            [call.args[0][len(prefix)] for call in run.call_args_list], ["rev-parse", "status"]
-        )
+        original = dependencies.provenance()
+        overrides = {
+            "GIT_DIR": str(self.base / "unrelated checkout"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.bare",
+            "GIT_CONFIG_VALUE_0": "true",
+        }
+        self.env.update(overrides)
+        self.assertEqual(self.dependencies().provenance(), original)
 
 
 class RuntimeRetentionCommandTests(unittest.TestCase):

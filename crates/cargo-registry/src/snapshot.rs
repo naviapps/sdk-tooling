@@ -1,5 +1,6 @@
 use crate::{
-    CapturedNotices, Lock, NoticeScope, PackageRequest, Result,
+    CapturedNotices, Lock, LockIndex, NoticeScope, PackageRequest, Result,
+    git_build::{GitPackage, GitSource, capture_git},
     retained::{Index, load_retained, render_notices},
     sha256_hex, verify_package,
     workspace::{WorkspacePackage, WorkspaceSnapshot, capture_workspace},
@@ -63,6 +64,7 @@ struct GraphRequest {
     notices: Option<Vec<RegistryKey>>,
     locked: Vec<LockOnlyPackage>,
     workspace: Option<Vec<WorkspacePackage>>,
+    git: Option<Vec<GitPackage>>,
 }
 
 #[derive(Serialize)]
@@ -82,6 +84,8 @@ struct Snapshot {
     notices: CapturedNotices,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace: Option<WorkspaceSnapshot>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    git: Vec<GitSource>,
 }
 
 /// Capture the locked registry inputs requested by the CLI as one snapshot.
@@ -92,8 +96,10 @@ pub fn capture_snapshot(
     notice_directory: Option<&str>,
 ) -> Result<impl Serialize> {
     let requested: Vec<RequestedPackage> = serde_json::from_slice(input)?;
+    let lock = Lock::parse(lock_bytes)?;
     capture_requested(
         lock_bytes,
+        &lock.index(),
         &requested,
         workspace_root,
         notice_directory,
@@ -131,8 +137,11 @@ pub fn capture_graph_snapshot(
         })
     }));
     requested.extend(request.locked.into_iter().map(RequestedPackage::LockOnly));
+    let lock = Lock::parse(lock_bytes)?;
+    let index = lock.index();
     let mut snapshot = capture_requested(
         lock_bytes,
+        &index,
         &requested,
         workspace_root,
         notice_directory,
@@ -142,18 +151,18 @@ pub fn capture_graph_snapshot(
         .workspace
         .map(|packages| capture_workspace(workspace_root, &snapshot.lock_digest, packages))
         .transpose()?;
+    snapshot.git = capture_git(&index, request.git.unwrap_or_default())?;
     Ok(snapshot)
 }
 
 fn capture_requested(
     lock_bytes: &[u8],
+    index: &LockIndex<'_>,
     requested: &[RequestedPackage],
     workspace_root: &Path,
     notice_directory: Option<&str>,
     include_keys: bool,
 ) -> Result<Snapshot> {
-    let lock = Lock::parse(lock_bytes)?;
-    let index = lock.index();
     let mut registry = Vec::new();
     let mut selected = BTreeSet::new();
     for package in requested {
@@ -208,7 +217,7 @@ fn capture_requested(
             manifest_path: Path::new(&package.manifest_path),
         };
         let mut archive = verify_package(
-            &index,
+            index,
             &request,
             package.sources,
             package.notices.then_some(NoticeScope::TopLevel),
@@ -247,5 +256,6 @@ fn capture_requested(
         packages,
         notices,
         workspace: None,
+        git: Vec::new(),
     })
 }

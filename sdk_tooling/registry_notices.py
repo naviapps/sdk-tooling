@@ -2,7 +2,8 @@
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import cargo_tools
 from .registry_sources import PackageIdentity
@@ -17,6 +18,12 @@ class RegistrySource:
 
 
 @dataclass(frozen=True)
+class GitSource:
+    checkout: Path
+    inputs: dict[str, str]
+
+
+@dataclass(frozen=True)
 class RegistrySnapshot:
     lock_digest: str
     sources: dict[PackageKey, RegistrySource]
@@ -26,6 +33,7 @@ class RegistrySnapshot:
     locked_packages: frozenset[PackageIdentity]
     workspace_inputs: dict[str, str]
     workspace_packages: dict[str, dict[str, str]]
+    git_sources: dict[PackageKey, GitSource] = field(default_factory=dict)
 
 
 def package_key(package) -> PackageKey:
@@ -77,6 +85,7 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
                 "sources": graph.registry_packages(),
                 "notices": notices,
                 "workspace": list(graph.workspace_input_requests()),
+                "git": list(graph.git_input_requests()),
                 "locked": [
                     {"name": name, "version": version, "source": source}
                     for name, version, source in locked
@@ -95,6 +104,11 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         cache_ids[key] = record["cache_id"]
         if (inputs := record["inputs"]) is not None:
             sources[key] = RegistrySource(record["checksum"], inputs)
+    git_sources = {}
+    for record in captured.get("git", ()):
+        key = package_key(record["package"])
+        cache_ids[key] = record["cache_id"]
+        git_sources[key] = GitSource(Path(record["checkout"]), record["inputs"])
     return RegistrySnapshot(
         lock_digest=captured["lock_digest"],
         sources=sources,
@@ -104,4 +118,5 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         locked_packages=frozenset(locked),
         workspace_inputs=captured["workspace"]["inputs"],
         workspace_packages=captured["workspace"]["packages"],
+        git_sources=git_sources,
     )

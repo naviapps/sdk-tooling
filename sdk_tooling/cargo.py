@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from . import cargo_tools, registry_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
-from .git_sources import pinned_checkout_root, verify_checkout
+from .git_sources import pinned_checkout_root
 from .registry_sources import (
     inspection_runner,
     lock_index,
@@ -30,7 +30,6 @@ from .registry_sources import (
     package_identity,
 )
 
-_SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "__pycache__"}
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
 REGISTRY_UPSTREAM_DIRECTORY = "RegistryUpstream"
@@ -82,40 +81,6 @@ def notice_root(root, relative="ThirdParty"):
         if current.is_symlink():
             raise RuntimeError("Notice directory must not contain a symlink")
     return current
-
-
-def _hashes(files):
-    return {name: _hash(data) for name, data in sorted(files.items())}
-
-
-def _source_file(path, boundary):
-    """Read a build input without following a link inside its source boundary."""
-    path, boundary = Path(os.path.abspath(path)), Path(boundary)
-    if not path.is_relative_to(boundary):
-        raise RuntimeError("Build input escapes its selected source root")
-    current = boundary
-    for part in path.relative_to(boundary).parts:
-        current = current / part
-        if current.is_symlink():
-            raise RuntimeError("Selected build source contains a link")
-    return _read(path)
-
-
-def _build_script_paths(package, boundary, *, manifest_bytes):
-    crate = Path(package["manifest_path"]).parent
-    scripts = build_script_targets(package)
-    if not scripts:
-        manifest = tomllib.loads(manifest_bytes.decode())
-        build = manifest.get("package", {}).get("build")
-        if build is not False:
-            path = crate / (build if isinstance(build, str) else "build.rs")
-            if isinstance(build, str) or path.exists() or path.is_symlink():
-                scripts.append(path)
-    for path in scripts:
-        path = Path(os.path.abspath(path))
-        if not path.is_relative_to(boundary):
-            raise RuntimeError("Build input escapes its selected source root")
-        yield path
 
 
 def _source(value):
@@ -294,45 +259,6 @@ class CargoDependencies:
     def packages_for_target(self, target):
         return (package for package in self.packages if target in self._features[package["id"]])
 
-    def _git(self, package):
-        source = _source(package["source"])
-        revision = urlsplit(source.partition("+")[2]).fragment
-        crate = Path(package["manifest_path"]).parent
-        git = inspection_runner(crate, self.env)
-        required = set()
-        manifest = crate / "Cargo.toml"
-        manifest_bytes = None
-
-        def extra_paths(repository):
-            nonlocal manifest_bytes
-            manifest_bytes = _source_file(manifest, repository)
-            required.update(
-                path.relative_to(repository).as_posix()
-                for path in (
-                    manifest,
-                    *_build_script_paths(package, repository, manifest_bytes=manifest_bytes),
-                )
-            )
-            return required | {
-                (parent / "Cargo.toml").relative_to(repository).as_posix()
-                for parent in crate.parents
-                if parent.is_relative_to(repository)
-            }
-
-        try:
-            repository, verified = verify_checkout(
-                crate, revision, git, extra_paths=extra_paths, omit=_SKIP
-            )
-        except (OSError, ValueError) as error:
-            raise RuntimeError(str(error)) from error
-        if not required <= verified.keys():
-            raise RuntimeError("Build input must be a regular file in the pinned Git tree")
-        if verified[manifest.relative_to(repository).as_posix()] != manifest_bytes:
-            raise RuntimeError(
-                "Git source bytes differ from the manifest used to select build inputs"
-            )
-        return repository, verified
-
     def provenance(self, *, registry_snapshot=None):
         """Return {roots, targets, workspaceInputs, packages}; no local absolute paths."""
         return self._dependency_inputs(registry_snapshot)[0]
@@ -381,9 +307,11 @@ class CargoDependencies:
                     )
                 )
             elif source and source.startswith("git+"):
-                repository, files = self._git(package)
-                record.update(source=source, inputs=_hashes(files))
-                remaps.add((repository, "/cargo/git/" + source.rsplit("#", 1)[1]))
+                git = registry_snapshot.git_sources.get(registry_notices.package_key(package))
+                if git is None:
+                    raise RuntimeError("Registry snapshot lacks the exact Git source inputs")
+                record.update(source=source, inputs=git.inputs.copy())
+                remaps.add((git.checkout, "/cargo/git/" + source.rsplit("#", 1)[1]))
             else:
                 raise RuntimeError("External path patches are not immutable dependencies")
             records.append(record)
@@ -453,3 +381,15 @@ class CargoDependencies:
             elif (source := package.get("source")) and source.startswith("git+"):
                 _source(source)
                 yield package_identity(package)
+
+    def git_input_requests(self):
+        """Select the exact cached Git manifests and declared build targets."""
+        for package in self.packages:
+            if (source := package.get("source")) and source.startswith("git+"):
+                yield {
+                    "name": package["name"],
+                    "version": package["version"],
+                    "source": _source(source),
+                    "manifest_path": package["manifest_path"],
+                    "build_scripts": [os.fspath(path) for path in build_script_targets(package)],
+                }

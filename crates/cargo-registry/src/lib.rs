@@ -13,6 +13,8 @@ use std::{
 };
 use tar::Archive;
 
+mod git_build;
+mod git_checkout;
 mod graph;
 mod retained;
 mod snapshot;

@@ -531,10 +531,13 @@ verifies the unpacked source tree. When a dependency contributes to both build
 inputs and distribution notices, each capture verifies it once. Build receipts
 use the verified member hashes, and notice staging uses the captured original
 bytes. The same capture fingerprints the workspace lockfile, toolchain and Cargo
-configuration, selected manifests and build scripts. Manifests shared by several
-packages are read once per capture. Both producers capture these inputs before
-compilation and again offline before publication. The Windows producer also
-verifies build inputs before opening the staged library for the ABI probe.
+configuration, selected manifests and build scripts. For locked Cargo Git
+dependencies, it checks the cached checkout and compares selected file bytes to
+the pinned Git tree, including ancestor manifests and build scripts. Build receipts
+record their repository-relative hashes. The local checkout paths supply compiler remaps.
+Both producers capture these inputs before compilation and again offline before
+publication. The Windows producer also verifies build inputs before opening the
+staged library for the ABI probe.
 
 The helper is built with the pinned Rust release in `target/sdk-tooling`.
 The first invocation may fetch the helper's locked dependencies when Cargo is

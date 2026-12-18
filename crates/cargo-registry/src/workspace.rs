@@ -22,9 +22,9 @@ pub(crate) struct WorkspaceSnapshot {
     packages: BTreeMap<String, Digests>,
 }
 
-struct Input {
-    bytes: Vec<u8>,
-    digest: String,
+pub(crate) struct Input {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) digest: String,
 }
 
 struct Inputs<'a> {
@@ -91,22 +91,13 @@ pub(crate) fn capture_workspace(
         let manifest = directory.join("Cargo.toml");
         let input = files.require(&manifest)?;
         let mut hashes = BTreeMap::from([(portable(&manifest)?, input.digest.clone())]);
+        let fallback =
+            fallback_build_script(root, directory, &input.bytes, &package.build_scripts)?;
         let mut scripts = package.build_scripts;
-        if scripts.is_empty() {
-            let document: toml::Table = toml::from_str(std::str::from_utf8(&input.bytes)?)?;
-            match document
-                .get("package")
-                .and_then(|package| package.get("build"))
-            {
-                Some(toml::Value::Boolean(false)) => {}
-                Some(toml::Value::String(path)) => scripts.push(build_path(root, directory, path)?),
-                _ => {
-                    let path = directory.join("build.rs");
-                    if files.get(&path)?.is_some() {
-                        scripts.push(path);
-                    }
-                }
-            }
+        if let Some(path) = fallback
+            && (path.required || files.get(&path.relative)?.is_some())
+        {
+            scripts.push(path.relative);
         }
         for parent in directory.ancestors().skip(1) {
             let path = parent.join("Cargo.toml");
@@ -152,7 +143,43 @@ fn portable(path: &Path) -> Result<String> {
     Ok(components.join("/"))
 }
 
-fn build_path(root: &Path, directory: &Path, path: &str) -> Result<PathBuf> {
+pub(crate) struct BuildScript {
+    pub(crate) relative: PathBuf,
+    pub(crate) required: bool,
+}
+
+pub(crate) fn fallback_build_script(
+    root: &Path,
+    directory: &Path,
+    manifest: &[u8],
+    declared: &[PathBuf],
+) -> Result<Option<BuildScript>> {
+    if !declared.is_empty() {
+        return Ok(None);
+    }
+    let document: toml::Table = std::str::from_utf8(manifest)
+        .ok()
+        .and_then(|text| toml::from_str(text).ok())
+        .ok_or("Build source requires a valid Cargo.toml")?;
+    Ok(
+        match document
+            .get("package")
+            .and_then(|package| package.get("build"))
+        {
+            Some(toml::Value::Boolean(false)) => None,
+            Some(toml::Value::String(path)) => Some(BuildScript {
+                relative: build_path(root, directory, Path::new(path))?,
+                required: true,
+            }),
+            _ => Some(BuildScript {
+                relative: directory.join("build.rs"),
+                required: false,
+            }),
+        },
+    )
+}
+
+pub(crate) fn build_path(root: &Path, directory: &Path, path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(root.join(directory).join(path))?;
     let mut normalized = PathBuf::new();
     for component in absolute.components() {
@@ -183,7 +210,7 @@ fn build_path(root: &Path, directory: &Path, path: &str) -> Result<PathBuf> {
     Err("Build input escapes its selected source root".into())
 }
 
-fn read_input(root: &Path, path: &Path) -> Result<Option<Input>> {
+pub(crate) fn read_input(root: &Path, path: &Path) -> Result<Option<Input>> {
     let mut current = root.to_owned();
     let mut components = path.components().peekable();
     while let Some(Component::Normal(name)) = components.next() {
