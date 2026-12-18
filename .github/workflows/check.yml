@@ -50,6 +50,11 @@ jobs:
       - name: Select pinned Rust toolchain
         shell: bash
         run: rustup show
+      - name: Fetch locked tooling dependencies
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: cargo fetch --locked --target "$RUST_TARGET"
       - name: Check formatting, lint and workflows
         if: runner.os == 'macOS'
         env:
@@ -66,6 +71,5 @@ jobs:
         run: |
           set -euo pipefail
           target='${{ matrix.target }}'
-          cargo fetch --locked --target "$target"
           cargo clippy --locked --offline --workspace --target "$target" --all-targets -- -D warnings
           cargo test --locked --offline --workspace --target "$target"

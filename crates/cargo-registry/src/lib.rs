@@ -15,6 +15,7 @@ use tar::Archive;
 
 mod git_build;
 mod git_checkout;
+mod git_consumer;
 mod graph;
 mod retained;
 mod snapshot;
@@ -24,6 +25,8 @@ pub use git_build::{
     GitBuildRequest, GitNoticeRequest, VerifiedGitBuild, verify_git_build_sources,
     verify_git_package_notices,
 };
+#[doc(hidden)]
+pub use git_consumer::{resolve_git_checkouts, verify_inherited_notice};
 #[doc(hidden)]
 pub use graph::select_graphs;
 pub use retained::{

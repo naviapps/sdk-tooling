@@ -171,16 +171,10 @@ pub fn select_graphs(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
         .map(|(name, document)| {
             let metadata: Metadata =
                 serde_json::from_str(&document).map_err(|_| "Invalid Cargo metadata")?;
-            if !metadata
-                .workspace_root
-                .canonicalize()
-                .is_ok_and(|workspace| workspace == root)
-            {
-                return Err("Cargo resolved a different workspace root");
-            }
+            require_workspace(root, &metadata.workspace_root)?;
             Ok((name, metadata))
         })
-        .collect::<std::result::Result<_, _>>()?;
+        .collect::<std::result::Result<_, &str>>()?;
     let targets: BTreeMap<_, _> = metadata
         .iter()
         .map(|(name, metadata)| (name.as_str(), Target::from(metadata)))
@@ -208,4 +202,18 @@ pub fn select_graphs(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
     }
     // Serialize while the selected descriptors still borrow from the metadata.
     Ok(serde_json::to_vec(&graphs)?)
+}
+
+pub(super) fn require_workspace(
+    root: &Path,
+    reported: &Path,
+) -> std::result::Result<(), &'static str> {
+    if reported
+        .canonicalize()
+        .is_ok_and(|workspace| workspace == root)
+    {
+        Ok(())
+    } else {
+        Err("Cargo resolved a different workspace root")
+    }
 }

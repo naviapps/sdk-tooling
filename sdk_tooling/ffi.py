@@ -79,7 +79,6 @@ def tool_input_hashes(*platform_sources):
         package / "cargo_build.py",
         package / "cargo_tools.py",
         package / "git_context.py",
-        package / "git_sources.py",
         package / "manifest.py",
         package / "native_plan.py",
         package / "registry_notices.py",

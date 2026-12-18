@@ -1,20 +1,10 @@
-"""Read locked Cargo metadata and inspect local Git sources offline."""
+"""Read locked Cargo metadata and run the Rust Git source inspector."""
 
-import json
-import os
 import subprocess
-import tomllib
-from pathlib import Path
+from contextlib import nullcontext
 
-_GIT_INSPECTION_OPTIONS = (
-    "-c",
-    "core.hooksPath=" + os.devnull,
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.longpaths=true",
-)
-
+from . import cargo_tools
+from .workspaces import temporary_workspace
 
 PackageIdentity = tuple[str, str, str | None]
 
@@ -23,27 +13,10 @@ def package_identity(package) -> PackageIdentity:
     return package["name"], package["version"], package.get("source")
 
 
-def lock_index(data):
-    """Index Cargo.lock identities and reject ambiguous entries on lookup."""
-    records = {}
-    for package in tomllib.loads(data.decode()).get("package", []):
-        identity = package_identity(package)
-        records[identity] = None if identity in records else package
-    return records
-
-
-def locked_package(records, package):
-    record = records.get(package_identity(package))
-    if record is None:
-        raise RuntimeError("Selected dependency has no exact Cargo.lock identity")
-    return record
-
-
-def offline_command(arguments, root, env, *, operation, input_bytes=None):
-    options = {"input": input_bytes} if input_bytes is not None else {}
+def offline_command(arguments, root, env, *, operation):
     try:
         return subprocess.check_output(
-            arguments, cwd=root, env=env, stderr=subprocess.PIPE, timeout=120, **options
+            arguments, cwd=root, env=env, stderr=subprocess.PIPE, timeout=120
         )
     except subprocess.TimeoutExpired:
         failure = "timed out"
@@ -57,31 +30,6 @@ def offline_command(arguments, root, env, *, operation, input_bytes=None):
     raise RuntimeError(
         f"Offline Cargo dependency inspection failed ({operation}): {failure}"
     ) from None
-
-
-def inspection_runner(crate, env):
-    """Create a local Git inspection command rooted at the selected crate."""
-    environment = {key: value for key, value in env.items() if not key.upper().startswith("GIT_")}
-    environment.update(
-        GIT_ALLOW_PROTOCOL="",
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_NOSYSTEM="1",
-        GIT_NO_LAZY_FETCH="1",
-        GIT_NO_REPLACE_OBJECTS="1",
-        GIT_OPTIONAL_LOCKS="0",
-        GIT_TERMINAL_PROMPT="0",
-    )
-
-    def git(operation, *arguments, **options):
-        return offline_command(
-            ["git", *_GIT_INSPECTION_OPTIONS, *arguments],
-            crate,
-            environment,
-            operation=operation,
-            **options,
-        )
-
-    return git
 
 
 def locked_metadata_output(root, target, env):
@@ -99,9 +47,35 @@ def locked_metadata_output(root, target, env):
     return offline_command(command, root, env, operation="Cargo metadata")
 
 
-def locked_metadata(root, target, env):
-    """Read Cargo metadata for local Git checkout discovery."""
-    metadata = json.loads(locked_metadata_output(root, target, env))
-    if Path(metadata["workspace_root"]).resolve() != Path(root).resolve():
-        raise RuntimeError("Cargo resolved a different workspace root")
-    return metadata
+def run_git_inspection(root, arguments, *, env, target, target_dir, input_bytes=b""):
+    """Run inspection without writing build products to the producer checkout."""
+    workspace = (
+        temporary_workspace(None, prefix="sdk-cargo-git-")
+        if target_dir is None
+        else nullcontext(target_dir)
+    )
+    with workspace as build:
+        result = cargo_tools.run(
+            root,
+            "cargo-registry",
+            arguments,
+            env=env,
+            target=target,
+            target_dir=build,
+            input=input_bytes,
+            capture_output=True,
+        )
+    if result.returncode:
+        # Cargo's own diagnostics may include private arguments or configuration.
+        lines = result.stderr.decode(errors="replace").splitlines()
+        prefix = "Registry notices: "
+        if lines and lines[-1].startswith(prefix):
+            message = lines[-1].removeprefix(prefix)
+            if message in (
+                "Selected dependency has no exact Cargo.lock identity",
+                "Cargo resolved a different workspace root",
+            ):
+                raise RuntimeError(message)
+            raise ValueError(message)
+        raise RuntimeError("Cargo Git source inspection failed")
+    return result.stdout

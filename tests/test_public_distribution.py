@@ -50,6 +50,7 @@ class PublicDistributionTests(unittest.TestCase):
                 "$literal",
                 " one argument ",
                 "{tooling}/sdk_tooling/adapters.py",
+                "{tooling-rust}/crates/cargo-registry/Cargo.toml",
             ]
         ]
         self.manifest.write_text(
@@ -58,12 +59,13 @@ class PublicDistributionTests(unittest.TestCase):
         )
         (self.root / "verify.py").write_text(
             "import sys\nfrom pathlib import Path\n"
-            "from sdk_tooling import adapters\n"
+            "from sdk_tooling import adapters, cargo_tools\n"
             "result = Path(sys.argv[1])\n"
             "result.write_text(sys.argv[2])\n"
             "assert result.name == 'output name' and result.read_text() == '$literal'\n"
             "assert sys.argv[3] == ' one argument '\n"
             "assert Path(sys.argv[4]).samefile(adapters.__file__)\n"
+            "assert Path(sys.argv[5]).samefile(cargo_tools.manifest_path('cargo-registry'))\n"
             "print(result)\n",
             encoding="utf-8",
         )

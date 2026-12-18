@@ -87,7 +87,7 @@ def _ordinary_input_hashes(inputs):
     return result
 
 
-def run(root, crate, arguments, *, env=None, **process):
+def run(root, crate, arguments, *, env=None, target="host-tuple", target_dir=None, **process):
     environment = os.environ if env is None else env
     cargo = shutil.which("cargo", path=environment.get("PATH"))
     if cargo is None:
@@ -99,9 +99,9 @@ def run(root, crate, arguments, *, env=None, **process):
             "--quiet",
             "--locked",
             "--target",
-            "host-tuple",
+            target,
             "--target-dir",
-            root / "target" / "sdk-tooling",
+            root / "target" / "sdk-tooling" if target_dir is None else target_dir,
             "--manifest-path",
             manifest_path(crate),
             "--",

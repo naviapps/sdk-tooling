@@ -165,12 +165,11 @@ class InstalledConsumersTests(unittest.TestCase):
             f'[url "{source.as_uri()}"]\n  insteadOf = {row["url"]}\n', encoding="utf-8"
         )
         original = rust_git._run_rust
-        inspect = registry_sources.offline_command
         producer_metadata = []
 
         def inspect_producer(arguments, cwd, env, *, operation):
-            if arguments[0] != "cargo":
-                return inspect(arguments, cwd, env, operation=operation)
+            self.assertEqual(arguments[0], "cargo")
+            self.assertEqual(operation, "Cargo metadata")
             self.assertEqual(cwd, root)
             self.assertEqual(env["CARGO_HOME"], str(producer_cache))
             self.assertNotIn("GH_TOKEN", env)
@@ -190,6 +189,27 @@ class InstalledConsumersTests(unittest.TestCase):
                     ],
                 }
             ).encode()
+
+        def inspect_git(cwd, crate, arguments, *, env, input, target, target_dir, capture_output):
+            self.assertEqual((cwd, crate, target), (root, "cargo-registry", "host-tuple"))
+            self.assertFalse(target_dir.is_relative_to(root))
+            self.assertEqual(env["CARGO_HOME"], str(producer_cache))
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            self.assertNotIn("GH_TOKEN", env)
+            self.assertTrue(capture_output)
+            if arguments == ["resolve-git-checkouts"]:
+                request = json.loads(input)
+                self.assertEqual(request["dependencies"], {"dependency": pin})
+                self.assertEqual(json.loads(request["metadata"])["workspace_root"], str(root))
+                return subprocess.CompletedProcess(
+                    [], 0, json.dumps({DEPENDENCY_URL: str(source)}).encode()
+                )
+            operation, sdk_pin, mirror, upstream_pin, directory = arguments
+            self.assertEqual(operation, "verify-inherited-notice")
+            self.assertEqual((sdk_pin, upstream_pin, directory), (producer, revision, "ThirdParty"))
+            self.assertEqual(workspace._git(mirror, "rev-parse", "HEAD"), revision)
+            self.assertEqual(input, b"")
+            return subprocess.CompletedProcess([], 0, b"")
 
         def cargo(command, *, cwd, env):
             if command[1] == "-vV":
@@ -254,6 +274,9 @@ class InstalledConsumersTests(unittest.TestCase):
                 ),
                 patch.object(shutil, "which", return_value="prepared-cargo"),
                 patch.object(registry_sources, "offline_command", side_effect=inspect_producer),
+                patch.object(
+                    registry_sources.cargo_tools, "run", side_effect=inspect_git
+                ) as helper,
                 patch.dict(os.environ, selected, clear=True),
             ):
                 argv = [
@@ -265,8 +288,18 @@ class InstalledConsumersTests(unittest.TestCase):
                 ]
                 if delivery == "explicit":
                     argv += ["--git-dependency-source", f"{DEPENDENCY_URL}={source}"]
-                self.cli(root, argv, rust_git_dependencies={"dependency": pin})
+                self.cli(
+                    root,
+                    argv,
+                    rust_git_dependencies={"dependency": pin},
+                    rust_inherited_notice=("dependency", "ThirdParty"),
+                )
                 self.assertEqual(len(producer_metadata), int(delivery == "lock"))
+                self.assertEqual(helper.call_count, 1 + int(delivery == "lock"))
+                for call in helper.call_args_list:
+                    self.assertEqual(
+                        call.kwargs["target_dir"], helper.call_args.kwargs["target_dir"]
+                    )
                 evidence = json.loads(report.read_text(encoding="utf-8"))
                 self.assertEqual(evidence["state"], "passed")
                 self.assertEqual(evidence["rust"]["mirrorTree"], tree)

@@ -167,6 +167,8 @@ from the SDK root. `sdk-tooling` uses the selected CLI. `python` runs a checkout
 script or `-m` module with that CLI's interpreter and SDK Tooling available for import.
 `{temp}` expands to a fresh directory shared by the commands in one check.
 `{tooling}` expands to the selected CLI's package root.
+`{tooling-rust}` expands to the pinned Cargo workspace in a source checkout or
+installed CLI.
 Accepted arguments retain leading and trailing spaces.
 
 ```sh
@@ -949,6 +951,20 @@ to find their Git checkouts in the current Cargo cache. Tooling verifies the loc
 package identities and checkout revisions offline before building the independent
 fixture with a fresh Cargo home. Explicit source arguments and VM Runner's captured
 mirrors take precedence.
+
+Checkout resolution and inherited notice verification also build the pinned
+`sdk-cargo-registry` helper offline. Before checks that use either operation,
+fetch the helper's locked dependencies into the same Cargo home. Add the
+following argument array to the distribution plan after Rust setup.
+
+```json
+["cargo", "fetch", "--locked", "--manifest-path", "{tooling-rust}/crates/cargo-registry/Cargo.toml"]
+```
+
+For a standalone run, point `cargo fetch --locked --manifest-path` at
+`crates/cargo-registry/Cargo.toml` in a checkout of the selected Tooling revision.
+The Windows `windows-rust` command also needs this preparation when its
+`git_dependencies` list is set.
 
 An SDK that retains a notice directory from one of those same Git packages can
 declare `rust_inherited_notice = {package = "support-crate", directory = "ThirdParty/Example"}`

@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
@@ -20,14 +19,10 @@ from urllib.parse import urlsplit
 from . import cargo_tools, registry_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
-from .git_sources import pinned_checkout_root
 from .registry_sources import (
-    inspection_runner,
-    lock_index,
-    locked_metadata,
     locked_metadata_output,
-    locked_package,
     package_identity,
+    run_git_inspection,
 )
 
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
@@ -147,43 +142,42 @@ def workspace_git_pins(root, names):
     return pins
 
 
-def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment=None):
-    """Locate exact Git packages in the producer's existing Cargo cache without fetching."""
+def locked_git_checkouts(
+    root, dependencies, *, target="host-tuple", environment=None, target_dir=None
+):
+    """Locate exact Git packages using the producer's locked offline Cargo metadata."""
+    if not dependencies:
+        return {}
     root = Path(root).resolve(strict=True)
-    env = _offline_environment(repository_environment(environment))
-    env["RUSTUP_AUTO_INSTALL"] = "0"
-    lock = lock_index(_read(root / "Cargo.lock"))
-    packages = locked_metadata(root, target, env)["packages"]
-    checkouts = {}
-    for name, pin in dependencies.items():
-        url, revision = source_url(pin["git"]), pin["rev"]
-        if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
-            raise ValueError("Cargo Git dependencies require full immutable revisions")
-        matches = [package for package in packages if package["name"] == name]
-        if len(matches) != 1 or matches[0].get("source") != git_package_identity(url, revision):
-            raise ValueError(f"Cargo metadata must select one immutable {name} dependency")
-        (package,) = matches
-        locked_package(lock, package)
-        manifest = Path(package["manifest_path"])
-        if (
-            not manifest.is_absolute()
-            or manifest.name != "Cargo.toml"
-            or manifest.is_symlink()
-            or not manifest.is_file()
-        ):
-            raise ValueError("Cargo Git dependency must have an ordinary manifest")
-        crate = manifest.resolve(strict=True).parent
-        identity = inspection_runner(crate, env)(
-            "Git checkout identity", "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"
-        )
-        checkout = pinned_checkout_root(identity, revision)
-        if checkout is None:
-            raise ValueError(f"Cargo checkout for {name} differs from its pinned revision")
-        if not crate.is_relative_to(checkout):
-            raise ValueError("Cargo Git dependency manifest is outside its checkout")
-        if checkouts.setdefault(url, checkout) != checkout:
-            raise ValueError("Each Cargo Git repository requires one resolved checkout")
-    return checkouts
+    env = repository_environment(environment)
+    metadata_env = dict(_offline_environment(env), RUSTUP_AUTO_INSTALL="0")
+    pins = {
+        name: {"git": source_url(pin["git"]), "rev": pin["rev"]}
+        for name, pin in dependencies.items()
+    }
+    metadata = locked_metadata_output(root, target, metadata_env).decode("utf-8")
+    result = run_git_inspection(
+        root,
+        ["resolve-git-checkouts"],
+        env=_notice_environment(env, offline=True),
+        target=target if os.name == "nt" and target.endswith("-pc-windows-msvc") else "host-tuple",
+        target_dir=target_dir,
+        input_bytes=json.dumps({"metadata": metadata, "dependencies": pins}).encode(),
+    )
+    return {url: Path(path) for url, path in json.loads(result).items()}
+
+
+def verify_inherited_notice_tree(
+    root, revision, upstream, upstream_revision, directory, *, environment, target, target_dir
+):
+    """Check the producer's retained notice files against the pinned delivery."""
+    run_git_inspection(
+        root,
+        ["verify-inherited-notice", revision, upstream, upstream_revision, directory],
+        env=_notice_environment(repository_environment(environment), offline=True),
+        target=target,
+        target_dir=target_dir,
+    )
 
 
 def _graph_selection(packages, targets):

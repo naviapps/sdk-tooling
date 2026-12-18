@@ -10,11 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import cargo_tools, windows
-from ..cargo import git_package_identity, locked_git_checkouts
+from ..cargo import git_package_identity, locked_git_checkouts, verify_inherited_notice_tree
 from ..cargo_build import completed_artifacts
 from ..git_context import source_url
-from ..git_sources import verify_inherited_notice_tree
-from ..registry_sources import inspection_runner
 from ..rust_tools import PE_HEADER_SOURCE, standalone_tool_with_modules
 from .workspace import _environment, _git, _run
 
@@ -433,8 +431,6 @@ def _run_rust(
     run = runner or _run
     target = windows.MSVC_TARGETS.get(windows_architecture)
     require_dependency_head = dependency_sources is None
-    if require_dependency_head and git_dependencies_from_lock:
-        dependency_sources = locked_git_checkouts(root, dependencies, target=target or "host-tuple")
     env = _environment(work, windows_architecture=windows_architecture)
     windows_host = None
     rustc = "rustc"
@@ -474,6 +470,18 @@ def _run_rust(
                 [rustc, "--print", "target-libdir", "--target", target], cwd=work, env=env
             ).stdout.strip(),
             target,
+        )
+    inspection_env = dict(os.environ) | {
+        key: value for key, value in env.items() if not key.startswith("GIT_")
+    }
+    inspection_build = work / "inspection-target"
+    if require_dependency_head and git_dependencies_from_lock:
+        dependency_sources = locked_git_checkouts(
+            root,
+            dependencies,
+            target=target or "host-tuple",
+            environment=inspection_env,
+            target_dir=inspection_build,
         )
     verifier = _prepare_identity_verifier(work, rustc, env.copy(), target)
     cargo_home = work / "cargo-home"
@@ -534,16 +542,15 @@ def _run_rust(
             if inherited_notice is not None:
                 package, directory = inherited_notice
                 if url == dependencies[package]["git"]:
-                    # Use the same host ignore settings as the producer's initial Git check.
                     verify_inherited_notice_tree(
                         root,
                         revision,
                         mirror,
                         pin,
                         directory,
-                        git=lambda cwd, operation, *args, **options: inspection_runner(
-                            cwd, os.environ
-                        )(operation, *args, **options),
+                        environment=inspection_env,
+                        target=target or "host-tuple",
+                        target_dir=inspection_build,
                     )
                     print(f"Inherited Git notice {directory} matches {package} at {pin}.")
     target_flags = ["--target", target] if target else []

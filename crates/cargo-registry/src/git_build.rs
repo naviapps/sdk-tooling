@@ -527,12 +527,7 @@ fn capture_checkout(
                 Cow::Owned(fs::read(file)?)
             }
         };
-        let mut blob = Sha1::new();
-        blob.update(format!("blob {}\0", bytes.len()));
-        blob.update(&bytes);
-        if hex::encode(blob.finalize()) != digest {
-            return Err("Git source bytes differ from the pinned commit".into());
-        }
+        check_blob(&bytes, digest)?;
         worktree.remove(name);
         let mut digest = None;
         for scope in selections {
@@ -592,7 +587,17 @@ fn capture_checkout(
     Ok(captured)
 }
 
-fn tree_records(listing: &[u8]) -> impl Iterator<Item = Result<(&str, &str)>> {
+pub(super) fn check_blob(bytes: &[u8], digest: &str) -> Result<()> {
+    let mut blob = Sha1::new();
+    blob.update(format!("blob {}\0", bytes.len()));
+    blob.update(bytes);
+    if hex::encode(blob.finalize()) != digest {
+        return Err("Git source bytes differ from the pinned commit".into());
+    }
+    Ok(())
+}
+
+pub(super) fn tree_records(listing: &[u8]) -> impl Iterator<Item = Result<(&str, &str)>> {
     listing
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
@@ -647,7 +652,7 @@ fn notice_file(root: &Path, directory: &Path, workspace: &Path, path: &Path) -> 
     tree_name(&normalized)
 }
 
-fn tree_name(path: &Path) -> Result<String> {
+pub(super) fn tree_name(path: &Path) -> Result<String> {
     let raw = path.to_str().ok_or("Git source names must be UTF-8")?;
     let name = raw.replace(std::path::MAIN_SEPARATOR, "/");
     if name.contains(['\\', ':', '\0'])
@@ -670,7 +675,7 @@ fn explicit_paths(names: &[String]) -> Result<BTreeSet<String>> {
         .collect()
 }
 
-fn inventory(
+pub(super) fn inventory(
     root: &Path,
     directory: &Path,
     excluded: &[&str],

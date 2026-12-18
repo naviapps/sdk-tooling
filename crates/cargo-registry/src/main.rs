@@ -1,6 +1,7 @@
 use sdk_cargo_registry::{
     PackageRequest, Result, capture_graph_snapshot, capture_notices, capture_snapshot,
-    read_workspace_lock, select_graphs, verify_retained,
+    read_workspace_lock, resolve_git_checkouts, select_graphs, verify_inherited_notice,
+    verify_retained,
 };
 use serde::Deserialize;
 use std::{
@@ -25,6 +26,7 @@ enum Mode<'a> {
     Snapshot(Option<&'a str>),
     SnapshotGraphs(Option<&'a str>),
     Select,
+    ResolveGitCheckouts,
 }
 
 fn notice_directory(directory: &OsStr) -> Result<&str> {
@@ -35,9 +37,25 @@ fn notice_directory(directory: &OsStr) -> Result<&str> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, revision, upstream, upstream_revision, directory] = args.as_slice()
+        && command == "verify-inherited-notice"
+    {
+        return verify_inherited_notice(
+            &env::current_dir()?,
+            revision
+                .to_str()
+                .ok_or("Expected an immutable Git revision")?,
+            std::path::Path::new(upstream),
+            upstream_revision
+                .to_str()
+                .ok_or("Expected an immutable Git revision")?,
+            notice_directory(directory)?,
+        );
+    }
     let mode = match args.as_slice() {
         [] => Mode::Verify,
         [command] if command == "select" => Mode::Select,
+        [command] if command == "resolve-git-checkouts" => Mode::ResolveGitCheckouts,
         [command, directory] if command == "capture" => Mode::Capture(notice_directory(directory)?),
         [command] if command == "snapshot" => Mode::Snapshot(None),
         [command, directory] if command == "snapshot" => {
@@ -49,7 +67,12 @@ fn run() -> Result<()> {
         }
         _ => {
             return Err(
-                "Usage: sdk-cargo-registry [select | capture notice-directory | snapshot [notice-directory] | snapshot-graphs [notice-directory]] < request.json"
+                concat!(
+                    "Usage: sdk-cargo-registry ",
+                    "[select | resolve-git-checkouts | capture notice-directory | ",
+                    "snapshot [notice-directory] | snapshot-graphs [notice-directory]] < request.json\n",
+                    "       sdk-cargo-registry verify-inherited-notice revision upstream upstream-revision notice-directory",
+                )
                     .into(),
             );
         }
@@ -61,6 +84,11 @@ fn run() -> Result<()> {
     let root = cwd.canonicalize()?;
     if matches!(mode, Mode::Select) {
         stdout.write_all(&select_graphs(&root, &input)?)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
+    if matches!(mode, Mode::ResolveGitCheckouts) {
+        serde_json::to_writer(&mut stdout, &resolve_git_checkouts(&root, &input)?)?;
         writeln!(stdout)?;
         return Ok(());
     }

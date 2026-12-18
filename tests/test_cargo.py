@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sdk_tooling import cargo as cargo_module
-from sdk_tooling import registry_notices, registry_sources
+from sdk_tooling import registry_notices
 from sdk_tooling.cargo import (
     REGISTRY_NOTICE_INDEX,
     CargoDependencies,
@@ -215,7 +215,7 @@ class CargoTests(unittest.TestCase):
         command = self.selection_run if arguments == ["select"] else self.registry_run
         return command(root, crate, arguments, **process)
 
-    def run_registry_helper(self, root, crate, arguments, *, env, input, capture_output):
+    def run_registry_helper(self, root, crate, arguments, *, env, input, capture_output, **_):
         self.assertEqual((root, crate), (self.root, "cargo-registry"))
         self.assertTrue(capture_output)
         self.assertNotIn("GH_TOKEN", env)
@@ -293,15 +293,6 @@ class CargoTests(unittest.TestCase):
                     "resolve": {"nodes": nodes},
                 }
             ).encode()
-        if arguments == [
-            "git",
-            *registry_sources._GIT_INSPECTION_OPTIONS,
-            "rev-parse",
-            "--show-toplevel",
-            "--verify",
-            "HEAD^{commit}",
-        ]:
-            return subprocess.run(arguments, stdout=subprocess.PIPE, check=True, **options).stdout
         self.fail("Unexpected native command in fixture: " + repr(arguments))
 
     def write_lock(self):
@@ -341,33 +332,6 @@ class CargoTests(unittest.TestCase):
             next(p for p in records if p["name"] == "windows-dep")["features"],
             {TARGETS[2]: ["selected"]},
         )
-
-    def test_locked_metadata_requires_the_expected_workspace(self):
-        env = {"CARGO_NET_OFFLINE": "true"}
-        metadata = {"workspace_root": str(self.root)}
-        check_output = self.enterContext(
-            patch.object(subprocess, "check_output", return_value=json.dumps(metadata).encode())
-        )
-        self.assertEqual(registry_sources.locked_metadata(self.root, TARGETS[0], env), metadata)
-        check_output.assert_called_once_with(
-            [
-                "cargo",
-                "metadata",
-                "--locked",
-                "--offline",
-                "--format-version",
-                "1",
-                "--filter-platform",
-                TARGETS[0],
-            ],
-            cwd=self.root,
-            env=env,
-            stderr=subprocess.PIPE,
-            timeout=120,
-        )
-        check_output.return_value = json.dumps({"workspace_root": str(self.base)}).encode()
-        with self.assertRaisesRegex(RuntimeError, "different workspace root"):
-            registry_sources.locked_metadata(self.root, TARGETS[0], env)
 
     def test_native_graph_rejects_metadata_from_another_workspace(self):
         def command(arguments, **options):
@@ -725,14 +689,28 @@ class CargoTests(unittest.TestCase):
             {url: self.git_root},
         )
 
-        def report_unrelated_root(arguments, **options):
-            if arguments[0] == "git":
-                return f"{self.root}\n{self.git_sha}\n".encode()
-            return self.command(arguments, **options)
+        call = self.registry_run.call_args
+        self.assertEqual(call.args, (self.root, "cargo-registry", ["resolve-git-checkouts"]))
+        self.assertFalse(call.kwargs["target_dir"].is_relative_to(self.root))
+        self.assertFalse(call.kwargs["target_dir"].exists())
+        helper_env = call.kwargs["env"]
+        self.assertEqual(helper_env["CARGO_HOME"], self.env["CARGO_HOME"])
+        self.assertEqual(helper_env["CARGO_NET_OFFLINE"], "true")
+
+    def test_locked_git_checkout_requires_the_expected_workspace(self):
+        self.add_git()
+        url = "https://github.com/naviapps/LicenseKit.git"
+        checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
+        self.write_lock()
+
+        def report_unrelated_workspace(arguments, **options):
+            metadata = json.loads(self.command(arguments, **options))
+            metadata["workspace_root"] = str(self.base)
+            return json.dumps(metadata).encode()
 
         with (
-            patch.object(subprocess, "check_output", side_effect=report_unrelated_root),
-            self.assertRaisesRegex(ValueError, "manifest is outside its checkout"),
+            patch.object(subprocess, "check_output", side_effect=report_unrelated_workspace),
+            self.assertRaisesRegex(RuntimeError, "different workspace root"),
         ):
             cargo_module.locked_git_checkouts(
                 self.root, checkout, target=TARGETS[0], environment=self.env

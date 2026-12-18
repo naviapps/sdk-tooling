@@ -1,7 +1,7 @@
 use crate::{Result, is_link};
 use std::{
     env,
-    io::Read as _,
+    io::{Read as _, Write as _},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -15,19 +15,22 @@ const NULL_DEVICE: &str = "nul";
 const NULL_DEVICE: &str = "/dev/null";
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(super) fn checkout_root(crate_dir: &Path, revision: &str) -> Result<PathBuf> {
-    if revision.len() != 40
-        || !revision
+pub(super) fn is_commit_id(revision: &str) -> bool {
+    revision.len() == 40
+        && revision
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
+}
+
+pub(super) fn checkout_root(crate_dir: &Path, revision: &str) -> Result<PathBuf> {
+    if !is_commit_id(revision) {
         return Err("Git dependency requires a full immutable commit SHA".into());
     }
     let mismatch = "Git dependency differs from its locked revision";
     let output = inspect(
         crate_dir,
         "Git checkout identity",
-        &["rev-parse", "--show-toplevel", "--verify", "HEAD"],
+        &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"],
     )?;
     let (location, head) = std::str::from_utf8(&output)
         .map_err(|_| mismatch)?
@@ -48,17 +51,19 @@ pub(super) fn checkout_root(crate_dir: &Path, revision: &str) -> Result<PathBuf>
     let canonical_root = reported_root.canonicalize().map_err(|_| mismatch)?;
     let canonical_crate = crate_dir.canonicalize().map_err(|_| mismatch)?;
     let relative = canonical_crate
-        .strip_prefix(canonical_root)
+        .strip_prefix(&canonical_root)
         .map_err(|_| mismatch)?;
     let mut directories = crate_dir.ancestors();
     for _ in relative.components() {
         ordinary_directory(directories.next().ok_or(mismatch)?)?;
     }
     let root = directories.next().ok_or(mismatch)?;
-    if !same_location(root, reported_root) {
+    // The Git directory and its crate must be ordinary, while a parent of the
+    // checkout may be reached through an alias, such as /var on macOS.
+    ordinary_directory(root)?;
+    if root != reported_root && root.canonicalize().map_err(|_| mismatch)? != canonical_root {
         return Err(mismatch.into());
     }
-    ordinary_directory(root)?;
     // Keep an ordinary path for remap arguments. If only the Windows casing
     // differs, use Cargo's spelling so callers can strip the prefix from its paths.
     Ok(if root == reported_root {
@@ -77,18 +82,6 @@ fn ordinary_directory(path: &Path) -> Result<()> {
         return Err("Git dependency differs from its locked revision".into());
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn same_location(path: &Path, reported: &Path) -> bool {
-    let path = path.to_string_lossy().replace('\\', "/").to_lowercase();
-    let reported = reported.to_string_lossy().replace('\\', "/").to_lowercase();
-    Path::new(&path) == Path::new(&reported)
-}
-
-#[cfg(not(windows))]
-fn same_location(path: &Path, reported: &Path) -> bool {
-    path == reported
 }
 
 pub(super) fn check_clean(root: &Path) -> Result<()> {
@@ -129,7 +122,41 @@ pub(super) fn top_level_tree(root: &Path, tree: &str) -> Result<Vec<u8>> {
     )
 }
 
+pub(super) fn notice_tree(root: &Path, revision: &str, directory: &str) -> Result<Vec<u8>> {
+    inspect(
+        root,
+        "Git inherited notice tree",
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-rtz",
+            "--full-tree",
+            revision,
+            "--",
+            directory,
+        ],
+    )
+}
+
+pub(super) fn cat_notice_blobs(root: &Path, input: Vec<u8>) -> Result<Vec<u8>> {
+    inspect_with_input(
+        root,
+        "Git inherited notice bytes",
+        &["cat-file", "--batch"],
+        Some(input),
+    )
+}
+
 fn inspect(root: &Path, operation: &str, arguments: &[&str]) -> Result<Vec<u8>> {
+    inspect_with_input(root, operation, arguments, None)
+}
+
+fn inspect_with_input(
+    root: &Path,
+    operation: &str,
+    arguments: &[&str],
+    input: Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let failed =
         |reason| format!("Offline Cargo dependency inspection failed ({operation}): {reason}");
     let communication = "could not start or communicate with the subprocess";
@@ -140,7 +167,11 @@ fn inspect(root: &Path, operation: &str, arguments: &[&str]) -> Result<Vec<u8>> 
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .args(["-c", "core.fsmonitor=false", "-c", "core.longpaths=true"])
         .args(arguments)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     for (name, _) in env::vars_os() {
@@ -163,11 +194,22 @@ fn inspect(root: &Path, operation: &str, arguments: &[&str]) -> Result<Vec<u8>> 
     ]);
     let mut child = command.spawn().map_err(|_| failed(communication))?;
     let mut stdout = child.stdout.take().expect("Git stdout is piped");
-    // Drain the pipe while waiting so a large tree cannot block Git's exit.
+    let writer = input.map(|input| {
+        let mut stdin = child.stdin.take().expect("Git stdin is piped");
+        thread::spawn(move || stdin.write_all(&input))
+    });
+    // Drain output while Git reads any input and the caller waits for it to exit.
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let output = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let output = stdout.read_to_end(&mut bytes).and_then(|_| {
+            if let Some(writer) = writer {
+                writer
+                    .join()
+                    .map_err(|_| std::io::Error::other("Git input writer panicked"))??;
+            }
+            Ok(bytes)
+        });
         let _ = send.send(output);
     });
     let deadline = Instant::now() + TIMEOUT;

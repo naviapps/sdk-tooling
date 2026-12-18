@@ -7,6 +7,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+from . import cargo_tools
 from .adapters import python_command, tooling_command
 from .manifest import read_section
 from .workspaces import temporary_workspace
@@ -67,9 +68,14 @@ def load_plan(root):
 
 
 def expand_command(argv, *, temp, tooling):
-    paths = {"temp": str(temp), "tooling": str(tooling)}
+    paths = {
+        "temp": str(temp),
+        "tooling": str(tooling),
+        "tooling-rust": str(cargo_tools.source_root()),
+    }
     return [
-        re.sub(r"\{(temp|tooling)\}", lambda token: paths[token[1]], argument) for argument in argv
+        re.sub(r"\{(temp|tooling|tooling-rust)\}", lambda token: paths[token[1]], argument)
+        for argument in argv
     ]
 
 
