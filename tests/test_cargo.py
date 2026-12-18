@@ -379,6 +379,31 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "different workspace root"):
             registry_sources.locked_metadata(self.root, TARGETS[0], env)
 
+    def test_native_graph_rejects_metadata_from_another_workspace(self):
+        def command(arguments, **options):
+            metadata = json.loads(self.command(arguments, **options))
+            metadata["workspace_root"] = str(self.base)
+            return json.dumps(metadata).encode()
+
+        with (
+            patch.object(subprocess, "check_output", side_effect=command),
+            self.assertRaisesRegex(RuntimeError, "different workspace root"),
+        ):
+            self.dependencies(targets=TARGETS[:1])
+        self.selection_run.assert_called_once()
+
+    def test_native_graph_normalizes_repeated_roots_and_targets(self):
+        self.write_lock()
+        dependencies = CargoDependencies(
+            self.root,
+            ["sample-ffi", "sample-core", "sample-ffi"],
+            [TARGETS[1], TARGETS[0], TARGETS[1]],
+            self.env,
+        )
+        self.assertEqual(dependencies.roots, ["sample-core", "sample-ffi"])
+        self.assertEqual(dependencies.targets, sorted(TARGETS[:2]))
+        self.assertEqual([args[-1] for args, _ in self.calls], sorted(TARGETS[:2]))
+
     def test_selected_graph_rejects_changed_cargo_descriptors_across_targets(self):
         def command(arguments, **options):
             metadata = json.loads(self.command(arguments, **options))

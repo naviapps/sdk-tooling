@@ -555,8 +555,9 @@ actually built and rechecks shared inputs before publishing.
 
 For a workspace's default-feature builds, `sdk-tooling registry-notices` checks
 the locked normal and build dependency graphs for repeated `--package` and
-`--target` arguments. It resolves Cargo metadata offline and verifies the
-registry archive notices and required originals retained under `ThirdParty`.
+`--target` arguments. It runs Cargo metadata offline once per target. The Rust
+helper checks the reported workspace before selecting the dependency graphs and
+verifies the registry archive notices and required originals under `ThirdParty`.
 Pass the build's target triple to `--target`, including when building Windows
 x64 on an ARM64 host.
 

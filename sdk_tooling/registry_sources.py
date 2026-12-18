@@ -84,8 +84,8 @@ def inspection_runner(crate, env):
     return git
 
 
-def locked_metadata(root, target, env):
-    """Resolve locked Cargo metadata for an explicit target offline."""
+def locked_metadata_output(root, target, env):
+    """Run Cargo's locked offline metadata command for an explicit target."""
     command = [
         "cargo",
         "metadata",
@@ -96,8 +96,12 @@ def locked_metadata(root, target, env):
         "--filter-platform",
         target,
     ]
-    output = offline_command(command, root, env, operation="Cargo metadata")
-    metadata = json.loads(output)
+    return offline_command(command, root, env, operation="Cargo metadata")
+
+
+def locked_metadata(root, target, env):
+    """Read Cargo metadata for local Git checkout discovery."""
+    metadata = json.loads(locked_metadata_output(root, target, env))
     if Path(metadata["workspace_root"]).resolve() != Path(root).resolve():
         raise RuntimeError("Cargo resolved a different workspace root")
     return metadata

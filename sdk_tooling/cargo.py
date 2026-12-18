@@ -25,6 +25,7 @@ from .registry_sources import (
     inspection_runner,
     lock_index,
     locked_metadata,
+    locked_metadata_output,
     locked_package,
     package_identity,
 )
@@ -240,7 +241,7 @@ def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment
 def _graph_selection(packages, targets):
     if isinstance(packages, str) or isinstance(targets, str) or not packages or not targets:
         raise ValueError("Select package names and at least one target")
-    return {"roots": sorted(set(packages)), "targets": sorted(set(targets))}
+    return {"roots": list(packages), "targets": sorted(set(targets))}
 
 
 def _select_graphs(root, env, selections, *, helper_env):
@@ -254,7 +255,8 @@ def _select_graphs(root, env, selections, *, helper_env):
         input=json.dumps(
             {
                 "metadata": {
-                    target: locked_metadata(root, target, offline_env) for target in targets
+                    target: locked_metadata_output(root, target, offline_env).decode("utf-8")
+                    for target in targets
                 },
                 "selections": selections,
             }
@@ -296,13 +298,12 @@ class CargoDependencies:
         _graph=None,
     ):
         self.root = Path(root).resolve()
-        selection = _graph_selection(packages, targets)
-        self.roots, self.targets = selection["roots"], selection["targets"]
         self.env = _offline_environment(env)
         if _graph is None:
+            selection = _graph_selection(packages, targets)
             (_graph,) = _select_graphs(self.root, env, [selection], helper_env=helper_env)
-        order = lambda p: (p["name"], p["version"], p.get("source") or "")
-        self.packages = sorted(_graph["packages"], key=order)
+        self.roots, self.targets = _graph["roots"], _graph["targets"]
+        self.packages = _graph["packages"]
         self._workspace = set(_graph["workspace"])
         self.workspace_packages = [p for p in self.packages if p["id"] in self._workspace]
         self._features = _graph["features"]

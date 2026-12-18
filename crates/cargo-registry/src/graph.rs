@@ -1,14 +1,25 @@
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
+};
 
 #[derive(Deserialize, PartialEq, Serialize)]
 struct Package {
     id: String,
     name: String,
+    version: String,
     #[serde(flatten)]
     descriptor: Map<String, Value>,
+}
+
+impl Package {
+    fn sort_key(&self) -> (&str, &str, &str) {
+        let source = self.descriptor.get("source").and_then(Value::as_str);
+        (&self.name, &self.version, source.unwrap_or_default())
+    }
 }
 
 #[derive(Deserialize)]
@@ -37,6 +48,7 @@ struct Resolve {
 
 #[derive(Deserialize)]
 struct Metadata {
+    workspace_root: PathBuf,
     packages: Vec<Package>,
     workspace_members: Vec<String>,
     resolve: Resolve,
@@ -67,20 +79,22 @@ impl<'a> From<&'a Metadata> for Target<'a> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Selection {
-    roots: Vec<String>,
-    targets: Vec<String>,
+    roots: BTreeSet<String>,
+    targets: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
 struct Request {
-    metadata: BTreeMap<String, Metadata>,
+    metadata: BTreeMap<String, String>,
     selections: Vec<Selection>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 struct Graph<'a> {
+    #[serde(flatten)]
+    selection: &'a Selection,
     packages: Vec<&'a Package>,
     workspace: BTreeSet<&'a str>,
     features: BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a str>>>,
@@ -92,7 +106,7 @@ impl<'a> Graph<'a> {
         selected: &mut HashMap<&'a str, &'a Package>,
         name: &'a str,
         target: &Target<'a>,
-        roots: &[String],
+        roots: &BTreeSet<String>,
     ) -> Result<()> {
         let mut pending = Vec::new();
         for root in roots {
@@ -146,18 +160,42 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// Select the normal and build dependency closure for each requested Cargo graph.
-pub fn select_graphs(input: &[u8]) -> Result<Vec<u8>> {
-    let request: Request =
-        serde_json::from_slice(input).map_err(|_| "Invalid Cargo graph selection request")?;
-    let targets: BTreeMap<_, _> = request
-        .metadata
+/// Admit locked Cargo metadata and select each requested normal and build graph.
+pub fn select_graphs(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
+    let Request {
+        metadata,
+        selections,
+    } = serde_json::from_slice(input).map_err(|_| "Invalid Cargo graph selection request")?;
+    let metadata: BTreeMap<_, _> = metadata
+        .into_iter()
+        .map(|(name, document)| {
+            let metadata: Metadata =
+                serde_json::from_str(&document).map_err(|_| "Invalid Cargo metadata")?;
+            if !metadata
+                .workspace_root
+                .canonicalize()
+                .is_ok_and(|workspace| workspace == root)
+            {
+                return Err("Cargo resolved a different workspace root");
+            }
+            Ok((name, metadata))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let targets: BTreeMap<_, _> = metadata
         .iter()
         .map(|(name, metadata)| (name.as_str(), Target::from(metadata)))
         .collect();
     let mut graphs = Vec::new();
-    for selection in &request.selections {
-        let mut graph = Graph::default();
+    for selection in &selections {
+        if selection.roots.is_empty() || selection.targets.is_empty() {
+            return Err("Select package names and at least one target".into());
+        }
+        let mut graph = Graph {
+            selection,
+            packages: Vec::new(),
+            workspace: BTreeSet::new(),
+            features: BTreeMap::new(),
+        };
         let mut selected = HashMap::new();
         for name in &selection.targets {
             let (&name, target) = targets
@@ -165,6 +203,7 @@ pub fn select_graphs(input: &[u8]) -> Result<Vec<u8>> {
                 .ok_or("Missing Cargo metadata for selected target")?;
             graph.add_target(&mut selected, name, target, &selection.roots)?;
         }
+        graph.packages.sort_by_key(|package| package.sort_key());
         graphs.push(graph);
     }
     // Serialize while the selected descriptors still borrow from the metadata.

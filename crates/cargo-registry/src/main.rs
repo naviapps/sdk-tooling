@@ -57,12 +57,12 @@ fn run() -> Result<()> {
     let mut input = Vec::new();
     io::stdin().lock().read_to_end(&mut input)?;
     let mut stdout = io::stdout().lock();
+    let root = env::current_dir()?.canonicalize()?;
     if matches!(mode, Mode::Select) {
-        stdout.write_all(&select_graphs(&input)?)?;
+        stdout.write_all(&select_graphs(&root, &input)?)?;
         writeln!(stdout)?;
         return Ok(());
     }
-    let root = env::current_dir()?.canonicalize()?;
     let lock = read_workspace_lock(&root)?;
     if let Mode::Snapshot(directory) = mode {
         let snapshot = capture_snapshot(&lock, &input, &root, directory)?;
