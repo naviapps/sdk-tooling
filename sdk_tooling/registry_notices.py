@@ -24,6 +24,8 @@ class RegistrySnapshot:
     retained: dict[str, bytes]
     cache_ids: dict[PackageKey, str]
     locked_packages: frozenset[PackageIdentity]
+    workspace_inputs: dict[str, str]
+    workspace_packages: dict[str, dict[str, str]]
 
 
 def package_key(package) -> PackageKey:
@@ -74,6 +76,7 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
             {
                 "sources": graph.registry_packages(),
                 "notices": notices,
+                "workspace": list(graph.workspace_input_requests()),
                 "locked": [
                     {"name": name, "version": version, "source": source}
                     for name, version, source in locked
@@ -99,4 +102,6 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         retained={name: bytes.fromhex(data) for name, data in captured["retained"].items()},
         cache_ids=cache_ids,
         locked_packages=frozenset(locked),
+        workspace_inputs=captured["workspace"]["inputs"],
+        workspace_packages=captured["workspace"]["packages"],
     )

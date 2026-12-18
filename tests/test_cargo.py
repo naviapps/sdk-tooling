@@ -519,6 +519,11 @@ class CargoTests(unittest.TestCase):
         lock.write_bytes(original + b"\n# edited after registry verification\n")
         with self.assertRaisesRegex(RuntimeError, "Cargo.lock"):
             dependencies.provenance(registry_snapshot=snapshot)
+        with (
+            patch.object(registry_notices, "snapshot", return_value=snapshot),
+            self.assertRaisesRegex(RuntimeError, "Cargo.lock"),
+        ):
+            dependencies.provenance()
         self.registry_run.assert_called_once()
 
     def test_registry_snapshot_must_admit_every_selected_workspace_and_git_identity(self):
@@ -583,6 +588,33 @@ class CargoTests(unittest.TestCase):
         (self.root / "crates/core/build.rs").write_text("fn main() { changed(); }\n")
         self.assertNotEqual(provenance, dependencies.provenance())
 
+    def test_workspace_snapshot_reuses_shared_manifest_bytes_for_all_packages(self):
+        shared = self.root / "crates/Cargo.toml"
+        shared.write_bytes(b"[workspace]\n")
+        old_digest = sha(shared.read_bytes())
+        dependencies = self.dependencies()
+        product = FfiProduct(self.root, symbol_prefix="sample_")
+        snapshot = product.capture_registry(dependencies, env=self.env)
+        shared.write_bytes(b"[workspace]\n# Changed after capture\n")
+        captured = dependencies.provenance(registry_snapshot=snapshot)
+        self.assertEqual(captured["workspaceInputs"]["crates/Cargo.toml"], old_digest)
+        for package in captured["packages"]:
+            if package["source"] == "workspace":
+                self.assertEqual(package["inputs"]["crates/Cargo.toml"], old_digest)
+        fresh = dependencies.provenance()
+        self.assertEqual(fresh["workspaceInputs"]["crates/Cargo.toml"], sha(shared.read_bytes()))
+
+    def test_workspace_config_is_captured_through_a_cargo_directory_alias(self):
+        cargo = self.base / "shared cargo config"
+        cargo.mkdir()
+        config = cargo / "config.toml"
+        config.write_bytes(b"[build]\nincremental = false\n")
+        symlink_or_skip(self, self.root / ".cargo", cargo, target_is_directory=True)
+        provenance = self.dependencies().provenance()
+        self.assertEqual(
+            provenance["workspaceInputs"][".cargo/config.toml"], sha(config.read_bytes())
+        )
+
     def test_workspace_records_leave_production_rust_inputs_to_compiler_dep_info(self):
         dependencies = self.dependencies()
         before = dependencies.provenance()
@@ -607,6 +639,19 @@ class CargoTests(unittest.TestCase):
         script.write_text("fn main() { changed(); }\n")
         self.assertNotEqual(before, dependencies.provenance())
 
+    def test_workspace_manifest_build_path_is_resolved_within_workspace(self):
+        manifest = self.root / "crates/core/Cargo.toml"
+        script = self.root / "crates/ffi/configure build.rs"
+        script.write_text("fn main() {}\n")
+        for path in ("../ffi/configure build.rs", script.as_posix()):
+            with self.subTest(path=path):
+                manifest.write_text(f'[package]\nbuild = "{path}"\n')
+                provenance = self.dependencies().provenance()
+                core = next(p for p in provenance["packages"] if p["name"] == "sample-core")
+                self.assertEqual(
+                    core["inputs"]["crates/ffi/configure build.rs"], sha(script.read_bytes())
+                )
+
     def test_disabled_workspace_build_script_is_not_a_build_input(self):
         manifest = self.root / "crates/core/Cargo.toml"
         manifest.write_text(manifest.read_text() + "build = false\n")
@@ -621,6 +666,12 @@ class CargoTests(unittest.TestCase):
         outside = self.base / "outside-build.rs"
         outside.write_text("fn main() {}\n")
         self.core["targets"] = [{"kind": ["custom-build"], "src_path": str(outside)}]
+        with self.assertRaisesRegex(RuntimeError, "escapes"):
+            self.dependencies().provenance()
+
+    def test_workspace_build_script_cannot_use_a_drive_relative_component(self):
+        script = self.root / "crates/core/C:configure.rs"
+        self.core["targets"] = [{"kind": ["custom-build"], "src_path": str(script)}]
         with self.assertRaisesRegex(RuntimeError, "escapes"):
             self.dependencies().provenance()
 
@@ -886,7 +937,8 @@ class CargoTests(unittest.TestCase):
         with patch.object(cargo_module, "_read", wraps=cargo_module._read) as read:
             self.assertEqual(dependencies.configure_remaps(env, sysroot=self.sysroot), published)
         self.assertEqual(
-            sum(call.args[0] == self.root / "Cargo.lock" for call in read.call_args_list), 1
+            [call.args[0] for call in read.call_args_list],
+            [self.root / "Cargo.lock", self.git_root / "crates/private/Cargo.toml"],
         )
         git_commands = [args for args, _ in self.calls if args[0] == "git"]
         self.assertEqual(len(git_commands), len(self.calls))
@@ -1007,6 +1059,18 @@ class CargoTests(unittest.TestCase):
                 {
                     "sources": [package],
                     "notices": [package],
+                    "workspace": [
+                        {
+                            "id": self.core["id"],
+                            "directory": "crates/core",
+                            "build_scripts": [],
+                        },
+                        {
+                            "id": self.ffi["id"],
+                            "directory": "crates/ffi",
+                            "build_scripts": [],
+                        },
+                    ],
                     "locked": [
                         {"name": "sample-core", "version": "0.1.0", "source": None},
                         {"name": "sample-ffi", "version": "0.1.0", "source": None},

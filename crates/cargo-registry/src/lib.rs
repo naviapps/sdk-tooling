@@ -16,6 +16,7 @@ use tar::Archive;
 mod graph;
 mod retained;
 mod snapshot;
+mod workspace;
 
 #[doc(hidden)]
 pub use graph::select_graphs;

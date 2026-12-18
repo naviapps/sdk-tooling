@@ -1,0 +1,213 @@
+use crate::{Result, is_link, ordinary_component, sha256_hex};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+type Digests = BTreeMap<String, String>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspacePackage {
+    id: String,
+    directory: PathBuf,
+    build_scripts: Vec<PathBuf>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct WorkspaceSnapshot {
+    inputs: Digests,
+    packages: BTreeMap<String, Digests>,
+}
+
+struct Input {
+    bytes: Vec<u8>,
+    digest: String,
+}
+
+struct Inputs<'a> {
+    root: &'a Path,
+    files: BTreeMap<PathBuf, Option<Input>>,
+}
+
+impl Inputs<'_> {
+    fn get(&mut self, path: &Path) -> Result<Option<&Input>> {
+        let input = match self.files.entry(path.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(read_input(self.root, path)?),
+        };
+        Ok(input.as_ref())
+    }
+
+    fn require(&mut self, path: &Path) -> Result<&Input> {
+        self.get(path)?
+            .ok_or_else(|| "Build input must be a regular file".into())
+    }
+}
+
+pub(crate) fn capture_workspace(
+    root: &Path,
+    lock_digest: &str,
+    selected: Vec<WorkspacePackage>,
+) -> Result<WorkspaceSnapshot> {
+    let mut files = Inputs {
+        root,
+        files: BTreeMap::new(),
+    };
+    let mut inputs = BTreeMap::from([
+        ("Cargo.lock".into(), lock_digest.into()),
+        (
+            "Cargo.toml".into(),
+            files.require(Path::new("Cargo.toml"))?.digest.clone(),
+        ),
+    ]);
+    let config_dir = root.join(".cargo");
+    let config_alias = config_dir
+        .symlink_metadata()
+        .is_ok_and(|metadata| is_link(&metadata));
+    for name in [
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        ".cargo/config",
+        ".cargo/config.toml",
+    ] {
+        let path = Path::new(name);
+        let digest = if config_alias && path.starts_with(".cargo") {
+            // Workspace config can use an aliased .cargo directory. Build inputs
+            // selected below still reject links within their source boundary.
+            read_input(&config_dir, path.strip_prefix(".cargo")?)?.map(|input| input.digest)
+        } else {
+            files.get(path)?.map(|input| input.digest.clone())
+        };
+        if let Some(digest) = digest {
+            inputs.insert(name.into(), digest);
+        }
+    }
+    let mut packages = BTreeMap::new();
+    for package in selected {
+        let directory = relative_directory(&package.directory)?;
+        let manifest = directory.join("Cargo.toml");
+        let input = files.require(&manifest)?;
+        let mut hashes = BTreeMap::from([(portable(&manifest)?, input.digest.clone())]);
+        let mut scripts = package.build_scripts;
+        if scripts.is_empty() {
+            let document: toml::Table = toml::from_str(std::str::from_utf8(&input.bytes)?)?;
+            match document
+                .get("package")
+                .and_then(|package| package.get("build"))
+            {
+                Some(toml::Value::Boolean(false)) => {}
+                Some(toml::Value::String(path)) => scripts.push(build_path(root, directory, path)?),
+                _ => {
+                    let path = directory.join("build.rs");
+                    if files.get(&path)?.is_some() {
+                        scripts.push(path);
+                    }
+                }
+            }
+        }
+        for parent in directory.ancestors().skip(1) {
+            let path = parent.join("Cargo.toml");
+            if let Some(input) = files.get(&path)? {
+                hashes.insert(portable(&path)?, input.digest.clone());
+            }
+        }
+        for path in scripts {
+            let name = portable(&path)?;
+            let digest = if path == Path::new("Cargo.lock") {
+                lock_digest
+            } else {
+                &files.require(&path)?.digest
+            };
+            hashes.insert(name, digest.to_owned());
+        }
+        if packages.insert(package.id, hashes).is_some() {
+            return Err("Workspace snapshot contains duplicate packages".into());
+        }
+    }
+    Ok(WorkspaceSnapshot { inputs, packages })
+}
+
+fn relative_directory(path: &Path) -> Result<&Path> {
+    if path == Path::new(".") {
+        Ok(Path::new(""))
+    } else {
+        portable(path)?;
+        Ok(path)
+    }
+}
+
+fn portable(path: &Path) -> Result<String> {
+    let components: Vec<_> = path
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => name.to_str().filter(|name| ordinary_component(name)),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .filter(|parts: &Vec<_>| !parts.is_empty())
+        .ok_or("Build input escapes its selected source root")?;
+    Ok(components.join("/"))
+}
+
+fn build_path(root: &Path, directory: &Path, path: &str) -> Result<PathBuf> {
+    let absolute = std::path::absolute(root.join(directory).join(path))?;
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component),
+        }
+    }
+    if let Ok(relative) = normalized.strip_prefix(root) {
+        return Ok(relative.to_owned());
+    }
+    #[cfg(windows)]
+    {
+        // As in Windows pathlib, drive and directory casing does not change the
+        // workspace boundary. Files are always read below the original root.
+        let mut relative = normalized.components();
+        if root.components().all(|base| {
+            relative.next().is_some_and(|component| {
+                base.as_os_str().to_string_lossy().to_lowercase()
+                    == component.as_os_str().to_string_lossy().to_lowercase()
+            })
+        }) {
+            return Ok(relative.as_path().to_owned());
+        }
+    }
+    Err("Build input escapes its selected source root".into())
+}
+
+fn read_input(root: &Path, path: &Path) -> Result<Option<Input>> {
+    let mut current = root.to_owned();
+    let mut components = path.components().peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        current.push(name);
+        let metadata = match current.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if is_link(&metadata) {
+            return Err("Selected build source contains a link".into());
+        }
+        if components.peek().is_none() && metadata.is_file() {
+            let bytes = fs::read(current)?;
+            let digest = sha256_hex(&bytes);
+            return Ok(Some(Input { bytes, digest }));
+        }
+    }
+    Err("Build input must be a regular file".into())
+}

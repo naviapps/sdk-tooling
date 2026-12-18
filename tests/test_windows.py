@@ -488,7 +488,7 @@ class WindowsPublicationTests(unittest.TestCase):
             cache_ids = {FIXTURE_BUILD_REGISTRY: "initial build cache"}
             if notice_graph is not None:
                 cache_ids[FIXTURE_NOTICE_REGISTRY] = "initial notice cache"
-            return RegistrySnapshot("lock digest", {}, {}, {}, cache_ids, frozenset())
+            return RegistrySnapshot("lock digest", {}, {}, {}, cache_ids, frozenset(), {}, {})
 
         builder = SimpleNamespace(
             root=root,

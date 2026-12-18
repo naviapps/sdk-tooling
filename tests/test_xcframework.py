@@ -132,6 +132,8 @@ class NativeInputsTests(unittest.TestCase):
             {},
             {},
             frozenset(),
+            {},
+            {},
         )
         self.capture_registry = self.enterContext(
             patch.object(ffi.FfiProduct, "capture_registry", return_value=self.registry)

@@ -101,23 +101,6 @@ def _source_file(path, boundary):
     return _read(path)
 
 
-def _build_metadata_files(package, boundary):
-    """Manifests and build scripts only; compiler dep-info owns Rust inputs."""
-    crate = Path(package["manifest_path"]).parent
-    own_manifest = crate / "Cargo.toml"
-    manifest_bytes = _source_file(own_manifest, boundary)
-    files = {own_manifest.relative_to(boundary).as_posix(): manifest_bytes}
-    for parent in crate.parents:
-        if not parent.is_relative_to(boundary):
-            break
-        path = parent / "Cargo.toml"
-        if path.exists() or path.is_symlink():
-            files[path.relative_to(boundary).as_posix()] = _source_file(path, boundary)
-    for path in _build_script_paths(package, boundary, manifest_bytes=manifest_bytes):
-        files[path.relative_to(boundary).as_posix()] = _source_file(path, boundary)
-    return dict(sorted(files.items()))
-
-
 def _build_script_paths(package, boundary, *, manifest_bytes):
     crate = Path(package["manifest_path"]).parent
     scripts = build_script_targets(package)
@@ -359,22 +342,11 @@ class CargoDependencies:
             registry_snapshot = registry_notices.snapshot(
                 self, env=_notice_environment(self.env, offline=True)
             )
-        workspace = {
-            "Cargo.toml": _read(self.root / "Cargo.toml"),
-            "Cargo.lock": _read(self.root / "Cargo.lock"),
-        }
-        if _hash(workspace["Cargo.lock"]) != registry_snapshot.lock_digest:
+        if _hash(_read(self.root / "Cargo.lock")) != registry_snapshot.lock_digest:
             raise RuntimeError("Cargo.lock changed after registry verification")
         if not registry_snapshot.locked_packages.issuperset(self.lock_only_packages()):
             raise RuntimeError("Registry snapshot lacks the exact locked package identities")
-        for name in (
-            "rust-toolchain.toml",
-            "rust-toolchain",
-            ".cargo/config",
-            ".cargo/config.toml",
-        ):
-            if (self.root / name).exists() or (self.root / name).is_symlink():
-                workspace[name] = _read(self.root / name)
+        workspace = registry_snapshot.workspace_inputs.copy()
         records = []
         remaps = set()
         for package in self.packages:
@@ -385,18 +357,15 @@ class CargoDependencies:
                 "features": self._features[package["id"]],
             }
             if package["id"] in self._workspace:
-                crate = Path(package["manifest_path"]).parent
-                if not crate.resolve().is_relative_to(self.root) or source is not None:
-                    raise RuntimeError("Workspace package escapes the selected root")
-                files = _build_metadata_files(package, self.root)
+                inputs = registry_snapshot.workspace_packages.get(package["id"])
+                if inputs is None:
+                    raise RuntimeError("Registry snapshot lacks the exact workspace source inputs")
+                record.update(source="workspace", inputs=inputs.copy())
                 workspace.update(
-                    {
-                        name: data
-                        for name, data in files.items()
-                        if PurePosixPath(name).name == "Cargo.toml"
-                    }
+                    (name, digest)
+                    for name, digest in inputs.items()
+                    if PurePosixPath(name).name == "Cargo.toml"
                 )
-                record.update(source="workspace", inputs=_hashes(files))
             elif source and source.startswith(("registry+", "sparse+")):
                 _source(source)
                 registry = registry_snapshot.sources.get(registry_notices.package_key(package))
@@ -422,7 +391,7 @@ class CargoDependencies:
             {
                 "roots": self.roots,
                 "targets": self.targets,
-                "workspaceInputs": _hashes(workspace),
+                "workspaceInputs": workspace,
                 "packages": records,
             },
             remaps,
@@ -457,6 +426,24 @@ class CargoDependencies:
             for package in self.packages
             if (source := package.get("source")) and source.startswith(("registry+", "sparse+"))
         ]
+
+    def workspace_input_requests(self):
+        """Select the workspace manifests and build targets for native capture."""
+        for package in self.workspace_packages:
+            crate = Path(os.path.abspath(package["manifest_path"])).parent
+            if package.get("source") is not None or not crate.is_relative_to(self.root):
+                raise RuntimeError("Workspace package escapes the selected root")
+            scripts = []
+            for path in build_script_targets(package):
+                path = Path(os.path.abspath(path))
+                if not path.is_relative_to(self.root):
+                    raise RuntimeError("Build input escapes its selected source root")
+                scripts.append(path.relative_to(self.root).as_posix())
+            yield {
+                "id": package["id"],
+                "directory": crate.relative_to(self.root).as_posix(),
+                "build_scripts": scripts,
+            }
 
     def lock_only_packages(self):
         """Select workspace and Git identities that have no registry archive."""

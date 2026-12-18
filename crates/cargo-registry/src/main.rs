@@ -57,7 +57,8 @@ fn run() -> Result<()> {
     let mut input = Vec::new();
     io::stdin().lock().read_to_end(&mut input)?;
     let mut stdout = io::stdout().lock();
-    let root = env::current_dir()?.canonicalize()?;
+    let cwd = env::current_dir()?;
+    let root = cwd.canonicalize()?;
     if matches!(mode, Mode::Select) {
         stdout.write_all(&select_graphs(&root, &input)?)?;
         writeln!(stdout)?;
@@ -71,7 +72,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if let Mode::SnapshotGraphs(directory) = mode {
-        let snapshot = capture_graph_snapshot(&lock, &input, &root, directory)?;
+        let snapshot = capture_graph_snapshot(&lock, &input, &cwd, directory)?;
         serde_json::to_writer(&mut stdout, &snapshot)?;
         writeln!(stdout)?;
         return Ok(());

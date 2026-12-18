@@ -2,6 +2,7 @@ use crate::{
     CapturedNotices, Lock, NoticeScope, PackageRequest, Result,
     retained::{Index, load_retained, render_notices},
     sha256_hex, verify_package,
+    workspace::{WorkspacePackage, WorkspaceSnapshot, capture_workspace},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -61,6 +62,7 @@ struct GraphRequest {
     sources: Vec<RegistryKey>,
     notices: Option<Vec<RegistryKey>>,
     locked: Vec<LockOnlyPackage>,
+    workspace: Option<Vec<WorkspacePackage>>,
 }
 
 #[derive(Serialize)]
@@ -78,6 +80,8 @@ struct Snapshot {
     packages: Vec<SnapshotPackage>,
     #[serde(flatten)]
     notices: CapturedNotices,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<WorkspaceSnapshot>,
 }
 
 /// Capture the locked registry inputs requested by the CLI as one snapshot.
@@ -127,13 +131,18 @@ pub fn capture_graph_snapshot(
         })
     }));
     requested.extend(request.locked.into_iter().map(RequestedPackage::LockOnly));
-    capture_requested(
+    let mut snapshot = capture_requested(
         lock_bytes,
         &requested,
         workspace_root,
         notice_directory,
         true,
-    )
+    )?;
+    snapshot.workspace = request
+        .workspace
+        .map(|packages| capture_workspace(workspace_root, &snapshot.lock_digest, packages))
+        .transpose()?;
+    Ok(snapshot)
 }
 
 fn capture_requested(
@@ -237,5 +246,6 @@ fn capture_requested(
         lock_digest: sha256_hex(lock_bytes),
         packages,
         notices,
+        workspace: None,
     })
 }
