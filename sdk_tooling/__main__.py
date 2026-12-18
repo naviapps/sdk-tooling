@@ -209,7 +209,7 @@ def main(argv=None):
     c_headers.add_command(commands)
     distribution.add_command(commands)
     registry_notices.add_command(commands)
-    sdk_checks.add_commands(commands)
+    sdk_checks.add_command(commands)
     commands.add_parser(
         "windows",
         help="Run declared Windows x64 acceptance or an SDK-owned fixture",

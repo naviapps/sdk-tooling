@@ -15,7 +15,7 @@ class SDKChecksTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.parser = argparse.ArgumentParser()
-        sdk_checks.add_commands(self.parser.add_subparsers(required=True))
+        sdk_checks.add_command(self.parser.add_subparsers(required=True))
 
     def write(self, relative, text):
         path = self.root / relative
@@ -26,57 +26,6 @@ class SDKChecksTests(unittest.TestCase):
     def check(self, *arguments):
         options = self.parser.parse_args(arguments)
         options.handler(options, root=self.root)
-
-    def test_detailed_swift_consumer_uses_owned_fixture_and_inputs(self):
-        self.write("Package.swift", "// SDK manifest")
-        fixture = self.write(
-            "fixtures/consumers/swift/Package.swift", "// consumer manifest"
-        ).parent
-        self.write(
-            "sdk-tooling.toml",
-            """
-            [checks.swift]
-            executable = "SDKConsumer"
-            inputs = ["Package.swift"]
-
-            [distribution.macos]
-            commands = [["make", "check-distribution"]]
-            """,
-        )
-        with (
-            patch("sys.platform", "darwin"),
-            patch("sdk_tooling.consumers.swiftpm.run_swift_consumer") as run,
-        ):
-            self.check(
-                "swift-consumer",
-                "--distribution",
-                "--build-system",
-                "swiftbuild",
-                "--allow-warnings",
-            )
-        run.assert_called_once()
-        self.assertEqual(run.call_args.kwargs["root"], self.root)
-        self.assertEqual(run.call_args.kwargs["fixture"], fixture)
-        self.assertEqual(list(run.call_args.kwargs["inputs"]), ["Package.swift"])
-        self.assertEqual(list(run.call_args.kwargs["executables"]), ["SDKConsumer"])
-        self.assertTrue(run.call_args.kwargs["verify_dependencies"])
-        self.assertEqual(run.call_args.kwargs["build_system"], "swiftbuild")
-        self.assertFalse(run.call_args.kwargs["warnings_as_errors"])
-
-    def test_swift_dependency_verification_is_opt_in_per_sdk(self):
-        for enabled in (False, True):
-            with self.subTest(verify_dependencies=enabled):
-                self.write(
-                    "sdk-tooling.toml",
-                    '[checks.swift]\nexecutable = "Example"\ninputs = ["Package.swift"]\n'
-                    f"verify_dependencies = {str(enabled).lower()}\n",
-                )
-                with (
-                    patch("sys.platform", "darwin"),
-                    patch("sdk_tooling.consumers.swiftpm.run_swift_consumer") as run,
-                ):
-                    self.check("swift-consumer")
-                self.assertEqual(run.call_args.kwargs["verify_dependencies"], enabled)
 
     def test_installed_consumer_resolves_cargo_pins_and_supplies_owned_c_options(self):
         self.write("Artifacts/CExample.framework/Headers/example.h", "/* SDK header */")

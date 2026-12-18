@@ -6,13 +6,13 @@ import unittest
 from pathlib import Path
 
 from sdk_tooling import adapters
-from sdk_tooling.consumers import swiftpm
+from sdk_tooling.consumers import rust_c
 
 
 class AdapterTests(unittest.TestCase):
     def test_load_accepts_package_modules_but_not_relative_names(self):
-        self.assertIs(adapters.load("consumers.swiftpm"), swiftpm)
-        for name in (".swiftpm", "consumers..swiftpm", "consumers/swiftpm", "consumers.swiftpm."):
+        self.assertIs(adapters.load("consumers.rust_c"), rust_c)
+        for name in (".rust_c", "consumers..rust_c", "consumers/rust_c", "consumers.rust_c."):
             with (
                 self.subTest(name=name),
                 self.assertRaisesRegex(ValueError, "Invalid SDK Tooling module"),
@@ -68,7 +68,7 @@ class AdapterTests(unittest.TestCase):
 
             evidence = adapters.support_inputs(root)
             self.assertEqual({name for name in evidence if not name.startswith("@")}, set(sources))
-            self.assertIn("@sdk-tooling/sdk_tooling/consumers/swiftpm.py", evidence)
+            self.assertIn("@sdk-tooling/sdk_tooling/consumers/rust_c.py", evidence)
             self.assertIn("@sdk-tooling/crates/git-repository-variables.txt", evidence)
             fixture = "fixtures/acceptance/windows/verify-package.ps1"
             (root / fixture).write_bytes(b"modified")

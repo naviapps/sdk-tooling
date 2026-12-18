@@ -153,9 +153,8 @@ upgrading the producer pin.
 ```toml
 [distribution.macos]
 commands = [
-  ["xcodebuild", "-version"],
-  ["sdk-tooling", "xcframework", "--verify"],
-  ["sdk-tooling", "swift-consumer", "--distribution"],
+  ["cargo", "fetch", "--locked"],
+  ["sdk-tooling", "rust-c-consumers", "--language", "rust"],
 ]
 
 [distribution.windows]
@@ -239,10 +238,8 @@ of the macOS and Windows jobs.
 ### Native artifacts
 
 For macOS SDKs with `[native]`, the workflow checks the committed inputs,
-prepares the XCFrameworks, and runs the Swift tests and standalone SwiftPM
-consumer against the resulting binaries. It uploads
-[framework ZIPs and receipts](#archive-regenerated-xcframeworks). SwiftPM path
-targets still load their artifacts from the SDK checkout.
+prepares the XCFrameworks, and uploads
+[framework ZIPs and receipts](#archive-regenerated-xcframeworks).
 
 Commit the SDK sources and keep generated frameworks outside Git. The macOS
 plan prepares its frameworks, for example with
@@ -251,14 +248,15 @@ Declare any required setup commands in the plan, including
 `["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]`
 and `["cargo", "fetch", "--locked"]` as needed. A Windows plan
 can start with `["rustup", "install", "--no-self-update"]` to prepare the
-checkout's pinned toolchain. The standalone Swift check uses the frameworks
-from the macOS plan, and archiving verifies the generated outputs and receipts.
+checkout's pinned toolchain. Archiving verifies the generated outputs and receipts.
 Set `prepare-native: true` in the SDK source workflow. Provide
 `mise run prepare-native` to generate the local framework and declare it as a
-dependency of Swift and C checks that use the framework. If Swift needs other
-local packages or frameworks, prepare those in the macOS plan. The hosted
-workflow uses the committed `mise.toml` to run `mise run --skip-deps test` after
-the plan and framework build.
+dependency of checks that use the framework.
+
+For historical Swift packages, the hosted workflow runs
+`mise run --skip-deps test` from the SDK checkout and calls
+`swift-consumer --distribution` through that revision's pinned producer.
+These checks use the frameworks from the macOS plan before archiving.
 
 The Windows plan can retain SDK-owned evidence in `VM_RUNNER_ARTIFACTS_DIR`.
 Download the Windows evidence from the successful run with
@@ -888,48 +886,6 @@ policy.
 Native x64 delivery clears the inherited Cargo runner for the x64 MSVC target
 before applying SDK-specific build options, so a launcher runner is not used
 for the hosted or local Windows checks.
-
-### External SwiftPM consumers
-
-Run `mise run sdk-tooling -- swift-consumer` from the SDK checkout. The `[checks.swift]`
-section declares `inputs`, `executable` or `executables`, and
-an optional `fixture` path that defaults to `fixtures/consumers/swift`. Include
-every required target path, native artifact, resource and retained notice in
-`inputs`. The fixture's `Package.swift` selects products from the staged SDK at
-`../sdk`. The fixture owns its platform requirements and API assertions.
-
-```toml
-[checks.swift]
-inputs = ["Package.swift", "Sources", "Tests", "LICENSE"]
-executable = "ExampleConsumer"
-```
-
-Relative framework symlinks are retained. Links outside the staged tree fail.
-Developer tools, Rust crates and generated output roots are excluded, along with
-recursive `.git`, `.build`, `.native-build`, `.swiftpm` and `__pycache__` directories.
-
-The shared gate runs Xcode's Swift with complete concurrency checking and treats
-warnings as errors by default. `--build-system swiftbuild` selects Swift Build.
-`--allow-warnings` omits the global warning flag when it conflicts with a dependency's
-compiler flags. The gate also uses a system-only PATH, isolated SwiftPM
-config/security/cache, module cache, temporary and scratch directories, and no
-inherited compiler or native-loader overrides. It preserves the caller's `HOME`
-and existing `CFFIXED_USER_HOME` so Xcode-managed developer components stay outside
-the disposable consumer tree.
-
-The contributor check runs the declared executables with the fixture manifest
-and `Sources`. Select full dependency verification with `--distribution` or set
-`verify_dependencies = true` in `[checks.swift]`. Full verification builds the entire
-fixture, rejects resolved dependencies outside the fresh install, and enforces
-the SDK's `Package.resolved` at the consumer root when present. It retains SDK and
-fixture `.swiftpm/configuration/mirrors.json` files and rejects conflicting policy.
-`--mirror-config` and `--git-config` also select full verification with an
-explicit policy file. Full verification can use the job's `GIT_CONFIG_GLOBAL`
-for dependency URL rewrites. With no such policy, full verification can stage a
-shallow local mirror from the SDK's SwiftPM repository cache when its version tag
-matches the locked commit. The consumer still builds with its own checkout,
-lockfile, and cache. SwiftPM handles dependencies that have no usable local tag.
-Both checks remove their temporary state when done.
 
 ### Installed Rust and C consumers
 

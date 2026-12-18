@@ -10,7 +10,7 @@ Consumers can use the prepared SDK packages directly.
 - [Check and format source][quality checks]
 - [Configure distribution and find its artifacts][hosted distribution]
 - [Build and verify SDK packages on Windows on Arm](#windows-on-arm)
-- [Verify installed SwiftPM, Rust and C consumers][consumer verification]
+- [Verify installed Rust and C consumers][consumer verification]
 - [Recover artifacts after a failed replacement][artifact recovery]
 
 ## Use a pinned revision

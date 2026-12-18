@@ -394,7 +394,7 @@ class DistributionTests(unittest.TestCase):
                 ],
             )
 
-    def test_source_only_swift_distribution_uses_mise_after_framework_preparation(self):
+    def test_historical_swift_distribution_uses_the_pinned_consumer(self):
         with tempfile.TemporaryDirectory() as disposable:
             root = Path(disposable).resolve()
             source = root / "sdk"

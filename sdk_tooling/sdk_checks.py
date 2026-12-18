@@ -2,13 +2,12 @@
 
 import json
 import re
-import sys
 import tomllib
 from pathlib import Path
 
 from .artifacts import canonical_relative
 from .cargo import workspace_git_pins
-from .consumers import rust_c, rust_git, swiftpm
+from .consumers import rust_c, rust_git
 from .manifest import read_section
 
 
@@ -35,53 +34,11 @@ def _strings(value, label):
     return tuple(_string(item, label) for item in value)
 
 
-def _boolean(value, label):
-    if type(value) is not bool:
-        raise ValueError(f"{label} must be a boolean")
-    return value
-
-
 def _relative(value, label):
     value = _string(value, label)
     if canonical_relative(value) is None:
         raise ValueError(f"{label} must be a canonical relative path")
     return value
-
-
-def _inside(root, value, label):
-    path = root / _relative(value, label)
-    if not path.resolve().is_relative_to(root):
-        raise ValueError(f"{label} escapes the SDK checkout")
-    return path
-
-
-def swift_command(args, *, root):
-    if sys.platform != "darwin":
-        raise ValueError("Swift native consumer acceptance requires macOS")
-    root = Path(root).resolve(strict=True)
-    config = _section(root, "swift")
-    inputs = tuple(
-        _relative(path, "swift.inputs") for path in _strings(config.get("inputs"), "swift.inputs")
-    )
-    fixture = _inside(root, config.get("fixture", "fixtures/consumers/swift"), "swift.fixture")
-    if ("executable" in config) == ("executables" in config):
-        raise ValueError("Declare swift.executable or swift.executables")
-    verify_dependencies = _boolean(
-        config.get("verify_dependencies", False), "swift.verify_dependencies"
-    )
-    swiftpm.run_swift_consumer(
-        root=root,
-        inputs=inputs,
-        fixture=fixture,
-        executables=_strings(
-            config.get("executables", [config.get("executable")]), "swift executable names"
-        ),
-        verify_dependencies=verify_dependencies or args.distribution,
-        git_config=args.git_config,
-        mirror_config=args.mirror_config,
-        build_system=args.build_system or config.get("build_system"),
-        warnings_as_errors=not args.allow_warnings,
-    )
 
 
 def _c_fixture(config):
@@ -233,16 +190,7 @@ def rust_c_command(args, *, root):
     )
 
 
-def add_commands(commands):
-    swift = commands.add_parser("swift-consumer", help="Check the SDK's external Swift package")
-    swift.add_argument("--distribution", action="store_true", help="Verify the dependency graph")
-    swift.add_argument("--git-config", type=Path, help="Explicit job-private Git configuration")
-    swift.add_argument("--mirror-config", type=Path, help="Explicit SwiftPM mirrors.json")
-    swift.add_argument(
-        "--build-system", choices=swiftpm.SWIFT_BUILD_SYSTEMS, help="SwiftPM build system"
-    )
-    swift.add_argument("--allow-warnings", action="store_true", help="Allow Swift warnings")
-    swift.set_defaults(handler=swift_command)
+def add_command(commands):
     rust_c_cli = commands.add_parser(
         "rust-c-consumers", help="Check Rust from Git and C against a copied framework"
     )
