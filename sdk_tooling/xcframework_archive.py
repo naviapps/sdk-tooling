@@ -2,16 +2,14 @@
 
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 from . import cargo_tools
-from .artifacts import build_lock, file_sha256, write_json
+from .artifacts import build_lock, write_json
 from .c_headers import prepare_generated
 from .git_context import INSPECTION_OPTIONS, checkout_status, inspection_environment
-from .macos_framework import framework_members
 from .xcframework import (
     _framework_placement,
     framework_inspector,
@@ -53,38 +51,25 @@ def _can_reuse_cargo_target(root):
     return not subprocess.check_output([*command, "ls-files", "-z", "--", relative], **options)
 
 
-def _write_archive(root, bundle, output, *, target_directory):
-    members = [
-        {"name": name, "mode": mode, "link": list(link) if link is not None else None}
-        for _, name, mode, link in framework_members(bundle)
-    ]
-    arguments = [bundle, output]
-    process = {"input": json.dumps(members).encode(), "capture_output": True}
-    if _can_reuse_cargo_target(root):
-        result = cargo_tools.run(root, "xcframework-archive", arguments, **process)
-    else:
-        cargo = shutil.which("cargo")
-        if cargo is None:
-            raise ValueError("Put the SDK's pinned Cargo on PATH")
-        result = subprocess.run(
-            [
-                Path(cargo).absolute(),
-                "run",
-                "--quiet",
-                "--locked",
-                "--target",
-                "host-tuple",
-                "--target-dir",
-                target_directory,
-                "--manifest-path",
-                cargo_tools.manifest_path("xcframework-archive"),
-                "--",
-                *arguments,
-            ],
-            cwd=root,
-            check=False,
-            **process,
-        )
+def _write_archive(product, receipt, placement, stage):
+    root = product.root
+    result = cargo_tools.run(
+        root,
+        "xcframework-archive",
+        [
+            product.artifact,
+            stage / (product.artifact.name + ".zip"),
+            stage / product.receipt.name,
+        ],
+        target_dir=None if _can_reuse_cargo_target(root) else stage.parent / "target",
+        input=json.dumps(
+            {
+                "members": [(name, mode) for name, (_, _, mode, _, _, _) in placement.items()],
+                "receipt": receipt.decode("utf-8"),
+            }
+        ).encode(),
+        capture_output=True,
+    )
     if result.returncode:
         message = result.stderr.decode(errors="replace").strip()
         raise RuntimeError(message or "XCFramework archive writer failed")
@@ -101,17 +86,16 @@ def _require_unchanged(product, receipt, placement):
 
 
 def _archive_product(product, receipt, record, stage, *, inspector, receipt_session):
-    archive = stage / (product.artifact.name + ".zip")
     placement = _framework_placement(product.artifact)
+    metadata = None
 
     def capture_outputs():
+        nonlocal metadata
         prefix = product.artifact.parent.relative_to(product.root)
-        members = _write_archive(
-            product.root, product.artifact, archive, target_directory=stage.parent / "target"
-        )
-        inventory = {(prefix / name).as_posix(): digest for name, digest in members.items()}
+        captured = _write_archive(product, receipt, placement, stage)
         _require_unchanged(product, receipt, placement)
-        return inventory
+        metadata = captured["archive"]
+        return {(prefix / name).as_posix(): digest for name, digest in captured["members"].items()}
 
     product._verify_receipt(
         record,
@@ -119,14 +103,7 @@ def _archive_product(product, receipt, record, stage, *, inspector, receipt_sess
         receipt_session=receipt_session,
         capture_outputs=capture_outputs,
     )
-    staged_receipt = stage / product.receipt.name
-    with staged_receipt.open("xb") as target:
-        target.write(receipt)
-
-    def metadata(path):
-        return {"file": path.name, "bytes": path.stat().st_size, "sha256": file_sha256(path)}
-
-    return metadata(archive) | {"receipt": metadata(staged_receipt)}, placement
+    return metadata, placement
 
 
 def archive_xcframeworks(root, output, *, revision=None):

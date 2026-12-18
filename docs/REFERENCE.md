@@ -502,11 +502,13 @@ the tooling revision so a test/package-driver update need not rebuild frameworks
 The macOS distribution workflow uses the CLI to archive verified framework
 outputs and their receipts. Each ZIP includes the named XCFramework at its root
 and retains its internal framework symlinks and executable permissions.
-The locked Rust archive writer hashes the member bytes it writes to the ZIP.
+The locked Rust archive writer uses the validated member list, hashes the bytes it
+writes to the ZIP, and stages the original receipt bytes. It reports the size and
+SHA-256 digest of both staged files.
 For offline archiving, fetch the writer's dependencies from the pinned tooling
 checkout with `cargo fetch --locked --manifest-path crates/xcframework-archive/Cargo.toml`.
-`xcframeworks.json` records the SDK revision and the size and SHA-256 digest of
-each ZIP and receipt. Download the verification output from the completed run:
+`xcframeworks.json` records the SDK revision and the staged file sizes and digests.
+Download the verification output from the completed run:
 
 ```sh
 gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-xcframeworks-*'
@@ -515,7 +517,8 @@ gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-xcframeworks-*'
 Build, verify, and archive with the same SDK Tooling revision. Commit source and
 retained notice inputs. Ignore generated declarations, frameworks, and receipts.
 The archive command checks the clean checkout before preparing generated
-declarations and again before publishing. Use a new destination outside the SDK checkout.
+declarations. Before publishing it rechecks the checkout, each framework's file
+identity, and the original receipts. Use a new destination outside the SDK checkout.
 Hosted distribution runs the archive with the producer that accepts the SDK's
 `[tooling]` declaration and matches its distribution plan. The archive checks
 generated declarations against the bundled copies.

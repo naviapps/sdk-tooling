@@ -135,6 +135,10 @@ class XcframeworkArchiveTests(unittest.TestCase):
         nested_link = self.alias.with_name("Réseau")
         nested_link.symlink_to("Versions/../Versions/A/CFixture")
         self.record()
+        receipt_bytes = (
+            json.dumps(json.loads(self.receipt.read_bytes()), ensure_ascii=False) + "\n"
+        ).encode()
+        self.receipt.write_bytes(receipt_bytes)
         first = archive_xcframeworks(self.sdk, self.workspace / "first", revision=self.revision)
         os.utime(self.library, (1, 1))
         second = archive_xcframeworks(self.sdk, self.workspace / "second")
@@ -147,6 +151,7 @@ class XcframeworkArchiveTests(unittest.TestCase):
             payload = (first.parent / output["file"]).read_bytes()
             self.assertEqual(output["bytes"], len(payload))
             self.assertEqual(output["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual((first.parent / module["receipt"]["file"]).read_bytes(), receipt_bytes)
         archive_path = first.parent / module["file"]
         self.assertEqual(archive_path.read_bytes(), (second.parent / module["file"]).read_bytes())
         with ZipFile(archive_path) as archive:
@@ -339,8 +344,8 @@ class XcframeworkArchiveTests(unittest.TestCase):
         destination = self.workspace / "archive"
         self.artifact.chmod(0o755)
 
-        def change_root_permissions(root, bundle, output, *, target_directory):
-            evidence = _write_archive(root, bundle, output, target_directory=target_directory)
+        def change_root_permissions(product, receipt, placement, stage):
+            evidence = _write_archive(product, receipt, placement, stage)
             self.artifact.chmod(0o700)
             return evidence
 
