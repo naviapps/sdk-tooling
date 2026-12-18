@@ -22,13 +22,11 @@ struct Checkout {
 impl Checkout {
     fn new(name: &'static str) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        let parent = directory.path().canonicalize().unwrap();
-        #[cfg(not(unix))]
-        let parent = directory.path().to_owned();
-        let root = parent.join(name);
+        let root = directory.path().join(name);
         fs::create_dir(&root).unwrap();
         git(&root, &["init", "--object-format=sha1"]);
+        // Use Git's ordinary absolute path even when the system temp path is aliased.
+        let root = PathBuf::from(git(&root, &["rev-parse", "--show-toplevel"]));
         let manifest = root.join(CRATE_PATH).join("Cargo.toml");
         for (path, bytes) in [
             (
@@ -117,6 +115,8 @@ fn git(root: &Path, arguments: &[&str]) -> String {
             &format!("core.hooksPath={null}"),
             "-c",
             "core.autocrlf=false",
+            "-c",
+            "core.longpaths=true",
             "-c",
             "user.name=SDK Tooling Fixture",
             "-c",
