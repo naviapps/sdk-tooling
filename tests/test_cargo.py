@@ -144,11 +144,8 @@ class CargoTests(unittest.TestCase):
         self.command_patch = patch.object(subprocess, "check_output", side_effect=self.command)
         self.command_patch.start()
         self.addCleanup(self.command_patch.stop)
-        self.selection_run = Mock(side_effect=self.run_registry_helper)
         self.registry_run = Mock(side_effect=self.run_registry_helper)
-        self.enterContext(
-            patch.object(registry_notices.cargo_tools, "run", side_effect=self.registry_command)
-        )
+        self.enterContext(patch.object(registry_notices.cargo_tools, "run", self.registry_run))
 
     def workspace(self, name, directory):
         path = self.root / "crates" / directory
@@ -211,17 +208,15 @@ class CargoTests(unittest.TestCase):
         )
         return package
 
-    def registry_command(self, root, crate, arguments, **process):
-        command = self.selection_run if arguments == ["select"] else self.registry_run
-        return command(root, crate, arguments, **process)
-
-    def run_registry_helper(self, root, crate, arguments, *, env, input, capture_output, **_):
+    def run_registry_helper(self, root, crate, arguments, *, env, input, capture_output=False, **_):
         self.assertEqual((root, crate), (self.root, "cargo-registry"))
-        self.assertTrue(capture_output)
         self.assertNotIn("GH_TOKEN", env)
-        return subprocess.run(
+        if arguments != ["verify-selected-notices"]:
+            self.assertTrue(capture_output)
+        self.registry_result = subprocess.run(
             [self.registry_helper, *arguments], cwd=root, env=env, input=input, capture_output=True
         )
+        return self.registry_result
 
     def add_git(self, *, root_crate=False):
         return self.commit_git_source(self.create_git_source(root_crate=root_crate))
@@ -304,9 +299,15 @@ class CargoTests(unittest.TestCase):
             )
         (self.root / "Cargo.lock").write_text("version = 4\n\n" + "\n\n".join(sections))
 
-    def dependencies(self, targets=TARGETS):
+    def prepare(self, targets=TARGETS, **options):
         self.write_lock()
-        return CargoDependencies(self.root, ["sample-ffi"], targets, self.env)
+        return CargoDependencies.prepare_native(
+            self.root, self.env, ["sample-ffi"], targets, **options
+        )
+
+    def dependencies(self, targets=TARGETS):
+        graph, _ = self.prepare(targets)
+        return graph
 
     def select(self, package, target=None, kind=None):
         for triple in (target,) if target else TARGETS:
@@ -344,15 +345,15 @@ class CargoTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "different workspace root"),
         ):
             self.dependencies(targets=TARGETS[:1])
-        self.selection_run.assert_called_once()
+        self.registry_run.assert_called_once()
 
     def test_native_graph_normalizes_repeated_roots_and_targets(self):
         self.write_lock()
-        dependencies = CargoDependencies(
+        dependencies, _ = CargoDependencies.prepare_native(
             self.root,
+            self.env,
             ["sample-ffi", "sample-core", "sample-ffi"],
             [TARGETS[1], TARGETS[0], TARGETS[1]],
-            self.env,
         )
         self.assertEqual(dependencies.roots, ["sample-core", "sample-ffi"])
         self.assertEqual(dependencies.targets, sorted(TARGETS[:2]))
@@ -374,6 +375,49 @@ class CargoTests(unittest.TestCase):
             ),
         ):
             self.dependencies()
+
+    def test_registry_notices_verifies_only_selected_registry_packages_in_one_helper_run(self):
+        from sdk_tooling.__main__ import main
+
+        dev = self.registry_package("unused-dev")
+        self.select(dev, kind="dev")
+        ignored_license = Path(dev["manifest_path"]).with_name("LICENSE-MIT")
+        ignored_license.write_bytes(b"changed dev-only license")
+        self.add_git()
+        (self.git_root / "crates/private/src/lib.rs").write_bytes(b"changed Git source")
+        self.write_lock()
+        args = [
+            "registry-notices",
+            "--package",
+            "sample-ffi",
+            "--target",
+            TARGETS[1],
+            "--target",
+            TARGETS[0],
+            "--target",
+            TARGETS[1],
+        ]
+        with (
+            patch.object(Path, "cwd", return_value=self.root),
+            patch.object(os, "environ", self.env),
+        ):
+            self.assertEqual(main(args), 0)
+            self.assertEqual(
+                self.registry_result.stdout,
+                b"Verified registry dependency notices against the locked Cargo archives.\n",
+            )
+            self.registry_run.assert_called_once()
+            self.assertEqual(
+                self.registry_run.call_args.args,
+                (self.root, "cargo-registry", ["verify-selected-notices"]),
+            )
+            self.assertEqual([args[-1] for args, _ in self.calls], sorted(TARGETS[:2]))
+
+            selected_license = Path(self.registry["manifest_path"]).with_name("LICENSE-MIT")
+            selected_license.write_bytes(b"changed selected license")
+            self.assertEqual(main(args), 1)
+            self.assertEqual(self.registry_result.stdout, b"")
+            self.assertIn(b"differ", self.registry_result.stderr)
 
     def test_build_preparation_shares_metadata_and_verifies_each_exact_registry_request_once(self):
         other = self.workspace("other-ffi", "other")
@@ -404,7 +448,6 @@ class CargoTests(unittest.TestCase):
             self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
         )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
-        self.selection_run.assert_not_called()
         self.registry_run.assert_called_once()
         command = self.registry_run.call_args
         self.assertEqual(
@@ -487,9 +530,7 @@ class CargoTests(unittest.TestCase):
             self.assertNotIn("unusable manifest", str(error.exception))
 
     def test_registry_snapshot_requires_the_exact_lock_bytes_used_in_the_receipt(self):
-        dependencies = self.dependencies()
-        product = FfiProduct(self.root, symbol_prefix="sample_")
-        snapshot = product.capture_registry(dependencies, env=self.env)
+        dependencies, snapshot = self.prepare()
         lock = self.root / "Cargo.lock"
         original = lock.read_bytes()
         self.assertEqual(
@@ -499,10 +540,7 @@ class CargoTests(unittest.TestCase):
         lock.write_bytes(original + b"\n# edited after registry verification\n")
         with self.assertRaisesRegex(RuntimeError, "Cargo.lock"):
             dependencies.provenance(registry_snapshot=snapshot)
-        with (
-            patch.object(registry_notices, "snapshot", return_value=snapshot),
-            self.assertRaisesRegex(RuntimeError, "Cargo.lock"),
-        ):
+        with self.assertRaisesRegex(RuntimeError, "Cargo.lock"):
             dependencies.provenance()
         self.registry_run.assert_called_once()
 
@@ -511,9 +549,7 @@ class CargoTests(unittest.TestCase):
         git = self.add_git()
         for target in TARGETS:
             self.edges[target][self.ffi["id"]].remove((git["id"], None))
-        dependencies = self.dependencies()
-        product = FfiProduct(self.root, symbol_prefix="sample_")
-        snapshot = product.capture_registry(dependencies, env=self.env)
+        _, snapshot = self.prepare()
         for package in (other, git):
             self.select(package)
             changed = self.dependencies()
@@ -531,18 +567,16 @@ class CargoTests(unittest.TestCase):
         symlink_or_skip(self, alias, cargo_home, target_is_directory=True)
         manifest = Path(self.registry["manifest_path"]).relative_to(cargo_home)
         self.registry["manifest_path"] = str(alias / manifest)
-        dependencies = self.dependencies()
-        product = FfiProduct(self.root, symbol_prefix="sample_")
-        initial = product.capture_registry(dependencies, env=self.env)
+        initial_graph, initial = self.prepare()
 
         replacement = self.base / "replacement"
         shutil.copytree(cargo_home, replacement)
         alias.unlink()
         symlink_or_skip(self, alias, replacement, target_is_directory=True)
-        current = product.capture_registry(dependencies, env=self.env, offline=True)
+        current_graph, current = self.prepare(offline=True)
         self.assertEqual(
-            dependencies.provenance(registry_snapshot=initial),
-            dependencies.provenance(registry_snapshot=current),
+            initial_graph.provenance(registry_snapshot=initial),
+            current_graph.provenance(registry_snapshot=current),
         )
         self.assertEqual(initial.cache_ids.keys(), current.cache_ids.keys())
         self.assertNotEqual(initial.cache_ids, current.cache_ids)
@@ -567,9 +601,7 @@ class CargoTests(unittest.TestCase):
         unrelated["targets"] = [
             {"kind": ["custom-build"], "src_path": str(self.root / "crates/unrelated/build.rs")}
         ]
-        dependencies = self.dependencies(targets=TARGETS[:2])
-        product = FfiProduct(self.root, symbol_prefix="sample_")
-        snapshot = product.capture_registry(dependencies, env=self.env, script_roots=True)
+        _, snapshot = self.prepare(TARGETS[:2], script_roots=True)
         self.assertEqual(snapshot.script_roots, ("crates/core",))
         self.assertIn(
             "crates/ffi/build.rs",
@@ -587,17 +619,14 @@ class CargoTests(unittest.TestCase):
         shared = self.root / "crates/shared/build.rs"
         shared.parent.mkdir()
         shared.write_text("fn main() {}")
-        product = FfiProduct(self.root, symbol_prefix="sample_")
-
         for script in (self.root / "crates/core/../shared/build.rs", shared):
             core["targets"] = [{"kind": ["custom-build"], "src_path": str(script)}]
-            dependencies = self.dependencies(targets=TARGETS[:2])
             with (
                 self.subTest(script=script),
                 self.assertRaisesRegex(RuntimeError, "package input root"),
             ):
-                product.capture_registry(dependencies, env=self.env, script_roots=True)
-            snapshot = product.capture_registry(dependencies, env=self.env)
+                self.prepare(TARGETS[:2], script_roots=True)
+            _, snapshot = self.prepare(TARGETS[:2])
             self.assertEqual(snapshot.script_roots, ())
             record = next(
                 package
@@ -614,10 +643,8 @@ class CargoTests(unittest.TestCase):
         directory = self.root / "crates/core/../core"
         core["manifest_path"] = str(directory / "Cargo.toml")
         core["targets"] = [{"kind": ["custom-build"], "src_path": str(directory / "build.rs")}]
-        dependencies = self.dependencies(targets=TARGETS[:2])
-        product = FfiProduct(self.root, symbol_prefix="sample_")
         with self.assertRaisesRegex(RuntimeError, "escapes its selected source root"):
-            product.capture_registry(dependencies, env=self.env, script_roots=True)
+            self.prepare(TARGETS[:2], script_roots=True)
 
     def test_provenance_contains_workspace_build_inputs_without_local_absolute_paths(self):
         (self.root / "crates/core/build.rs").write_text("fn main() {}\n")
@@ -631,7 +658,7 @@ class CargoTests(unittest.TestCase):
         core = next(p for p in provenance["packages"] if p["name"] == "sample-core")
         self.assertIn("crates/core/build.rs", core["inputs"])
         (self.root / "crates/core/build.rs").write_text("fn main() { changed(); }\n")
-        self.assertNotEqual(provenance, dependencies.provenance())
+        self.assertNotEqual(provenance, self.dependencies().provenance())
 
     def test_provenance_records_a_package_at_the_workspace_root(self):
         manifest = self.root / "Cargo.toml"
@@ -645,16 +672,14 @@ class CargoTests(unittest.TestCase):
         shared = self.root / "crates/Cargo.toml"
         shared.write_bytes(b"[workspace]\n")
         old_digest = sha(shared.read_bytes())
-        dependencies = self.dependencies()
-        product = FfiProduct(self.root, symbol_prefix="sample_")
-        snapshot = product.capture_registry(dependencies, env=self.env)
+        dependencies, snapshot = self.prepare()
         shared.write_bytes(b"[workspace]\n# Changed after capture\n")
         captured = dependencies.provenance(registry_snapshot=snapshot)
         self.assertEqual(captured["workspaceInputs"]["crates/Cargo.toml"], old_digest)
         for package in captured["packages"]:
             if package["source"] == "workspace":
                 self.assertEqual(package["inputs"]["crates/Cargo.toml"], old_digest)
-        fresh = dependencies.provenance()
+        fresh = self.dependencies().provenance()
         self.assertEqual(fresh["workspaceInputs"]["crates/Cargo.toml"], sha(shared.read_bytes()))
 
     def test_workspace_config_is_captured_through_a_cargo_directory_alias(self):
@@ -674,11 +699,11 @@ class CargoTests(unittest.TestCase):
         core = next(p for p in before["packages"] if p["name"] == "sample-core")
         self.assertEqual(set(core["inputs"]), {"Cargo.toml", "crates/core/Cargo.toml"})
         (self.root / "crates/core/src/tests.rs").write_text("#[test] fn test_only() {}\n")
-        self.assertEqual(before, dependencies.provenance())
+        self.assertEqual(before, self.dependencies().provenance())
         # Actual production .rs fingerprints also belong to NativeBuilder's
         # compiler dep-info, not this Cargo metadata record.
         (self.root / "crates/core/src/lib.rs").write_text("pub fn production_edit() {}\n")
-        self.assertEqual(before, dependencies.provenance())
+        self.assertEqual(before, self.dependencies().provenance())
 
     def test_workspace_custom_build_target_is_fingerprinted(self):
         script = self.root / "crates/core/scripts/build-custom.rs"
@@ -690,7 +715,7 @@ class CargoTests(unittest.TestCase):
         core = next(p for p in before["packages"] if p["name"] == "sample-core")
         self.assertIn("crates/core/scripts/build-custom.rs", core["inputs"])
         script.write_text("fn main() { changed(); }\n")
-        self.assertNotEqual(before, dependencies.provenance())
+        self.assertNotEqual(before, self.dependencies().provenance())
 
     def test_workspace_manifest_build_path_is_resolved_within_workspace(self):
         manifest = self.root / "crates/core/Cargo.toml"
@@ -713,7 +738,7 @@ class CargoTests(unittest.TestCase):
         dependencies = self.dependencies()
         before = dependencies.provenance()
         script.write_text("unused edit")
-        self.assertEqual(before, dependencies.provenance())
+        self.assertEqual(before, self.dependencies().provenance())
 
     def test_workspace_build_script_cannot_escape(self):
         outside = self.base / "outside-build.rs"
@@ -825,21 +850,19 @@ class CargoTests(unittest.TestCase):
         self.assertNotIn(str(self.base), json.dumps(private))
         (self.git_root / "crates/private/src/lib.rs").write_text("changed source")
         with self.assertRaisesRegex(RuntimeError, "must be clean"):
-            dependencies.provenance()
+            self.dependencies()
 
     def test_git_unreported_dirty_bytes_are_compared_to_commit_objects(self):
         self.add_git()
-        dependencies = self.dependencies()
         relative = "crates/private/src/lib.rs"
         fixture_git(self.git_root, "update-index", "--assume-unchanged", relative)
         (self.git_root / relative).write_text("edited but status omitted it")
         self.assertEqual(fixture_git(self.git_root, "status", "--porcelain=v1"), "")
         with self.assertRaisesRegex(RuntimeError, "bytes differ"):
-            dependencies.provenance()
+            self.dependencies()
 
     def test_git_staged_change_is_dirty_when_worktree_bytes_match_the_commit(self):
         self.add_git()
-        dependencies = self.dependencies()
         relative = "crates/private/src/lib.rs"
         path = self.git_root / relative
         original = path.read_bytes()
@@ -847,14 +870,14 @@ class CargoTests(unittest.TestCase):
         fixture_git(self.git_root, "add", "--", relative)
         path.write_bytes(original)
         with self.assertRaisesRegex(RuntimeError, "must be clean"):
-            dependencies.provenance()
+            self.dependencies()
 
     def assert_git_cargo_marker_preserves_source_inventory(self, *, root_crate):
         self.add_git(root_crate=root_crate)
         dependencies = self.dependencies()
         before = dependencies.provenance()
         (self.git_root / ".cargo-ok").write_bytes(b"ok")
-        self.assertEqual(dependencies.provenance(), before)
+        self.assertEqual(self.dependencies().provenance(), before)
 
     def test_git_subcrate_accepts_only_cargo_root_marker_without_new_source_inputs(self):
         self.assert_git_cargo_marker_preserves_source_inventory(root_crate=False)
@@ -864,7 +887,6 @@ class CargoTests(unittest.TestCase):
 
     def test_git_other_untracked_paths_are_not_cargo_markers(self):
         self.add_git()
-        dependencies = self.dependencies()
         for paths in (
             ("other-untracked",),
             (".cargo-ok", "other-untracked"),
@@ -875,7 +897,7 @@ class CargoTests(unittest.TestCase):
                     (self.git_root / path).write_bytes(b"ok")
                 try:
                     with self.assertRaisesRegex(RuntimeError, "must be clean"):
-                        dependencies.provenance()
+                        self.dependencies()
                 finally:
                     for path in paths:
                         (self.git_root / path).unlink()
@@ -885,18 +907,16 @@ class CargoTests(unittest.TestCase):
         marker = self.git_root / ".cargo-ok"
         marker.write_bytes(b"committed")
         self.commit_git_source(crate)
-        dependencies = self.dependencies()
         marker.write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "must be clean"):
-            dependencies.provenance()
+            self.dependencies()
 
     def test_git_cargo_root_marker_does_not_hide_dirty_source(self):
         self.add_git()
-        dependencies = self.dependencies()
         (self.git_root / ".cargo-ok").write_bytes(b"ok")
         (self.git_root / "crates/private/src/lib.rs").write_bytes(b"changed source\n")
         with self.assertRaisesRegex(RuntimeError, "must be clean"):
-            dependencies.provenance()
+            self.dependencies()
 
     def test_git_dependency_only_verifies_selected_crate_and_ancestor_manifests(self):
         crate = self.create_git_source()
@@ -922,7 +942,7 @@ class CargoTests(unittest.TestCase):
         )
         fixture_git(self.git_root, "update-index", "--assume-unchanged", relative)
         unrelated.write_text("// unselected bytes differing from their commit\n")
-        self.assertEqual(dependencies.provenance(), result)
+        self.assertEqual(self.dependencies().provenance(), result)
 
     def test_git_dependency_verifies_a_shared_build_script(self):
         crate = self.create_git_source()
@@ -942,7 +962,7 @@ class CargoTests(unittest.TestCase):
         fixture_git(self.git_root, "update-index", "--assume-unchanged", "shared.rs")
         path.write_text('fn main() { println!("changed shared input"); }\n')
         with self.assertRaisesRegex(RuntimeError, "bytes differ"):
-            dependencies.provenance()
+            self.dependencies()
 
     def test_git_dependency_ignores_tracked_framework_symlinks_outside_selected_crate(self):
         crate = self.create_git_source()
@@ -997,13 +1017,11 @@ class CargoTests(unittest.TestCase):
 
     def test_git_missing_tracked_selected_source_cannot_pass_as_a_smaller_inventory(self):
         self.add_git()
-        dependencies = self.dependencies()
-        dependencies.provenance()
         relative = "crates/private/src/lib.rs"
         fixture_git(self.git_root, "update-index", "--assume-unchanged", relative)
         (self.git_root / relative).unlink()
         with self.assertRaisesRegex(RuntimeError, "regular file"):
-            dependencies.provenance()
+            self.dependencies()
 
     def test_git_inventory_rejects_ignored_build_inputs_outside_the_commit(self):
         self.add_git()
@@ -1020,14 +1038,15 @@ class CargoTests(unittest.TestCase):
         fixture_git(self.git_root, "update-index", "--assume-unchanged", "crates/private/build.rs")
         (self.git_root / "crates/private/build.rs").write_text("changed after validation")
         with self.assertRaisesRegex(RuntimeError, "bytes differ"):
-            dependencies.provenance()
+            FfiProduct(self.root, symbol_prefix="sample_").dependency_provenance(
+                self.env, targets=TARGETS
+            )
 
     def test_git_wrong_revision_is_rejected(self):
         self.add_git()
-        dependencies = self.dependencies()
         fixture_git(self.git_root, "commit", "--quiet", "--allow-empty", "-m", "Another revision")
         with self.assertRaisesRegex(RuntimeError, "locked revision"):
-            dependencies.provenance()
+            self.dependencies()
 
     def test_git_source_rejects_an_extra_fragment_delimiter_in_the_locked_identity(self):
         package = self.add_git()
@@ -1069,7 +1088,7 @@ class CargoTests(unittest.TestCase):
         self.registry_run.reset_mock()
         self.assertEqual(dependencies.configure_remaps(env, sysroot=self.sysroot), published)
         self.assertEqual(self.calls, [])
-        self.registry_run.assert_called_once()
+        self.registry_run.assert_not_called()
         flags = env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
         self.assertEqual(flags[:3], ["-C", "debuginfo=1", "--cfg"])
         self.assertIn('feature="example"', flags)
@@ -1124,7 +1143,8 @@ class CargoTests(unittest.TestCase):
         }
 
         def replace_after_verification(root, crate, arguments, *, env, input, capture_output):
-            request = json.loads(input) | {"notices": None}
+            request = json.loads(input)
+            request["selections"] = request["selections"][:1]
             result = self.run_registry_helper(
                 root,
                 crate,
@@ -1133,7 +1153,8 @@ class CargoTests(unittest.TestCase):
                 input=json.dumps(request).encode(),
                 capture_output=capture_output,
             )
-            response = json.loads(result.stdout) | {
+            response = json.loads(result.stdout)
+            response["snapshot"] |= {
                 "files": {name: data.hex() for name, data in generated.items()},
                 "retained": {name: data.hex() for name, data in retained.items()},
             }
@@ -1143,7 +1164,7 @@ class CargoTests(unittest.TestCase):
                 [], 0, stdout=json.dumps(response).encode(), stderr=b""
             )
 
-        dependencies = self.dependencies()
+        self.write_lock()
         environment = self.env | {
             "RUSTC": "selected compiler",
             "CARGO_ENCODED_RUSTFLAGS": "product flags",
@@ -1153,8 +1174,12 @@ class CargoTests(unittest.TestCase):
         for offline in (False, True):
             for name, data in retained.items():
                 (product.notice_root / name).write_bytes(data)
-            snapshot = product.capture_registry(
-                dependencies, dependencies, env=environment, offline=offline
+            _, snapshot = product.prepare_dependencies(
+                self.env,
+                targets=TARGETS,
+                windows_target=TARGETS[2],
+                notice_env=environment,
+                offline=offline,
             )
             captured = product.capture_notices(snapshot, {})
             self.assertEqual(
@@ -1165,17 +1190,11 @@ class CargoTests(unittest.TestCase):
         online, offline = self.registry_run.call_args_list
         for call in (online, offline):
             self.assertEqual(
-                call.args, (self.root, "cargo-registry", ["snapshot-graphs", "legal/Scoped"])
+                call.args, (self.root, "cargo-registry", ["prepare-native", "legal/Scoped"])
             )
             request = json.loads(call.kwargs["input"])
-            package = {
-                "name": "public-dep",
-                "version": "1.2.3",
-                "source": SOURCE,
-                "manifest_path": self.registry["manifest_path"],
-            }
-            self.assertEqual(request["notices"], [package])
-            self.assertEqual(request["graph"]["packages"], dependencies.packages)
+            selection = {"roots": ["sample-ffi"], "targets": sorted(TARGETS)}
+            self.assertEqual(request["selections"], [selection, selection])
             self.assertTrue(call.kwargs["capture_output"])
             helper_env = call.kwargs["env"]
             self.assertEqual(helper_env["RUSTC"], "selected compiler")
@@ -1191,15 +1210,12 @@ class CargoTests(unittest.TestCase):
         self.assertNotIn(generated[REGISTRY_NOTICE_INDEX], combined)
 
     def test_native_registry_capture_rejects_failed_verification(self):
-        dependencies = self.dependencies()
         self.registry_run.side_effect = None
         self.registry_run.return_value = subprocess.CompletedProcess(
             [], 1, stdout=b"partial output", stderr=b"Registry notices: missing license\n"
         )
         with self.assertRaisesRegex(RuntimeError, "Registry notices: missing license"):
-            registry_notices.snapshot(
-                dependencies, env={}, notice_graph=dependencies, notice_directory="ThirdParty"
-            )
+            self.prepare(notices=(["sample-ffi"], TARGETS, "ThirdParty"))
 
     def test_command_failures_report_only_the_operation_and_safe_classification(self):
         private_argv = ["cargo", "fixture-private-argument"]
@@ -1224,7 +1240,7 @@ class CargoTests(unittest.TestCase):
                 redirect_stderr(stderr),
                 self.assertRaises(RuntimeError) as error,
             ):
-                CargoDependencies(self.root, ["sample-ffi"], TARGETS, self.env)
+                self.dependencies()
             self.assertEqual(
                 str(error.exception),
                 "Offline Cargo dependency inspection failed (Cargo metadata): " + classification,

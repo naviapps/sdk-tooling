@@ -96,7 +96,7 @@ pub(super) struct Request {
 
 pub(super) type Features = BTreeMap<String, Vec<String>>;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 pub(super) struct Graph {
     #[serde(flatten)]
     pub(super) selection: Selection,

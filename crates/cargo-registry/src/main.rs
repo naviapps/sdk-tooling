@@ -1,7 +1,7 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_graph_snapshot, capture_notices, capture_snapshot,
-    native_output_inventory, prepare_native, read_workspace_lock, require_remote_source,
-    resolve_git_checkouts, select_graphs, verify_inherited_notice, verify_retained,
+    PackageRequest, Result, capture_notices, capture_snapshot, native_output_inventory,
+    prepare_native, read_workspace_lock, require_remote_source, resolve_git_checkouts,
+    verify_inherited_notice, verify_retained, verify_selected_notices,
 };
 use serde::Deserialize;
 use std::{
@@ -24,9 +24,8 @@ enum Mode<'a> {
     Verify,
     Capture(&'a str),
     Snapshot(Option<&'a str>),
-    SnapshotGraphs(Option<&'a str>),
     PrepareNative(Option<&'a str>),
-    Select,
+    VerifySelectedNotices,
     ResolveGitCheckouts,
 }
 
@@ -64,7 +63,7 @@ fn run() -> Result<()> {
     }
     let mode = match args.as_slice() {
         [] => Mode::Verify,
-        [command] if command == "select" => Mode::Select,
+        [command] if command == "verify-selected-notices" => Mode::VerifySelectedNotices,
         [command] if command == "prepare-native" => Mode::PrepareNative(None),
         [command, directory] if command == "prepare-native" => {
             Mode::PrepareNative(Some(notice_directory(directory)?))
@@ -75,16 +74,12 @@ fn run() -> Result<()> {
         [command, directory] if command == "snapshot" => {
             Mode::Snapshot(Some(notice_directory(directory)?))
         }
-        [command] if command == "snapshot-graphs" => Mode::SnapshotGraphs(None),
-        [command, directory] if command == "snapshot-graphs" => {
-            Mode::SnapshotGraphs(Some(notice_directory(directory)?))
-        }
         _ => {
             return Err(
                 concat!(
                     "Usage: sdk-cargo-registry ",
-                    "[select | resolve-git-checkouts | capture notice-directory | ",
-                    "snapshot [notice-directory] | snapshot-graphs [notice-directory] | ",
+                    "[verify-selected-notices | resolve-git-checkouts | capture notice-directory | ",
+                    "snapshot [notice-directory] | ",
                     "prepare-native [notice-directory]] < request.json\n",
                     "       sdk-cargo-registry verify-inherited-notice revision upstream upstream-revision notice-directory",
                 )
@@ -97,11 +92,6 @@ fn run() -> Result<()> {
     let mut stdout = io::stdout().lock();
     let cwd = env::current_dir()?;
     let root = cwd.canonicalize()?;
-    if matches!(mode, Mode::Select) {
-        stdout.write_all(&select_graphs(&root, &input)?)?;
-        writeln!(stdout)?;
-        return Ok(());
-    }
     if matches!(mode, Mode::ResolveGitCheckouts) {
         serde_json::to_writer(&mut stdout, &resolve_git_checkouts(&root, &input)?)?;
         writeln!(stdout)?;
@@ -120,36 +110,34 @@ fn run() -> Result<()> {
         writeln!(stdout)?;
         return Ok(());
     }
-    if let Mode::SnapshotGraphs(directory) = mode {
-        let snapshot = capture_graph_snapshot(&lock, &input, &cwd, directory)?;
-        serde_json::to_writer(&mut stdout, &snapshot)?;
-        writeln!(stdout)?;
-        return Ok(());
-    }
-    let packages: Vec<Package> = serde_json::from_slice(&input)?;
-    let requests = packages
-        .iter()
-        .map(|package| PackageRequest {
-            name: &package.name,
-            version: &package.version,
-            source: &package.source,
-            manifest_path: &package.manifest_path,
-        })
-        .collect::<Vec<_>>();
-    if let Mode::Capture(directory) = mode {
-        let notices = capture_notices(&lock, &requests, &root, directory)?;
-        serde_json::to_writer(&mut stdout, &notices)?;
-        writeln!(stdout)?;
+    if matches!(mode, Mode::VerifySelectedNotices) {
+        verify_selected_notices(&lock, &input, &root)?;
     } else {
+        let packages: Vec<Package> = serde_json::from_slice(&input)?;
+        let requests = packages
+            .iter()
+            .map(|package| PackageRequest {
+                name: &package.name,
+                version: &package.version,
+                source: &package.source,
+                manifest_path: &package.manifest_path,
+            })
+            .collect::<Vec<_>>();
+        if let Mode::Capture(directory) = mode {
+            let notices = capture_notices(&lock, &requests, &root, directory)?;
+            serde_json::to_writer(&mut stdout, &notices)?;
+            writeln!(stdout)?;
+            return Ok(());
+        }
         for request in &requests {
             require_remote_source(request.source)?;
         }
         verify_retained(&lock, &requests, &root)?;
-        writeln!(
-            stdout,
-            "Verified registry dependency notices against the locked Cargo archives."
-        )?;
     }
+    writeln!(
+        stdout,
+        "Verified registry dependency notices against the locked Cargo archives."
+    )?;
     Ok(())
 }
 

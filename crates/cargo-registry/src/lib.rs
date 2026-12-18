@@ -40,7 +40,7 @@ pub use retained::{
     verify_with_retained_notices,
 };
 #[doc(hidden)]
-pub use snapshot::{capture_graph_snapshot, capture_snapshot, prepare_native};
+pub use snapshot::{capture_snapshot, prepare_native, verify_selected_notices};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

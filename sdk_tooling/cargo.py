@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import tomllib
-from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
 
@@ -203,48 +202,29 @@ class CargoDependencies:
             request,
             env=_notice_environment(env if helper_env is None else helper_env, offline=offline),
         )
-        graph = cls(root, packages, targets, env, _graph=result["graph"])
-        return graph, registry_notices.decode_snapshot(result["snapshot"], graph.selection_digest())
+        graph = cls(root, result["graph"], result["snapshot"])
+        return graph, graph._snapshot
 
-    def __init__(
-        self,
-        root: Path,
-        packages: Sequence[str],
-        targets: Sequence[str],
-        env: dict,
-        *,
-        helper_env=None,
-        _graph=None,
-    ):
-        self.root = Path(root).resolve()
-        self.env = _offline_environment(env)
-        if _graph is None:
-            selection = _graph_selection(packages, targets)
-            (_graph,) = registry_notices.run_capture(
-                self.root,
-                ["select"],
-                _graph_request(self.root, env, [selection]),
-                env=_notice_environment(env if helper_env is None else helper_env, offline=False),
-            )
-        self._graph = _graph
-        self.roots, self.targets = _graph["roots"], _graph["targets"]
-        self.packages = _graph["packages"]
-        self._workspace = set(_graph["workspace"])
-        self.workspace_packages = [p for p in self.packages if p["id"] in self._workspace]
-        self._features = _graph["features"]
+    def __init__(self, root, graph, snapshot):
+        self.root = root
+        self._graph = graph
+        self.roots, self.targets = graph["roots"], graph["targets"]
+        self.packages = graph["packages"]
+        workspace = set(graph["workspace"])
+        self.workspace_packages = [p for p in self.packages if p["id"] in workspace]
+        self._features = graph["features"]
+        self._snapshot = registry_notices.decode_snapshot(snapshot, self.selection_digest())
 
     def packages_for_target(self, target):
         return (package for package in self.packages if target in self._features[package["id"]])
 
     def provenance(self, *, registry_snapshot=None):
-        """Return {roots, targets, workspaceInputs, packages}; no local absolute paths."""
+        """Return the captured portable provenance for the selected dependency graph."""
         return deepcopy(self._verified_snapshot(registry_snapshot).provenance)
 
     def _verified_snapshot(self, snapshot):
         if snapshot is None:
-            snapshot = registry_notices.snapshot(
-                self, env=_notice_environment(self.env, offline=True)
-            )
+            snapshot = self._snapshot
         if _hash(_read(self.root / "Cargo.lock")) != snapshot.lock_digest:
             raise RuntimeError("Cargo.lock changed after registry verification")
         if self.selection_digest() != snapshot.selection_digest:
@@ -271,16 +251,3 @@ class CargoDependencies:
                 flags.append(flag)
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
         return deepcopy(snapshot.provenance)
-
-    def registry_packages(self):
-        """Return the selected registry descriptors for verification."""
-        return [
-            {
-                "name": package["name"],
-                "version": package["version"],
-                "source": source,
-                "manifest_path": package["manifest_path"],
-            }
-            for package in self.packages
-            if (source := package.get("source")) and source.startswith(("registry+", "sparse+"))
-        ]

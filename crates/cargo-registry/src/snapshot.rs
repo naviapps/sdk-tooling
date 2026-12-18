@@ -4,7 +4,7 @@ use crate::{
     graph::{self, Features, Graph, Package},
     remote::require_remote_source,
     retained::{Index, load_retained, render_notices},
-    sha256_hex, verify_package,
+    sha256_hex, verify_package, verify_retained,
     workspace::{self, WorkspacePackage, WorkspaceSnapshot, build_path, capture_workspace},
 };
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,7 @@ struct RegistryPackage {
     notices: bool,
 }
 
-#[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct RegistryKey {
     name: String,
     version: String,
@@ -60,15 +59,6 @@ enum RequestedPackage {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GraphRequest {
-    graph: Graph,
-    notices: Option<Vec<RegistryKey>>,
-    #[serde(default)]
-    script_roots: bool,
-}
-
-#[derive(Deserialize)]
 struct NativeRequest {
     #[serde(flatten)]
     graphs: graph::Request,
@@ -90,6 +80,17 @@ impl RegistryKey {
             source: source.to_owned(),
             manifest_path: manifest_path(package)?.to_owned(),
         })
+    }
+
+    fn select(graph: &Graph) -> Result<Vec<Self>> {
+        graph
+            .packages
+            .iter()
+            .filter_map(|package| {
+                let source = package.source()?;
+                is_registry(source).then(|| Self::from_package(package, source))
+            })
+            .collect()
     }
 }
 
@@ -186,26 +187,29 @@ pub fn capture_snapshot(
     )
 }
 
-/// Merge exact source and notice graph requests and verify the resulting snapshot.
-pub fn capture_graph_snapshot(
+/// Verify only the locked registry notices selected by the requested Cargo graph.
+pub fn verify_selected_notices(
     lock_bytes: &[u8],
     input: &[u8],
     workspace_root: &Path,
-    notice_directory: Option<&str>,
-) -> Result<impl Serialize> {
-    let GraphRequest {
-        graph,
-        notices,
-        script_roots,
-    } = serde_json::from_slice(input).map_err(|_| "Invalid Cargo graph snapshot request")?;
-    capture_selected(
-        lock_bytes,
-        &graph,
-        notices,
-        workspace_root,
-        notice_directory,
-        script_roots,
-    )
+) -> Result<()> {
+    let request =
+        serde_json::from_slice(input).map_err(|_| "Invalid Cargo notice selection request")?;
+    let [graph]: [Graph; 1] = graph::select(workspace_root, request)?
+        .try_into()
+        .map_err(|_| "Select one Cargo graph for notice verification")?;
+    let packages = RegistryKey::select(&graph)?;
+    let mut requests = Vec::with_capacity(packages.len());
+    for package in &packages {
+        require_remote_source(&package.source)?;
+        requests.push(PackageRequest {
+            name: &package.name,
+            version: &package.version,
+            source: &package.source,
+            manifest_path: Path::new(&package.manifest_path),
+        });
+    }
+    verify_retained(lock_bytes, &requests, workspace_root)
 }
 
 /// Select native build and optional notice graphs from one batch of Cargo metadata.
@@ -226,16 +230,8 @@ pub fn prepare_native(
         .ok_or("Missing native Cargo build selection")?;
     let notices = graphs
         .next()
-        .map(|graph| {
-            graph
-                .packages
-                .iter()
-                .filter_map(|package| {
-                    let source = package.source()?;
-                    is_registry(source).then(|| RegistryKey::from_package(package, source))
-                })
-                .collect::<Result<Vec<_>>>()
-        })
+        .as_ref()
+        .map(RegistryKey::select)
         .transpose()?;
     if graphs.next().is_some() {
         return Err("Native Cargo preparation accepts only build and notice selections".into());

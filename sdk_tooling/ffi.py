@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from . import c_abi, cargo_tools, registry_notices, rust_tools
+from . import c_abi, cargo_tools, rust_tools
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
@@ -278,19 +278,6 @@ class FfiProduct:
         compiler["sysroot"] = Path(compiler["sysroot"])
         files = {name: bytes.fromhex(data) for name, data in captured["files"].items()}
         return files, RustCompiler(**compiler)
-
-    def capture_registry(self, graph, notice_graph=None, *, env, offline=False, script_roots=False):
-        """Verify registry sources and any selected notices in one Rust invocation."""
-        directory = (
-            self.notice_root.relative_to(self.root).as_posix() if notice_graph is not None else None
-        )
-        return registry_notices.snapshot(
-            graph,
-            env=_notice_environment(env, offline=offline),
-            notice_graph=notice_graph,
-            notice_directory=directory,
-            script_roots=script_roots,
-        )
 
     def capture_notices(self, registry_snapshot, runtime_files):
         """Freeze source originals and already verified registry notices for distribution."""

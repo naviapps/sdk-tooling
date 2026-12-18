@@ -36,37 +36,18 @@ def add_command(commands):
 
 
 def _verify(args, *, root):
-    from .cargo import CargoDependencies, _notice_environment
+    from .cargo import _graph_request, _graph_selection, _notice_environment
 
-    dependencies = CargoDependencies(root, args.package, args.target, os.environ)
+    root = Path(root).resolve()
+    selection = _graph_selection(args.package, args.target)
+    request = _graph_request(root, os.environ, [selection])
     return cargo_tools.run(
-        dependencies.root,
+        root,
         "cargo-registry",
-        [],
+        ["verify-selected-notices"],
         env=_notice_environment(os.environ, offline=False),
-        input=json.dumps(dependencies.registry_packages()).encode(),
+        input=json.dumps(request).encode(),
     ).returncode
-
-
-def snapshot(graph, *, env, notice_graph=None, notice_directory=None, script_roots=False):
-    """Verify each selected cache entry once and return the requested inputs."""
-    if (notice_graph is None) != (notice_directory is None):
-        raise ValueError("Select both a registry notice graph and its notice directory")
-    arguments = ["snapshot-graphs"]
-    notices = None
-    if notice_graph is not None:
-        if notice_graph.root != graph.root:
-            raise ValueError("Registry source and notice graphs must share a workspace")
-        arguments.append(notice_directory)
-        notices = notice_graph.registry_packages()
-
-    captured = run_capture(
-        graph.root,
-        arguments,
-        {"graph": graph._graph, "notices": notices, "script_roots": script_roots},
-        env=env,
-    )
-    return decode_snapshot(captured, graph.selection_digest())
 
 
 def run_capture(root, arguments, request, *, env):
