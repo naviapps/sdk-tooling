@@ -379,8 +379,8 @@ it ad hoc before running Xcode's XCFramework packager. Before publication, open
 The context compiles the inspector once. Its `inspect_c_header` method takes the
 library path, `minimum_macos`, `install_name`, `header` bytes, `symbol_prefix`,
 `abi_macro` and the source digests `expected_sha256` and `expected_header_sha256`.
-It checks both slices against the C declarations and returns the Mach-O export
-names and ABI version. SDK builds use `production_sources` on the same inspector
+It verifies that both slices export exactly the C declarations and returns the
+ABI version. SDK builds use `production_sources` on the same inspector
 before assembly. It reads both compiler rules, resolves repository-local
 sources, excludes the target directory and requires the declared FFI source in
 the result. The same inspector verifies local build-script roots against the

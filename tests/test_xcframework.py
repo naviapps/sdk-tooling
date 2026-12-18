@@ -171,11 +171,8 @@ class NativeInputsTests(unittest.TestCase):
         }
 
     def framework_inspection(self):
-        def header_contract(_, *, symbol_prefix, **_options):
-            return ["_" + symbol_prefix + "abi_version"], 1
-
         inspector = Mock()
-        inspector.inspect_c_header.side_effect = header_contract
+        inspector.inspect_c_header.return_value = 1
         source_inspector = self.enterContext(xcframework.framework_inspector())
         inspector.build_script_inputs.side_effect = source_inspector.build_script_inputs
         return inspector
@@ -790,7 +787,7 @@ class NativeInputsTests(unittest.TestCase):
             }
             self.assertEqual(
                 inspect.inspect_c_header(binary, **policy, **operands),
-                (["_fixture_abi_version"], 1),
+                1,
             )
             with self.assertRaisesRegex(ValueError, "Native exports differ"):
                 inspect.inspect_c_header(
@@ -1349,7 +1346,7 @@ class NativeInputsTests(unittest.TestCase):
                 replacement = path.with_suffix(".new")
                 replacement.write_bytes(path.read_bytes())
                 replacement.replace(path)
-            return ["_fixture_abi_version"], 1
+            return 1
 
         for snapshot, provenance, mutate_stage, error in (
             (changed_notices, {}, False, "Third-party notices changed"),
@@ -1425,7 +1422,7 @@ class NativeInputsTests(unittest.TestCase):
                 self.runtime_files,
                 self.compiler._replace(report=self.compiler.report.replace("21.0.1", "21.0.2")),
             )
-            return ["_fixture_abi_version"], 1
+            return 1
 
         with (
             patch.object(xcframework.sys, "platform", "darwin"),
@@ -1508,7 +1505,7 @@ class NativeInputsTests(unittest.TestCase):
                 self.assertEqual(library.read_bytes(), b"packaged binary")
                 if failure == "symbols":
                     raise ValueError("Native exports differ")
-                return ["_fixture_abi_version"], 1
+                return 1
 
             def change_placed_library(bundle, receipt, destination, verify):
                 def verify_changed_library():
@@ -1816,7 +1813,7 @@ class NativeInputsTests(unittest.TestCase):
             # Mach-O inspection is between the receipt comparison and the ABI probe.
             def change_binary(*args, **kwargs):
                 binary.write_bytes(b"changed binary")
-                return ["_fixture_abi_version"], 1
+                return 1
 
             inspect.inspect_c_header.side_effect = change_binary
             with self.assertRaisesRegex(ValueError, "changed during the ABI probe"):

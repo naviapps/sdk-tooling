@@ -218,16 +218,9 @@ class _MacOSInspector:
             raise ValueError(os.fsdecode(result.stderr).strip())
         if result.returncode or result.stderr:
             raise ValueError("Unexpected response from the Mach-O inspector")
-        version, *symbols = result.stdout.decode("ascii").split("\0")
-        if (
-            not version.isdecimal()
-            or not symbols
-            or any(
-                not name.startswith(symbol_prefix) or not name.isidentifier() for name in symbols
-            )
-        ):
+        if not result.stdout.isdigit():
             raise ValueError("Unexpected C header contract from the Mach-O inspector")
-        return ["_" + name for name in symbols], int(version)
+        return int(result.stdout)
 
     def production_sources(
         self, paths, *, root, target_directory, required, expected_sha256, expected_header_sha256

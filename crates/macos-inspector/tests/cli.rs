@@ -117,7 +117,7 @@ __attribute__((visibility(\"default\"))) int fixture_second(void) { return 2; }
 
     let output = inspect_header(&library, INSTALL_NAME, HEADER);
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"2\0fixture_first\0fixture_second");
+    assert_eq!(output.stdout, b"2");
     assert!(output.stderr.is_empty(), "{output:?}");
     rejected(inspect_header(
         &library,

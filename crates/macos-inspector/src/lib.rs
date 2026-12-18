@@ -524,16 +524,13 @@ fn inspect_c_header(
     minimum: u32,
     install: &OsStr,
     prefix: &OsStr,
-    macros: &[OsString],
+    abi_macro: &OsStr,
 ) -> Result<(), String> {
     let prefix = c_header::identifier(prefix).ok_or("A C identifier prefix is required")?;
     let text = io::read_to_string(io::stdin())
         .map_err(|error| format!("Cannot read C header: {error}"))?;
     let header = CHeader::parse(&text, prefix, None);
-    let versions = macros
-        .iter()
-        .map(|name| header.version(name))
-        .collect::<Result<Vec<_>, _>>()?;
+    let version = header.version(abi_macro)?;
     if header.functions.is_empty() {
         return Err("No public C functions match the SDK's declared prefix".into());
     }
@@ -544,22 +541,15 @@ fn inspect_c_header(
         .collect();
     let exports = names.iter().map(|name| name.as_bytes()).collect();
     inspect_library_file(library, minimum, install, &exports)?;
-    let fields: Vec<_> = versions
-        .iter()
-        .map(u32::to_string)
-        .chain(header.functions.iter().map(|&name| name.to_owned()))
-        .collect();
-    io::stdout()
-        .write_all(fields.join("\0").as_bytes())
-        .map_err(|error| error.to_string())
+    write!(io::stdout(), "{version}").map_err(|error| error.to_string())
 }
 
 fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
     match arguments {
-        [mode, library, minimum, install, prefix, macros @ ..] if mode == "--inspect-c-header" => {
-            inspect_c_header(library, minimum_macos(minimum)?, install, prefix, macros)
+        [mode, library, minimum, install, prefix, abi_macro] if mode == "--inspect-c-header" => {
+            inspect_c_header(library, minimum_macos(minimum)?, install, prefix, abi_macro)
         }
-        [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX [MACRO ...]".into()),
+        [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO".into()),
         _ => Err("Expected --inspect-c-header, --production-sources, --build-script-inputs or --verify-clang-dependencies".into()),
     }
 }

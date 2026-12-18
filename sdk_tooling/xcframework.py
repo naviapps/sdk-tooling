@@ -388,7 +388,7 @@ class XcframeworkBuilder(FfiProduct):
         if digest is None:
             raise ValueError("Native framework library is missing from its receipt")
         with self._inspection_session(inspector, env) as inspect:
-            symbols, version = inspect.inspect_c_header(
+            version = inspect.inspect_c_header(
                 binary,
                 expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
                 expected_header_sha256=receipt["toolInputs"][rust_tools.C_HEADER_SOURCE.as_posix()],
@@ -402,7 +402,7 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("Native ABI receipt differs from the public headers")
         macos_framework.verify_signature(framework, env=env)
         self.probe_abi(library, env, expected_sha256=digest, abi_version=version)
-        return symbols, version
+        return version
 
     def probe_abi(self, library, env, *, expected_sha256=None, abi_version):
         architecture = abi_probe_architecture()
@@ -561,14 +561,14 @@ class XcframeworkBuilder(FfiProduct):
                 outputs=snapshot.inventory(relative_to=work),
             )
             framework = output / self.framework_member
-            symbols, version = self._verify_framework(
+            version = self._verify_framework(
                 framework,
                 record,
                 recorded_at=framework.relative_to(work),
                 env=env,
                 inspector=inspector,
             )
-            record.update(exportedSymbols=symbols, abiVersion=version)
+            record["abiVersion"] = version
             receipt = stage / self.receipt.name
             write_json(receipt, record)
             final_runtime_files, final_compiler = self.capture_runtime_notices(env, offline=True)
