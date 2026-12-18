@@ -526,7 +526,9 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(relative.encode())
 
-    def simulate_probes(self, *, after_build=None, bad_abi=False, consumer_files=None):
+    def simulate_probes(
+        self, *, after_build=None, after_probe=None, bad_abi=False, consumer_files=None
+    ):
         commands = []
         binaries = {INPUT_PROBE: X64_PE + b"input", OVERLAY_PROBE: X64_PE + b"overlay"}
         if bad_abi:
@@ -562,6 +564,8 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                     if Path(relative).name == executable.name
                 )
                 self.assertEqual(executable.read_bytes(), expected)
+                if after_probe:
+                    after_probe(executable)
 
         self.enterContext(patch.object(driver.subprocess, "run", side_effect=run))
         self.enterContext(patch("builtins.print"))
@@ -690,6 +694,16 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         self.assertEqual(len(commands), 4)
         self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
+    def test_declared_probes_recheck_the_next_executable_before_launch(self):
+        self.declare_probe_workspace(rust_consumer=False)
+        commands, _ = self.simulate_probes(
+            after_probe=lambda path: path.with_name(Path(OVERLAY_PROBE).name).write_bytes(X64_PE)
+        )
+        with self.assertRaisesRegex(ValueError, "fixture executables changed"):
+            driver.accept_manifest(self.root, self.environment, desktop=True)
+        self.assertEqual([command[0].name for command in commands[4:]], [Path(INPUT_PROBE).name])
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
     def test_declared_probes_reject_changed_non_rust_example_inputs_before_execution(self):
         self.declare_probe_workspace(rust_consumer=False)
         data = self.root / "crates/fixture/examples/data/expected.json"
@@ -794,11 +808,17 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         self.declare_single_fixture()
         commands = self.simulate_single_fixture()
         request = driver._NativeAcceptance.request
+        workspace = None
 
         def corrupt_staged_pe(native, operation, **arguments):
+            nonlocal workspace
+            if operation == "plan":
+                workspace = arguments["workspace"]
             result = request(native, operation, **arguments)
             if operation == "capture-fixtures":
-                Path(result[0]).write_bytes(X64_PE[:-2] + struct.pack("<H", 0xAA64))
+                (workspace / "consumer" / SINGLE).write_bytes(
+                    X64_PE[:-2] + struct.pack("<H", 0xAA64)
+                )
             return result
 
         with (
@@ -846,15 +866,19 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         self.declare_single_fixture()
         self.environment.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted")
 
-        def fail_packaged(executable, arguments):
+        def fail_packaged(_executable, arguments):
             if arguments:
-                raise subprocess.CalledProcessError(1, (executable, *arguments))
+                raise failure
 
         commands = self.simulate_single_fixture(after_run=fail_packaged)
-        with self.assertRaises(subprocess.CalledProcessError):
-            driver.accept_manifest(self.root, self.environment, packaged_desktop=True)
-        self.assertFalse(commands[-1][0].parent.parent.exists())
-        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+        for failure in (
+            subprocess.CalledProcessError(1, SINGLE),
+            subprocess.TimeoutExpired(SINGLE, 180),
+        ):
+            with self.subTest(failure=failure), self.assertRaises(type(failure)):
+                driver.accept_manifest(self.root, self.environment, packaged_desktop=True)
+            self.assertFalse(commands[-1][0].parent.parent.exists())
+            self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
     def test_msix_flag_requires_a_declared_fixture(self):
         self.declare()

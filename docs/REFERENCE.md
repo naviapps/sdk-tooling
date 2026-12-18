@@ -367,12 +367,18 @@ Use the `c-abi` role to render cbindgen output and module declarations. The
 caller supplies the selected cbindgen executable and any locked Cargo metadata
 needed for dependency parsing.
 
+Open `macho_inspector(source, header_source, cwd=checkout, env=environment)` from
+the `rust-tools` role with the verified `macos-inspector` and `c-header` source
+bytes. The context compiles the native helper once for assembly and inspection.
 Pass the two dylib paths, relative header names and bytes, the module map and
-notice bytes to `create_xcframework`. It stages a versioned framework and signs
-it ad hoc before running Xcode's XCFramework packager. Before publication, open
-`macho_inspector(source, header_source, cwd=checkout, env=environment)` from the
-`rust-tools` role with the verified `macos-inspector` and `c-header` source bytes.
-The context compiles the inspector once. Its `inspect_c_header` method takes the
+notice bytes to `create_xcframework` from the `macos-framework` role. Pass
+`assemble=functools.partial(
+inspector.assemble_xcframework, expected_sha256=inspector_sha256,
+expected_header_sha256=header_sha256)` with the verified source digests. The
+Rust helper stages the versioned framework, combines and strips
+the slices, signs the framework ad hoc and runs Xcode's XCFramework packager.
+
+Before publication, the helper's `inspect_c_header` method takes the
 library path, `minimum_macos`, `install_name`, `header` bytes, `symbol_prefix`,
 `abi_macro` and the source digests `expected_sha256` and `expected_header_sha256`.
 It verifies that both slices export exactly the C declarations and returns the
@@ -765,10 +771,12 @@ capture on an owned Windows worker. The `[checks.windows_rust]` declaration in
 `sdk-tooling.toml` gives the receipt `name`, Cargo `check` and `build` argument
 arrays, and executable paths relative to Cargo's x64 target directory. The
 gate builds SDK Tooling's locked Rust helper once, using the host Rust target.
-One helper process validates the declaration, retains the source and fixture
-hashes, checks the x64 PE machines and returns the verified receipt fields. The
-gate fetches the SDK's locked graph, runs offline Clippy and tests, and builds
-the selected fixtures in a fresh target directory.
+One helper process validates the declaration, schedules the fixture build and
+commands, retains the source and fixture hashes, checks the x64 PE machines,
+and returns the verified receipt fields. The host runs the commands with the
+selected x64 MSVC environment. The gate fetches the SDK's locked graph, runs
+offline Clippy and tests, and builds the selected fixtures in a fresh target
+directory.
 
 The gate stages a single executable in a directory of its own and runs it
 without arguments. Set `static_crt = true` to add the static CRT flag to the

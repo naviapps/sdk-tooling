@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -549,6 +550,20 @@ class NativeInputsTests(unittest.TestCase):
                     ),
                 ):
                     verify.inspect_c_header(library, **policy, **(digests | {name: "0" * 64}))
+                with self.assertRaisesRegex(
+                    ValueError, "differs from its framework assembly input"
+                ):
+                    verify.assemble_xcframework(
+                        self.root / "CFixture.xcframework",
+                        self.root,
+                        module="CFixture",
+                        libraries=[],
+                        headers={},
+                        module_map=b"",
+                        plist=b"",
+                        notices=b"",
+                        **(digests | {name: "0" * 64}),
+                    )
             with self.assertRaisesRegex(
                 ValueError, "dependency parser differs from its build input"
             ):
@@ -596,29 +611,7 @@ class NativeInputsTests(unittest.TestCase):
         )
         module_map = b'framework module CFixture { header "public/Foo.h" export * }\n'
         notice = b"fixture notice\n"
-        macos_framework.create_xcframework(
-            output,
-            self.root,
-            module="CFixture",
-            bundle_identifier="org.example.fixture",
-            version="0.1.0",
-            minimum_macos="26.0",
-            libraries=slices,
-            headers={"public/Foo.h": header},
-            module_map=module_map,
-            notices=notice,
-        )
-        framework = output / "macos-arm64_x86_64/CFixture.framework"
-        self.assertEqual((framework / "Headers/public/Foo.h").read_bytes(), header)
-        self.assertEqual((framework / "Modules/module.modulemap").read_bytes(), module_map)
-        self.assertEqual((framework / "Resources/ThirdPartyNotices.txt").read_bytes(), notice)
-        self.assertEqual((framework / "Versions/Current").readlink(), Path("A"))
-        info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
-        self.assertEqual(info["CFBundleIdentifier"], "org.example.fixture")
-        self.assertEqual(info["MinimumOSVersion"], "26.0")
-        macos_framework.verify_signature(framework)
         tooling = Path(xcframework.__file__).resolve().parents[1]
-        binary = (framework / "CFixture").resolve()
         rule = self.write("fixture.d", "fixture: fixture.c\n")
         tool_inputs = self.builder.tool_inputs()
         digests = {
@@ -635,6 +628,50 @@ class NativeInputsTests(unittest.TestCase):
                 (tooling / C_HEADER_SOURCE).read_bytes(),
             ) as inspect,
         ):
+            macos_framework.create_xcframework(
+                output,
+                self.root,
+                module="CFixture",
+                bundle_identifier="org.example.fixture",
+                version="0.1.0",
+                minimum_macos="26.0",
+                libraries=slices,
+                headers={"public/Foo.h": header},
+                module_map=module_map,
+                notices=notice,
+                assemble=partial(inspect.assemble_xcframework, **digests),
+            )
+            framework = output / "macos-arm64_x86_64/CFixture.framework"
+            self.assertEqual((framework / "Headers/public/Foo.h").read_bytes(), header)
+            self.assertEqual((framework / "Modules/module.modulemap").read_bytes(), module_map)
+            self.assertEqual((framework / "Resources/ThirdPartyNotices.txt").read_bytes(), notice)
+            self.assertEqual((framework / "Versions/Current").readlink(), Path("A"))
+            plist = (framework / "Resources/Info.plist").read_bytes()
+            info = plistlib.loads(plist)
+            self.assertEqual(info["CFBundleIdentifier"], "org.example.fixture")
+            self.assertEqual(info["MinimumOSVersion"], "26.0")
+            macos_framework.verify_signature(framework)
+            binary = (framework / "CFixture").resolve()
+            assembly = dict(
+                module="CFixture",
+                libraries=slices,
+                headers={"public/Foo.h": header},
+                module_map=module_map,
+                plist=plist,
+                notices=notice,
+                **digests,
+            )
+            with self.assertRaisesRegex(ValueError, "use a new output path"):
+                inspect.assemble_xcframework(output, self.root, **assembly)
+            for name in ("../Foo.h", "/Foo.h", "public//Foo.h"):
+                invalid = assembly | {"headers": {name: header}}
+                new_output = stage / "invalid.xcframework"
+                with (
+                    self.subTest(name=name),
+                    self.assertRaisesRegex(ValueError, "canonical relative paths"),
+                ):
+                    inspect.assemble_xcframework(new_output, self.root, **invalid)
+                self.assertFalse(new_output.exists())
             self.assertEqual(
                 inspect.production_sources(
                     [rule],

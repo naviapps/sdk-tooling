@@ -71,12 +71,14 @@ class RustAcceptance:
         if disable_incremental:
             self.env["CARGO_INCREMENTAL"] = "0"
 
-    def run(self, *command, cwd=None, env=None):
+    def run(self, *command, cwd=None, env=None, timeout=None):
+        options = {} if timeout is None else {"timeout": timeout}
         subprocess.run(
             command,
             cwd=self.root if cwd is None else cwd,
             env=self.env if env is None else env,
             check=True,
+            **options,
         )
 
     def fetch(self, *cargo_selection, cwd=None):
@@ -207,54 +209,13 @@ class _NativeAcceptance:
         return response["result"]
 
 
-def _check_fixtures(acceptance, native, source, workspace, plan, *, verify_source):
-    fixtures = plan["fixtures"]
-    kind = fixtures["kind"]
-    if kind == "probes" and not fixtures["run"]:
-        return None
-
-    build = workspace / "target"
-    build_env = None
-    if plan["static_crt"]:
-        flags = [*rustflags(acceptance.env), "-Ctarget-feature=+crt-static"]
-        build_env = acceptance.env | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
-    acceptance.build(*plan["build"], target_dir=build, cwd=source, env=build_env)
-
-    executable_paths = tuple(map(Path, native.request("capture-fixtures", workspace=workspace)))
-    report = kind == "pair" and fixtures["desktop_report"]
-    if report and not fixtures["execute"]:
-        return None
-
-    verify_source()
-    if kind == "probes":
-        for executable, probe in zip(executable_paths, fixtures["run"], strict=True):
-            native.request("verify-fixtures")
-            acceptance.run(executable, *probe["arguments"])
-        return None
-
-    native.request("verify-fixtures")
-    if report:
-        output = acceptance.output(f"{plan['name']}-")
-        evidence = output / "desktop"
+def _run_scheduled(acceptance, command):
+    argv = tuple(Path(arg["path"]) if isinstance(arg, dict) else arg for arg in command["argv"])
+    env = None
+    if (output := command["artifacts_dir"]) is not None:
         env = acceptance.env.copy()
         vm_environment.set_value(env, vm_environment.Variable.ARTIFACTS_DIR, output)
-        acceptance.run(*executable_paths, evidence, cwd=executable_paths[0].parent, env=env)
-        native.request("desktop-report", evidence=evidence)
-        return output
-
-    acceptance.run(*executable_paths, cwd=executable_paths[0].parent if kind == "single" else None)
-    if fixtures.get("packaged_desktop"):
-        native.request("verify-fixtures")
-        work = workspace / "msix"
-        work.mkdir()
-        subprocess.run(
-            (executable_paths[0], "--verify-msix"),
-            cwd=work,
-            env=acceptance.env,
-            check=True,
-            timeout=180,
-        )
-    return None
+    acceptance.run(*argv, cwd=Path(command["cwd"]), env=env, timeout=command["timeout"])
 
 
 def accept_manifest(
@@ -277,7 +238,7 @@ def accept_manifest(
         workspace = workspace.resolve()
         native = _NativeAcceptance(root, environment, workspace)
         with native.session():
-            plan = native.request("plan", root=root, options=options)
+            plan = native.request("plan", root=root, workspace=workspace, options=options)
             receipt, acceptance, fields = _accept_plan(root, environment, workspace, native, plan)
         acceptance.write_receipt(receipt, fields)
     print(f"Windows x64 Rust acceptance passed for {plan['name']} on {acceptance.host}.")
@@ -312,10 +273,6 @@ def _accept_plan(root, environment, workspace, native, plan):
         if detached:
             verify_checkout_revision(source, acceptance.commit)
 
-    def verify_source():
-        verify_checkouts()
-        native.request("verify-inputs")
-
     fields = {}
     pins = native.request("capture-source", root=source)
     acceptance.fetch(cwd=source)
@@ -348,12 +305,27 @@ def _accept_plan(root, environment, workspace, native, plan):
         consumer_files = artifacts.hashes(artifacts.files(consumer_directory), consumer_directory)
     if plan["rust_consumer"]:
         fields["rustConsumer"] = consumer_files
-    output = _check_fixtures(
-        acceptance, native, source, workspace, plan, verify_source=verify_source
-    )
+    name = plan["name"]
+    output = None
+    if (build := plan["build"]) is not None:
+        build_env = None
+        if build["static_crt"]:
+            flags = [*rustflags(acceptance.env), "-Ctarget-feature=+crt-static"]
+            build_env = acceptance.env | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
+        acceptance.build(
+            *build["selection"],
+            target_dir=Path(build["target_dir"]),
+            cwd=source,
+            env=build_env,
+        )
+        if (fixtures := native.request("capture-fixtures")) is not None:
+            verify_checkouts()
+            if fixtures["needs_output"]:
+                output = acceptance.output(f"{name}-")
+            while (command := native.request("next-fixture", output=output)) is not None:
+                _run_scheduled(acceptance, command)
     verify_checkouts()
     fields.update(native.request("finish"))
-    name = plan["name"]
     output = output or acceptance.output(f"{name}-")
     for relative, digest in (consumer_files or {}).items():
         artifacts.stage_file(

@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 
 from . import cargo_tools, macos_framework, rust_tools
@@ -514,6 +515,11 @@ class XcframeworkBuilder(FfiProduct):
                 module_map=self._read_module_map(),
                 notices=self.notices(notice_files),
                 env=env,
+                assemble=partial(
+                    inspector.assemble_xcframework,
+                    expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
+                    expected_header_sha256=tool_inputs[rust_tools.C_HEADER_SOURCE.as_posix()],
+                ),
             )
             snapshot = macos_framework.FrameworkSnapshot(output)
             record = dict(

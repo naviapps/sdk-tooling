@@ -3,6 +3,7 @@
 import hashlib
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -126,7 +127,7 @@ class StandaloneTool:
         if self._digest(self._executable, f"compiled {self._label}") != self._executable_sha256:
             raise ValueError(f"The compiled {self._label} changed during inspection")
 
-    def run(self, *arguments, input_bytes=None):
+    def run(self, *arguments, input_bytes=None, env=None):
         if self._executable_sha256 is None:
             self.prepare()
         else:
@@ -136,7 +137,7 @@ class StandaloneTool:
             input=input_bytes,
             capture_output=True,
             cwd=self._cwd,
-            env=self._env,
+            env=self._env if env is None else env,
             check=False,
             timeout=120,
         )
@@ -190,6 +191,47 @@ class _MacOSInspector:
         return (
             expected_sha256 == self._source_sha256 and expected_header_sha256 == self._header_sha256
         )
+
+    def assemble_xcframework(
+        self,
+        output,
+        work,
+        *,
+        module,
+        libraries,
+        headers,
+        module_map,
+        plist,
+        notices,
+        expected_sha256,
+        expected_header_sha256,
+        env=None,
+    ):
+        """Stage and package the supplied member bytes with the checked native helper."""
+        if not self._matches(expected_sha256, expected_header_sha256):
+            raise ValueError("Mach-O inspector source differs from its framework assembly input")
+        libraries = tuple(Path(path).absolute() for path in libraries)
+        if len(libraries) != 2:
+            raise ValueError("Provide the two macOS framework slices")
+        members = (*headers.values(), module_map, plist, notices)
+        request = b"".join(
+            part for data in members for part in (struct.pack("<Q", len(data)), data)
+        )
+        result = self._run(
+            "--assemble-xcframework",
+            Path(output).absolute(),
+            Path(work).absolute(),
+            module,
+            *libraries,
+            *headers,
+            input_bytes=request,
+            env=env,
+        )
+        if result.returncode == 2 and result.stderr and not result.stdout:
+            raise ValueError(os.fsdecode(result.stderr).strip())
+        result.check_returncode()
+        if result.stdout or result.stderr:
+            raise ValueError("Unexpected response from the macOS framework assembler")
 
     def inspect_c_header(
         self,
@@ -343,7 +385,7 @@ class _MacOSInspector:
 
 @contextmanager
 def macho_inspector(source, header_source, *, cwd=None, env=None):
-    """Compile the macOS inspector once to read compiler inputs and native libraries."""
+    """Compile the macOS helper once for assembly and inspection."""
     with tempfile.TemporaryDirectory(prefix="sdk-macos-inspector-") as temporary:
         directory = Path(temporary).resolve()
         name = "sdk-macos-inspector.exe" if os.name == "nt" else "sdk-macos-inspector"

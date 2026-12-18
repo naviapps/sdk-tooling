@@ -172,6 +172,7 @@ fn binds_the_manifest_bytes_and_accepts_detached_windows_line_endings() {
     let first = acceptance
         .request(Request::Plan {
             root: root.clone(),
+            workspace: root.clone(),
             options: Options::default(),
         })
         .unwrap();

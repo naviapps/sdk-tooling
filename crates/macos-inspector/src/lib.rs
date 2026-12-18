@@ -1,4 +1,4 @@
-//! Inspect Mach-O images, generated C headers and compiler inputs.
+//! Assemble macOS frameworks and inspect Mach-O images, C headers and compiler inputs.
 
 use std::{
     collections::BTreeSet,
@@ -560,7 +560,144 @@ fn verify_framework_signature(framework: &OsStr) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn run_framework_tool(command: &mut Command) -> Result<(), String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let result = command
+        .output()
+        .map_err(|error| format!("Cannot run {program}: {error}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "{program} failed ({}): {}{}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn write_framework_member(path: &Path, input: &mut impl Read) -> io::Result<()> {
+    let mut length = [0; 8];
+    input.read_exact(&mut length)?;
+    let length = u64::from_le_bytes(length);
+    let mut file = fs::File::create_new(path)?;
+    if io::copy(&mut input.take(length), &mut file)? != length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Truncated framework member",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn assemble_xcframework(arguments: &[OsString]) -> Result<(), String> {
+    use std::os::unix::fs::symlink;
+
+    let [_, output, work, module, arm64, x86_64, headers @ ..] = arguments else {
+        return Err("Usage: sdk-macos-inspector --assemble-xcframework OUTPUT WORK MODULE ARM64 X86_64 [HEADER ...]".into());
+    };
+    let module = c_header::identifier(module).ok_or("A C module name is required")?;
+    let output = Path::new(output);
+    let work = Path::new(work);
+    for directory in [work, output.parent().unwrap_or(Path::new(""))] {
+        if !directory.is_absolute()
+            || !directory.is_dir()
+            || !directory.canonicalize().is_ok_and(|path| path == directory)
+        {
+            return Err("XCFramework staging must use ordinary directories".into());
+        }
+    }
+    match output.symlink_metadata() {
+        Ok(_) => return Err("XCFramework staging must use a new output path".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Cannot check XCFramework output path: {error}")),
+    }
+    let headers = headers
+        .iter()
+        .map(|name| {
+            name.to_str()
+                .filter(|name| {
+                    !name.contains('\\')
+                        && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                })
+                .ok_or("Framework header names must be canonical relative paths")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let framework = work.join(format!("{module}.framework"));
+    let version = framework.join("Versions/A");
+    let library = version.join(module);
+    let stage_files = || -> io::Result<()> {
+        fs::create_dir(&framework)?;
+        for component in ["Headers", "Modules", "Resources"] {
+            fs::create_dir_all(version.join(component))?;
+            symlink(
+                Path::new("Versions/Current").join(component),
+                framework.join(component),
+            )?;
+        }
+        symlink("A", framework.join("Versions/Current"))?;
+        symlink(
+            Path::new("Versions/Current").join(module),
+            framework.join(module),
+        )?;
+
+        let mut input = io::stdin().lock();
+        for name in headers {
+            let header = version.join("Headers").join(name);
+            fs::create_dir_all(header.parent().expect("header has a parent"))?;
+            write_framework_member(&header, &mut input)?;
+        }
+        for name in [
+            "Modules/module.modulemap",
+            "Resources/Info.plist",
+            "Resources/ThirdPartyNotices.txt",
+        ] {
+            write_framework_member(&version.join(name), &mut input)?;
+        }
+        if input.read(&mut [0])? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unexpected framework input bytes",
+            ));
+        }
+        Ok(())
+    };
+    stage_files().map_err(|error| format!("Cannot stage framework: {error}"))?;
+
+    run_framework_tool(
+        Command::new("xcrun")
+            .args(["lipo", "-create"])
+            .args([arm64, x86_64])
+            .arg("-output")
+            .arg(&library),
+    )?;
+    run_framework_tool(Command::new("xcrun").args(["strip", "-S"]).arg(&library))?;
+    run_framework_tool(
+        Command::new("codesign")
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(&framework),
+    )?;
+    run_framework_tool(
+        Command::new("xcodebuild")
+            .args(["-create-xcframework", "-framework"])
+            .arg(framework)
+            .arg("-output")
+            .arg(output),
+    )
+}
+
 fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if arguments
+        .first()
+        .is_some_and(|mode| mode == "--assemble-xcframework")
+    {
+        return assemble_xcframework(arguments);
+    }
     let version = match arguments {
         [mode, library, minimum, install, prefix, abi_macro] if mode == "--inspect-c-header" => {
             inspect_c_header(library, minimum_macos(minimum)?, install, prefix, abi_macro)

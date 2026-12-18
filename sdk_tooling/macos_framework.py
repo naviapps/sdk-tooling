@@ -4,11 +4,10 @@ import hashlib
 import json
 import os
 import plistlib
-import re
 import stat
 import subprocess
 import unicodedata
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 ARCHITECTURES = {"arm64", "x86_64"}
 FRAMEWORK_RECEIPT_SCHEMA = 3
@@ -165,29 +164,12 @@ def verify_framework_source_snapshot(record, *, root, source_paths, tracked_path
         raise ValueError("Framework source inputs differ from the tracked source tree")
 
 
-def _run(*arguments, env):
-    return subprocess.check_output(list(map(str, arguments)), env=env, text=True).strip()
-
-
 def framework_install_name(module):
     return f"@rpath/{module}.framework/Versions/A/{module}"
 
 
 def verify_signature(framework, *, env=None):
     subprocess.run(["codesign", "--verify", "--strict", str(framework)], env=env, check=True)
-
-
-def _header_path(name):
-    path = PurePosixPath(name)
-    if (
-        not path.parts
-        or path.is_absolute()
-        or path.as_posix() != name
-        or ".." in path.parts
-        or "\\" in name
-    ):
-        raise ValueError("Framework header names must be canonical relative paths")
-    return path
 
 
 def create_xcframework(
@@ -202,41 +184,18 @@ def create_xcframework(
     headers,
     module_map,
     notices,
+    assemble,
     env=None,
 ):
-    """Create a locally signed, versioned XCFramework within caller-owned staging."""
-    if not re.fullmatch(r"[A-Za-z_]\w*", module, flags=re.ASCII):
-        raise ValueError("A C module name is required")
-    output, work = Path(output).absolute(), Path(work).absolute()
-    for directory in (work, output.parent):
-        if not directory.is_dir() or directory.resolve() != directory:
-            raise ValueError("XCFramework staging must use ordinary directories")
-    if output.exists() or output.is_symlink():
-        raise ValueError("XCFramework staging must use a new output path")
-    libraries = tuple(libraries)
-    if len(libraries) != len(ARCHITECTURES):
-        raise ValueError("Provide the two macOS framework slices")
-    header_files = [(_header_path(name), data) for name, data in headers.items()]
-
-    framework = work / (module + ".framework")
-    framework.mkdir()
-    contents = framework / "Versions/A"
-    for component in ("Headers", "Modules", "Resources"):
-        (contents / component).mkdir(parents=True)
-        (framework / component).symlink_to("Versions/Current/" + component)
-    (framework / "Versions/Current").symlink_to("A")
-    (framework / module).symlink_to("Versions/Current/" + module)
-    library = contents / module
-    _run("xcrun", "lipo", "-create", *libraries, "-output", library, env=env)
-    _run("xcrun", "strip", "-S", library, env=env)
-    for name, data in header_files:
-        destination = contents / "Headers" / name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open("xb") as stream:
-            stream.write(data)
-    (contents / "Modules/module.modulemap").write_bytes(module_map)
-    (contents / "Resources/Info.plist").write_bytes(
-        plistlib.dumps(
+    """Create an XCFramework using the caller's verified native assembler."""
+    return assemble(
+        output,
+        work,
+        module=module,
+        libraries=libraries,
+        headers=headers,
+        module_map=module_map,
+        plist=plistlib.dumps(
             dict(
                 CFBundleIdentifier=bundle_identifier,
                 CFBundleName=module,
@@ -246,8 +205,7 @@ def create_xcframework(
                 CFBundleShortVersionString=version,
                 MinimumOSVersion=minimum_macos,
             )
-        )
+        ),
+        notices=notices,
+        env=env,
     )
-    (contents / "Resources/ThirdPartyNotices.txt").write_bytes(notices)
-    _run("codesign", "--force", "--sign", "-", "--timestamp=none", framework, env=env)
-    _run("xcodebuild", "-create-xcframework", "-framework", framework, "-output", output, env=env)
