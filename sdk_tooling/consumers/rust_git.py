@@ -427,20 +427,31 @@ def _run_rust(
     mode_completed=None,
     registry_dependencies=None,
     windows_architecture=None,
+    _msvc_environment=None,
 ):
     run = runner or _run
     target = windows.MSVC_TARGETS.get(windows_architecture)
     require_dependency_head = dependency_sources is None
-    env = _environment(work, windows_architecture=windows_architecture)
+    env = _environment(
+        work, windows_architecture=windows_architecture, _msvc_environment=_msvc_environment
+    )
     windows_host = None
     rustc = "rustc"
     if windows_architecture:
         windows_host = windows.host_architecture()
         if not windows.supports_target(windows_host, windows_architecture):
             raise ValueError("Select the native Windows Rust target or x64 on ARM64")
-        env, _ = windows.native_msvc_environment(
-            windows_host, environment=env, target_architecture=windows_architecture
-        )
+        if _msvc_environment is None:
+            env, _ = windows.native_msvc_environment(
+                windows_host, environment=env, target_architecture=windows_architecture
+            )
+        else:
+            suffix = target.replace("-", "_")
+            linker = f"CARGO_TARGET_{suffix.upper()}_LINKER"
+            env[linker] = _msvc_environment[linker]
+            if windows_host != windows_architecture:
+                compiler = f"CC_{suffix}"
+                env[compiler] = _msvc_environment[compiler]
         rustc = shutil.which(rustc, path=env["PATH"])
         if not rustc:
             raise ValueError("Select the SDK's Rust compiler before running the Rust consumer")

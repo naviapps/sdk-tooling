@@ -57,6 +57,7 @@ def check_installed(
     rust_modes=None,
     rust_registry_dependencies=None,
     rust_inherited_notice=None,
+    _msvc_environment=None,
 ):
     """Run the SDK's own Rust API assertions using independently delivered inputs."""
     if args is None:
@@ -75,6 +76,8 @@ def check_installed(
         if sys.platform != "win32":
             raise ValueError("A Windows architecture requires native Windows Rust acceptance")
         rust_options["windows_architecture"] = args.windows_architecture
+        if _msvc_environment is not None:
+            rust_options["_msvc_environment"] = _msvc_environment
     if registry_dependencies:
         rust_options["registry_dependencies"] = registry_dependencies
     if rust_modes:

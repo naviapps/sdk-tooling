@@ -135,6 +135,10 @@ def _rust_modes(config, packages):
 
 
 def rust_c_command(args, *, root):
+    _check_rust_consumer(root=root, args=args)
+
+
+def _check_rust_consumer(*, root, args=None, argv=None, _msvc_environment=None):
     root = Path(root).resolve(strict=True)
     config = _section(root, "rust_c")
     if "c" in config:
@@ -158,6 +162,8 @@ def rust_c_command(args, *, root):
         rust_registry_dependencies=_registry_dependencies(root, config),
         rust_inherited_notice=inherited_notice,
         args=args,
+        argv=argv,
+        _msvc_environment=_msvc_environment,
     )
 
 

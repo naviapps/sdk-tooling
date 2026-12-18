@@ -43,7 +43,7 @@ def _source_revision(root, requested):
     return revision, _git(root, "rev-parse", "--verify", revision + "^{tree}")
 
 
-def _environment(work, *, windows_architecture=None):
+def _environment(work, *, windows_architecture=None, _msvc_environment=None):
     allowed = {
         "CFFIXED_USER_HOME",
         "COMSPEC",
@@ -78,7 +78,32 @@ def _environment(work, *, windows_architecture=None):
                 "USERPROFILE",
             }
         )
-        env = {key.upper(): value for key, value in os.environ.items() if key.upper() in allowed}
+        source = os.environ
+        if _msvc_environment is not None:
+            # Retain the selected compiler's headers, libraries and SDK discovery settings.
+            allowed.update(
+                {
+                    "EXTERNAL_INCLUDE",
+                    "INCLUDE",
+                    "LIB",
+                    "LIBPATH",
+                    "UCRTVERSION",
+                    "UNIVERSALCRTSDKDIR",
+                    "VCINSTALLDIR",
+                    "VCTOOLSINSTALLDIR",
+                    "VCTOOLSVERSION",
+                    "VSCMD_ARG_HOST_ARCH",
+                    "VSCMD_ARG_TGT_ARCH",
+                    "VSCMD_VER",
+                    "VSLANG",
+                    "VSINSTALLDIR",
+                    "WINDOWSSDKDIR",
+                    "WINDOWSSDKLIBVERSION",
+                    "WINDOWSSDKVERSION",
+                }
+            )
+            source = _msvc_environment
+        env = {key.upper(): value for key, value in source.items() if key.upper() in allowed}
     else:
         env = {key: value for key, value in os.environ.items() if key in allowed}
     env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")

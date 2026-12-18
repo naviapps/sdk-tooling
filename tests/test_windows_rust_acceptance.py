@@ -4,6 +4,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -584,6 +585,10 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         self.support.side_effect = support_inputs
         (self.root / "sdk-tooling.toml").write_text(
             f"""
+            [checks.rust_c]
+            git_url = "https://github.com/example/fixture"
+            rust_packages = ["fixture"]
+
             [checks.windows_rust]
             name = "fixture-windows"
             check = ["--workspace"]
@@ -608,9 +613,7 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(relative.encode())
 
-    def simulate_probes(
-        self, *, after_build=None, after_probe=None, bad_abi=False, consumer_files=None
-    ):
+    def simulate_probes(self, *, after_build=None, after_probe=None, bad_abi=False):
         commands = []
         binaries = {INPUT_PROBE: X64_PE + b"input", OVERLAY_PROBE: X64_PE + b"overlay"}
         if bad_abi:
@@ -630,14 +633,6 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                         path.write_bytes(data)
                     if after_build:
                         after_build()
-            elif command[0] == "sdk-tooling":
-                self.assertEqual(cwd, self.root)
-                self.assertIsNotNone(consumer_files)
-                evidence = Path(command[command.index("--evidence") + 1])
-                self.assertFalse(evidence.is_relative_to(cwd))
-                evidence.parent.mkdir()
-                for name, data in consumer_files.items():
-                    (evidence.parent / name).write_bytes(data)
             else:
                 executable = Path(command[0])
                 (expected,) = (
@@ -655,41 +650,73 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
 
     def test_headless_acceptance_runs_exact_x64_rust_consumer_and_retains_evidence(self):
         self.declare_probe_workspace()
-        consumer_files = {
-            "rust-consumer.json": json.dumps({"sdkRevision": COMMIT, "state": "passed"}).encode(),
-            "rust-consumer.Cargo.lock": b"consumer lockfile",
-            "rust-consumer.cargo-metadata.json": b'{"packages": []}',
-        }
-        commands, _ = self.simulate_probes(consumer_files=consumer_files)
-        with patch.object(
-            driver, "tooling_command", side_effect=lambda *args, **_: ("sdk-tooling", *args)
-        ) as tooling:
+        commands, _ = self.simulate_probes()
+        consumer = driver.sdk_checks.rust_c
+        tree = "d" * 40
+        lock = b"consumer lockfile"
+        metadata = {"packages": [{"name": "fixture"}]}
+        git_identity = f"git+https://github.com/example/fixture?rev={COMMIT}#{COMMIT}"
+
+        def run_consumer(
+            root, work, url, packages, revision, sdk_tree, delivery, resolved, **options
+        ):
+            self.assertEqual([command[1] for command in commands], ["fetch", "clippy", "test"])
+            self.assertEqual((root, delivery), (self.root, self.root))
+            self.assertFalse(work.is_relative_to(root))
+            self.assertEqual((url, packages), ("https://github.com/example/fixture", ("fixture",)))
+            self.assertEqual((revision, sdk_tree), (COMMIT, tree))
+            self.assertEqual(options["windows_architecture"], "x64")
+            self.assertEqual(options["_msvc_environment"]["PATH"], "selected MSVC environment")
+            resolved(tree, git_identity, lock, metadata, windows_host="arm64")
+            return "consumer passed\n"
+
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch.object(consumer, "_source_revision", return_value=(COMMIT, tree)) as source,
+            patch.object(consumer, "_clean_revision") as clean,
+            patch.object(consumer.rust_git, "_run_rust", side_effect=run_consumer) as rust,
+        ):
             receipt = driver.accept_manifest(self.root, self.environment)
-        self.assertEqual([command[1] for command in commands[:3]], ["fetch", "clippy", "test"])
-        (consumer,) = commands[3:]
-        evidence_path = Path(consumer[-1])
-        tooling.assert_called_once_with(
-            "rust-c-consumers",
-            "--language",
-            "rust",
-            "--windows-architecture",
-            "x64",
-            "--revision",
-            COMMIT,
-            "--evidence",
-            evidence_path,
-            root=self.root,
+        self.select_environment.assert_called_once_with(
+            "arm64", self.environment, target_architecture="x64"
         )
-        self.assertFalse(evidence_path.exists())
+        source.assert_called_once_with(self.root, COMMIT)
+        clean.assert_called_once_with(self.root, COMMIT)
+        rust.assert_called_once()
+        self.assertFalse(rust.call_args.args[1].exists())
+        self.assertEqual([command[1] for command in commands], ["fetch", "clippy", "test"])
         evidence = json.loads(receipt.read_bytes())
         self.assertEqual(evidence["desktopProbes"], [])
         self.assertFalse(evidence.get("desktopExecutables"))
+        files = {path.name: path.read_bytes() for path in receipt.parent.glob("rust-consumer.*")}
         self.assertEqual(
             evidence["rustConsumer"],
-            {name: hashlib.sha256(data).hexdigest() for name, data in consumer_files.items()},
+            {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
         )
-        for name, data in consumer_files.items():
-            self.assertEqual((receipt.parent / name).read_bytes(), data)
+        self.assertEqual(files.pop("rust-consumer.Cargo.lock"), lock)
+        self.assertEqual(json.loads(files.pop("rust-consumer.cargo-metadata.json")), metadata)
+        (report,) = files.values()
+        self.assertEqual(
+            json.loads(report),
+            {
+                "sdkRevision": COMMIT,
+                "sdkTree": tree,
+                "remoteAuthenticationTested": False,
+                "nativeRebuilt": False,
+                "state": "passed",
+                "rust": {
+                    "delivery": "complete-local-Git-mirror",
+                    "mirrorTree": tree,
+                    "gitIdentity": git_identity,
+                    "cargoLockSHA256": hashlib.sha256(lock).hexdigest(),
+                    "resolvedPackageCount": 1,
+                    "host": "aarch64-pc-windows-msvc",
+                    "target": TARGET,
+                    "runtimeOutput": "consumer passed\n",
+                    "execution": "emulated",
+                },
+            },
+        )
 
     def test_workspace_only_checks_and_records_nested_inputs_without_probes(self):
         self.declare_probe_workspace()

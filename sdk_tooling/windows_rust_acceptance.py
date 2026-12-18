@@ -10,8 +10,8 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import mkdtemp
 
-from . import artifacts, cargo_tools, vm_environment, windows
-from .adapters import support_inputs, tooling_command
+from . import artifacts, cargo_tools, sdk_checks, vm_environment, windows
+from .adapters import support_inputs
 from .cargo import _notice_environment, locked_git_metadata
 from .cargo_build import rustflags
 from .distribution import ordinary_file
@@ -272,19 +272,17 @@ def _accept_plan(root, environment, workspace, native, plan):
     if plan["run_consumer"]:
         verify_original()
         evidence = consumer_directory / "rust-consumer.json"
-        acceptance.run(
-            *tooling_command(
-                "rust-c-consumers",
-                "--language",
-                "rust",
+        sdk_checks._check_rust_consumer(
+            root=root,
+            argv=[
                 "--windows-architecture",
                 "x64",
                 "--revision",
                 acceptance.commit,
                 "--evidence",
-                evidence,
-                root=root,
-            )
+                str(evidence),
+            ],
+            _msvc_environment=acceptance.env,
         )
         ordinary_file(consumer_directory, evidence.name)
         consumer_files = artifacts.hashes(artifacts.files(consumer_directory), consumer_directory)

@@ -1199,6 +1199,24 @@ class InstalledConsumersTests(unittest.TestCase):
         ambiguous = "Select the external Rust fixture binary with default-run"
         wrong_lock = "Cargo.lock must retain the exact public SDK Git identities"
         wrong_metadata = "Cargo metadata must retain the exact public SDK Git identities"
+        linker = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"
+        compiler = "CC_x86_64_pc_windows_msvc"
+        selected_environment = {
+            "PATH": os.environ["PATH"],
+            "LIB": "prepared-msvc",
+            "INCLUDE": "prepared-sdk",
+            "USERPROFILE": "pinned-toolchains",
+            "TEMP": "producer-temp",
+            "CARGO_HOME": "producer-cache",
+            "CARGO_TARGET_DIR": "producer-target",
+            "GIT_CONFIG_GLOBAL": "producer-config",
+            "GIT_ALLOW_PROTOCOL": "https",
+            "GH_TOKEN": "producer-token",
+            "RUSTFLAGS": "producer-flags",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER": "producer-runner",
+            linker: "verified-link.exe",
+            compiler: "verified-cl.exe",
+        }
 
         def verify(operation, fields, **options):
             actions.append(operation)
@@ -1221,6 +1239,15 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.assertEqual(env["LIB"], "prepared-msvc")
                 self.assertEqual(env["INCLUDE"], "prepared-sdk")
                 self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
+                self.assertNotIn("GH_TOKEN", env)
+                self.assertNotIn("RUSTFLAGS", env)
+                self.assertNotIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", env)
+                cache = Path(env["GIT_CONFIG_GLOBAL"])
+                self.assertEqual(cache, args[1] / "gitconfig")
+                self.assertEqual(env["TEMP"], str(args[1] / "tmp"))
+                if reused:
+                    self.assertEqual(env[linker], selected_environment[linker])
+                    self.assertEqual(env[compiler], selected_environment[compiler])
                 if Path(command[0]).suffix == ".exe":
                     actions.append("execute")
                     self.assertEqual(Path(command[0]).name, "selected.exe")
@@ -1239,6 +1266,10 @@ class InstalledConsumersTests(unittest.TestCase):
                     self.assertNotIn("--offline", command)
                     self.assertEqual(command[-2:], ["--filter-platform", target])
                     self.assertFalse((cwd / "Cargo.lock").exists())
+                    self.assertEqual(Path(env["CARGO_HOME"]), args[1] / "cargo-home")
+                    self.assertEqual(Path(env["CARGO_TARGET_DIR"]), args[1] / "target")
+                    self.assertEqual(list(Path(env["CARGO_HOME"]).iterdir()), [])
+                    self.assertFalse(Path(env["CARGO_TARGET_DIR"]).exists())
                     manifest = tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))
                     self.assertEqual(manifest["package"]["default-run"], "selected")
                     self.assertEqual(manifest["bin"], [{"name": "selected", "path": "src/main.rs"}])
@@ -1328,7 +1359,10 @@ class InstalledConsumersTests(unittest.TestCase):
                 "Select the native Windows Rust target or x64 on ARM64",
             ),
         )
-        for index, (host, target_arch, image_arch, prepared, complete, failure) in enumerate(cases):
+        for index, (host, target_arch, image_arch, prepared, complete, failure) in enumerate(
+            (*cases, cases[2])
+        ):
+            reused = index == len(cases)
             target = windows.MSVC_TARGETS[target_arch]
             report = self.work / f"windows-consumer-{index}.json"
             actions = []
@@ -1343,10 +1377,11 @@ class InstalledConsumersTests(unittest.TestCase):
                     image=image_arch,
                     prepared=prepared,
                     complete=complete,
+                    reused=reused,
                 ),
                 patch.object(sys, "platform", "win32"),
                 patch.object(windows, "host_architecture", return_value=host),
-                patch.object(windows, "native_msvc_environment", side_effect=msvc),
+                patch.object(windows, "native_msvc_environment", side_effect=msvc) as discovery,
                 patch.object(rust_git, "_run_rust", side_effect=rust),
                 patch.object(shutil, "which", side_effect=lambda exe, **_: "prepared-" + exe),
                 patch.dict(
@@ -1359,11 +1394,17 @@ class InstalledConsumersTests(unittest.TestCase):
                 ),
             ):
                 arguments = ["--windows-architecture", target_arch, "--evidence", str(report)]
-                if failure:
+                if reused:
+                    self.cli(root, arguments, _msvc_environment=selected_environment)
+                elif failure:
                     with self.assertRaisesRegex(ValueError, failure):
                         self.cli(root, arguments)
                 else:
                     self.cli(root, arguments)
+            if reused or (host, target_arch) == ("x64", "arm64"):
+                discovery.assert_not_called()
+            else:
+                discovery.assert_called_once()
             evidence = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(evidence["state"], "failed" if failure else "passed")
             if failure:
