@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import struct
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from sdk_tooling import windows_rust_acceptance as driver
+from sdk_tooling.__main__ import main
 from sdk_tooling.adapters import support_inputs
 from tests.git_fixtures import fixture_git
 
@@ -16,6 +18,8 @@ FINGERPRINT = "b" * 64
 TARGET = "x86_64-pc-windows-msvc"
 CONTROLLER = "controller.exe"
 CHILD = "owned-window.exe"
+SINGLE = "package_identity.exe"
+X64_PE = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
 REPORT = b'{"status":"passed","steps":["geometry","lifecycle"]}'
 
 
@@ -467,3 +471,166 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fixture executables changed"):
             driver.accept_manifest(self.root, self.environment)
         self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def declare_single_fixture(self):
+        self.support.side_effect = support_inputs
+        manifest = self.root / "sdk-tooling.toml"
+        manifest.write_text(
+            f"""
+            [checks.windows_rust]
+            name = "fixture-windows"
+            check = ["--workspace"]
+            build = ["--release", "--example", "package_identity"]
+            executable = "release/examples/{SINGLE}"
+            static_crt = true
+            packaged_desktop = true
+            """,
+            encoding="utf-8",
+        )
+        return manifest
+
+    def simulate_single_fixture(self, *, after_run=None):
+        commands = []
+
+        def run(command, *, cwd, env, check, timeout=None):
+            self.assertTrue(check)
+            commands.append(command)
+            original_flags = self.environment.get("CARGO_ENCODED_RUSTFLAGS")
+            if command[:2] == ("cargo", "build"):
+                self.assertEqual(command[2:5], ("--release", "--example", "package_identity"))
+                self.assertEqual(cwd, self.root)
+                self.assertEqual(
+                    env["CARGO_ENCODED_RUSTFLAGS"],
+                    f"{original_flags}\x1f-Ctarget-feature=+crt-static",
+                )
+                build = command[command.index("--target-dir") + 1] / TARGET / "release/examples"
+                build.mkdir(parents=True)
+                (build / SINGLE).write_bytes(X64_PE)
+                (build / "unstaged.dll").touch()
+            else:
+                self.assertEqual(env.get("CARGO_ENCODED_RUSTFLAGS"), original_flags)
+                if command[0] == "cargo":
+                    self.assertEqual(cwd, self.root)
+                    return
+                executable, *arguments = command
+                self.assertEqual(executable.name, SINGLE)
+                self.assertEqual(executable.parent.name, "consumer")
+                self.assertEqual([path.name for path in executable.parent.iterdir()], [SINGLE])
+                self.assertEqual(executable.read_bytes(), X64_PE)
+                if arguments:
+                    self.assertEqual(arguments, ["--verify-msix"])
+                    self.assertEqual(cwd, executable.parent.parent / "msix")
+                    self.assertEqual(list(cwd.iterdir()), [])
+                    self.assertEqual(timeout, 180)
+                else:
+                    self.assertEqual(cwd, executable.parent)
+                    self.assertIsNone(timeout)
+                if after_run is not None:
+                    after_run(executable, arguments)
+
+        self.enterContext(patch.object(driver.subprocess, "run", side_effect=run))
+        self.enterContext(patch("builtins.print"))
+        self.environment["CARGO_ENCODED_RUSTFLAGS"] = "--cfg\x1ffixture"
+        return commands
+
+    def test_single_fixture_records_local_and_packaged_receipt_provenance(self):
+        manifest = self.declare_single_fixture()
+        commands = self.simulate_single_fixture()
+        for packaged in (False, True):
+            with self.subTest(packaged=packaged):
+                commands.clear()
+                if packaged:
+                    self.environment.update(
+                        GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted"
+                    )
+                receipt = driver.accept_manifest(
+                    self.root, self.environment, packaged_desktop=packaged
+                )
+                self.assertEqual(
+                    [command[1] for command in commands[:4]], ["fetch", "clippy", "test", "build"]
+                )
+                (executable,) = commands[4]
+                self.assertFalse(executable.parent.parent.exists())
+                self.assertEqual(commands[5:], [(executable, "--verify-msix")] if packaged else [])
+                evidence = json.loads(receipt.read_bytes())
+                self.assertEqual(evidence["source"], COMMIT)
+                self.assertEqual(evidence["workspaceFingerprint"], FINGERPRINT)
+                self.assertEqual(
+                    evidence["supportInputs"][manifest.name], driver.artifacts.file_sha256(manifest)
+                )
+                self.assertEqual(
+                    evidence["fixtureExecutables"], {SINGLE: hashlib.sha256(X64_PE).hexdigest()}
+                )
+                self.assertIs(evidence["packagedDesktop"], packaged)
+
+    def test_msix_requires_both_hosted_runner_markers_before_host_setup(self):
+        self.declare_single_fixture()
+        for markers in (
+            {},
+            {"GITHUB_ACTIONS": "true"},
+            {"RUNNER_ENVIRONMENT": "github-hosted"},
+            {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"},
+        ):
+            with (
+                self.subTest(markers=markers),
+                self.assertRaisesRegex(ValueError, "disposable GitHub-hosted"),
+            ):
+                driver.accept_manifest(self.root, self.environment | markers, packaged_desktop=True)
+        self.select_environment.assert_not_called()
+        self.support.assert_not_called()
+
+    def test_msix_rejects_fixture_changes_before_packaged_execution(self):
+        self.declare_single_fixture()
+        self.environment.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted")
+        commands = self.simulate_single_fixture(
+            after_run=lambda executable, _: executable.write_bytes(b"changed")
+        )
+        with self.assertRaisesRegex(ValueError, "fixture executables changed"):
+            driver.accept_manifest(self.root, self.environment, packaged_desktop=True)
+        self.assertEqual(len(commands), 5)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def test_msix_failure_removes_workspace_without_publishing_receipt(self):
+        self.declare_single_fixture()
+        self.environment.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted")
+
+        def fail_packaged(executable, arguments):
+            if arguments:
+                raise subprocess.CalledProcessError(1, (executable, *arguments))
+
+        commands = self.simulate_single_fixture(after_run=fail_packaged)
+        with self.assertRaises(subprocess.CalledProcessError):
+            driver.accept_manifest(self.root, self.environment, packaged_desktop=True)
+        self.assertFalse(commands[-1][0].parent.parent.exists())
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def test_msix_flag_requires_a_declared_fixture(self):
+        self.declare()
+        with self.assertRaisesRegex(ValueError, "--packaged-desktop requires"):
+            driver.accept_manifest(self.root, self.environment, packaged_desktop=True)
+        self.select_environment.assert_not_called()
+
+    def test_single_fixture_rejects_mixed_or_unsafe_declarations(self):
+        manifest = self.declare_single_fixture()
+        settings = manifest.read_text(encoding="utf-8")
+        for invalid, error in (
+            (
+                settings + 'controller = "release/other.exe"\n',
+                "Declare one Windows Rust executable",
+            ),
+            (
+                settings + "desktop_report = true\n",
+                "desktop report requires a controller and target",
+            ),
+            (settings.replace(f"release/examples/{SINGLE}", f"../{SINGLE}"), "relative .exe path"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, error):
+                driver._config(self.root, invalid)
+
+    def test_cli_selects_packaged_desktop_acceptance(self):
+        with (
+            patch.object(driver.sys, "platform", "win32"),
+            patch.object(driver, "accept_manifest") as accept,
+        ):
+            self.assertEqual(main(["windows-rust", "--packaged-desktop"]), 0)
+        accept.assert_called_once_with(Path.cwd(), os.environ, desktop=False, packaged_desktop=True)

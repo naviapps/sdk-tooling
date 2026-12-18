@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from . import cargo_tools, runtime_notices
+from . import runtime_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .git_sources import pinned_checkout_root, verify_checkout
@@ -38,7 +38,6 @@ _SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "_
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
 REGISTRY_UPSTREAM_DIRECTORY = "RegistryUpstream"
-BUNDLED_RUST_NOTICES = cargo_tools.source_root() / "sdk_tooling/rust-notices"
 
 
 def build_script_targets(package):
@@ -620,41 +619,6 @@ def _runtime_input(reader, *arguments, **options):
         return reader(*arguments, **options)
     except ValueError as error:
         raise RuntimeError(str(error)) from None
-
-
-def _runtime_snapshot(root, notice_directory):
-    version = _runtime_input(runtime_notices.rust_pin, root)
-    destination = _runtime_destination(root, notice_directory)
-    bundled = BUNDLED_RUST_NOTICES / version
-    if not destination.exists() and (bundled.exists() or bundled.is_symlink()):
-        destination = bundled
-    return _runtime_input(
-        runtime_notices.read_retained, destination, version, exact=destination == bundled
-    )
-
-
-def runtime_notice_inputs(root, *, notice_directory="ThirdParty"):
-    """Return the exact retained snapshot for the pinned release without invoking rustc."""
-    return _runtime_snapshot(root, notice_directory)[1]
-
-
-def runtime_notice_files(root: Path, env: dict, *, notice_directory="ThirdParty"):
-    """Read verified runtime notice bytes for their logical paths in an artifact."""
-    return runtime_notice_files_with_compiler(root, env, notice_directory=notice_directory)[0]
-
-
-def runtime_notice_files_with_compiler(root: Path, env: dict, *, notice_directory="ThirdParty"):
-    """Return the verified runtime notices and the compiler queried for them."""
-    root = Path(root).resolve()
-    manifest, files = _runtime_snapshot(root, notice_directory)
-    library, compiler = _runtime_input(
-        runtime_notices.library_notice_with_compiler,
-        root,
-        manifest,
-        manifest["version"],
-        env=_offline_environment(env),
-    )
-    return files | {runtime_notices.LIBRARY_NOTICE: library}, compiler
 
 
 def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directory="ThirdParty"):

@@ -8,6 +8,7 @@ import tempfile
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 from . import c_abi, cargo_tools, rust_tools
 from .artifacts import files, hashes
@@ -30,12 +31,19 @@ from .manifest import (
     macos_module,
     native_section_sha256,
 )
-from .runtime_notices import RustCompiler
 
 DARWIN_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc"
 NOTICE_TARGETS = (*DARWIN_TARGETS, WINDOWS_X64_TARGET)
 CARGO_BUILD_RECEIPT = Path("crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs")
+
+
+class RustCompiler(NamedTuple):
+    banner: str
+    version: str
+    revision: str
+    sysroot: Path
+    report: str
 
 
 @contextmanager

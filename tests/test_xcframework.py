@@ -15,7 +15,7 @@ from sdk_tooling import ffi, macos_framework, rust_tools, windows, xcframework
 from sdk_tooling.__main__ import main
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
-from sdk_tooling.runtime_notices import RustCompiler
+from sdk_tooling.ffi import RustCompiler
 from sdk_tooling.rust_tools import C_HEADER_SOURCE
 from sdk_tooling.xcframework import MACHO_INSPECTOR, XcframeworkBuilder
 from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies

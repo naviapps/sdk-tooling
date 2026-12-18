@@ -545,6 +545,11 @@ then returns owned copies of the root notices and any declared license file from
 the same verified archives. The producer selects the dependencies actually
 built and decides how to handle archives with no notices.
 
+For a workspace's default-feature builds, `sdk-tooling registry-notices` checks
+the locked normal and build dependency graphs for repeated `--package` and
+`--target` arguments. It resolves Cargo metadata offline and verifies the
+registry archive notices and required originals retained under `ThirdParty`.
+
 Applications with their own notice manifests can use the standalone
 [`registry_sources.py`](../sdk_tooling/registry_sources.py) at a pinned revision.
 It resolves target-specific graphs, looks up exact lock entries, and checks
@@ -628,20 +633,12 @@ Artifact verification uses the receipt without compiling the helper or
 downloading Rust source.
 
 Consumers with their own packaging workflow can reuse the standalone
-`sdk_tooling/runtime_notices.py` module at a pinned revision. Use
-`source_manifest` to validate an explicit source and prepare its retention
-manifest. The consumer owns publication and can check the returned revision
-against its selected compiler before installing it. `notice_files` reads
-the retained originals and exact compiler HTML. For notice bytes from the
-native source catalog, use `read_provenance` to validate the application's
-provenance file and `verified_notice` to check each original against it. Use
-`library_notice` to verify and read the selected compiler's copyright HTML.
-For Tooling's bundled or local
-snapshot, use `sdk_tooling.cargo.runtime_notice_inputs` to verify the original
-files and provenance without invoking a compiler. Use `runtime_notice_files`
-to include the compiler HTML. A producer that also needs the compiler banner,
-release, revision or reported sysroot can use `runtime_notice_files_with_compiler`
-to obtain those values from the same verification.
+`sdk_tooling/runtime_notices.py` module at a pinned revision to retain or
+replay notice bytes. Use `source_manifest` to validate an explicit public
+source before publication. During artifact replay, use `read_provenance`
+and `verified_notice` to validate the recorded manifest and each original.
+To read a local or bundled snapshot without invoking a compiler, use the
+Rust library's `read_retained_in`.
 
 [runtime snapshots]: ../sdk_tooling/rust-notices/
 
@@ -744,12 +741,21 @@ and `export_native` to copy the verified inventory to an evidence directory.
 Run `sdk-tooling windows-rust` from a clean SDK checkout or an exact source
 capture on an owned Windows worker. The `[checks.windows_rust]` declaration in
 `sdk-tooling.toml` gives the receipt `name`, Cargo `check` and `build` argument
-arrays, and the `controller` and `target` executable paths relative to Cargo's
-x64 target directory. Both executables must be in the same directory. The gate
-fetches the locked graph, runs offline Clippy and tests, then builds the declared
-fixture in a fresh target directory and verifies both x64 executables.
+arrays, and executable paths relative to Cargo's x64 target directory. Declare
+one `executable` or a `controller` and `target` in the same build directory.
+The gate fetches the locked graph, runs offline Clippy and tests, then builds
+the declared fixture in a fresh target directory and verifies its x64 binaries.
 
-By default the gate runs the controller with the target executable as its
+The gate stages a single executable in a directory of its own and runs it
+without arguments. Set `static_crt = true` to add the static CRT flag to the
+fixture build. Set `packaged_desktop = true` when the executable also implements
+an MSIX lifecycle check. `--packaged-desktop` runs the same executable with
+`--verify-msix` in a separate working directory with a 180-second timeout. This
+requires a disposable GitHub-hosted Windows runner. The fixture owns installation,
+verification and removal. The receipt records `fixtureExecutables` and, when
+MSIX is declared, whether `packagedDesktop` ran.
+
+With two fixtures, the gate runs the controller with the target executable as its
 argument. Set `desktop_report = true` when the owned desktop is optional. In that
 mode, pass `--desktop` on an owned graphical worker to run the controller with
 the target executable and an evidence directory. The controller writes
@@ -760,7 +766,7 @@ fixture skipped, the receipt records `desktopFixture` as null. Set
 GitHub Actions.
 
 Set `detached_source = true` to build from a shallow checkout of the exact clean
-local SDK revision, then stage only the two checked executables together. The
+local SDK revision, then stage the checked executables in a clean directory. The
 gate rechecks both checkouts before publishing. `git_dependencies` lists
 packages declared in Cargo's `workspace.dependencies`. After the locked fetch,
 the gate verifies their resolved x64 checkouts against the manifest and lockfile

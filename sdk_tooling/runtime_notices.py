@@ -1,14 +1,12 @@
-"""Verify Rust runtime notices from public sources and the selected compiler."""
+"""Retain original notices from verified Rust releases."""
 
 import hashlib
 import json
 import os
 import re
 import stat
-import subprocess
 import tomllib
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
 from urllib.parse import urlsplit
 
 LIBRARY_NOTICE = "COPYRIGHT-library.html"
@@ -19,14 +17,6 @@ _VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _REVISION = re.compile(r"[a-f0-9]{40}")
 _SHA256 = re.compile(r"[a-f0-9]{64}")
 _MAXIMUM_METADATA_BYTES = 1024 * 1024
-
-
-class RustCompiler(NamedTuple):
-    banner: str
-    version: str
-    revision: str
-    sysroot: Path
-    report: str = ""
 
 
 def _read_file(path, limit):
@@ -246,50 +236,28 @@ def read_files(directory, manifest, names):
     }
 
 
-def _compiler_report_revision(report, version):
-    fields = {"release": [], "commit-hash": []}
-    for line in report.splitlines():
-        field, separator, value = line.partition(": ")
-        if separator and field in fields:
-            fields[field].append(value)
-    revisions = fields["commit-hash"]
-    if (
-        fields["release"] != [version]
-        or len(revisions) != 1
-        or not _REVISION.fullmatch(revisions[0])
-    ):
-        raise ValueError("Rust compiler differs from the retained notice release and commit")
-    return revisions[0]
-
-
-def _retained_revision(manifest, version):
-    actual = manifest.get("version") if isinstance(manifest, dict) else None
-    if not _version(actual) or (version is not None and actual != version):
-        raise ValueError("Retained Rust runtime provenance differs from the pinned compiler")
-    origin = manifest.get("provenance")
-    if isinstance(origin, dict):
-        revision = origin.get("revision")
-        if (
-            origin.get("repository") == RUST_REPOSITORY
-            and isinstance(revision, str)
-            and _REVISION.fullmatch(revision)
-        ):
-            return revision
-    raise ValueError("Retained Rust runtime provenance requires the full Rust release commit")
-
-
 def read_provenance(manifest_path, version=None):
     """Validate a selected runtime provenance and return it with its original bytes."""
     manifest_path = Path(manifest_path)
     _verify_directory(manifest_path.parent)
     raw = _read_file(manifest_path, _MAXIMUM_METADATA_BYTES)
     manifest = json.loads(raw, object_pairs_hook=_distinct_fields)
-    _retained_revision(manifest, version)
+    actual = manifest.get("version") if isinstance(manifest, dict) else None
+    if not _version(actual) or (version is not None and actual != version):
+        raise ValueError("Retained Rust runtime provenance differs from the pinned compiler")
+    origin = manifest.get("provenance")
+    revision = origin.get("revision") if isinstance(origin, dict) else None
+    if (
+        not isinstance(revision, str)
+        or not _REVISION.fullmatch(revision)
+        or origin.get("repository") != RUST_REPOSITORY
+    ):
+        raise ValueError("Retained Rust runtime provenance requires the full Rust release commit")
     _file_records(manifest)
     return manifest, raw
 
 
-def read_retained(directory, version=None, *, exact=False):
+def read_retained(directory, version=None):
     """Verify retained originals and return the unmodified provenance bytes without rustc."""
     directory = Path(directory)
     manifest_path = directory / "provenance.json"
@@ -302,58 +270,4 @@ def read_retained(directory, version=None, *, exact=False):
     manifest, raw = read_provenance(manifest_path, version)
     files = read_files(directory, manifest, ORIGINALS)
     files["provenance.json"] = raw
-    if exact and {path.name for path in directory.iterdir()} != files.keys():
-        raise ValueError("Rust notice directory contains an unowned path")
     return manifest, files
-
-
-def _rustc(root, *arguments, env, compiler):
-    env = dict(
-        os.environ if env is None else env, RUSTUP_AUTO_INSTALL="0", CARGO_NET_OFFLINE="true"
-    )
-    compiler = compiler or env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC") or "rustc"
-    try:
-        return subprocess.check_output(
-            [compiler, *arguments], cwd=root, env=env, stderr=subprocess.PIPE, timeout=30
-        ).decode()
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError(
-            "The selected Rust compiler could not provide its notice provenance"
-        ) from None
-
-
-def library_notice(root, manifest, version, *, env=None, compiler=None):
-    """Read the exact standard-library notice installed by the selected rustc."""
-    return library_notice_with_compiler(root, manifest, version, env=env, compiler=compiler)[0]
-
-
-def library_notice_with_compiler(root, manifest, version, *, env=None, compiler=None):
-    """Read the installed notice and the compiler identity that verifies it."""
-    expected = _retained_revision(manifest, version)
-    recorded = _file_records(manifest)[LIBRARY_NOTICE]
-    report = _rustc(root, "--version", "--verbose", env=env, compiler=compiler)
-    report = report.replace("\r\n", "\n").replace("\r", "\n")
-    revision = _compiler_report_revision(report, version)
-    if revision != expected:
-        raise ValueError("Rust compiler differs from the retained notice release and commit")
-    sysroot = Path(_rustc(root, "--print", "sysroot", env=env, compiler=compiler).strip())
-    if not sysroot.is_absolute() or not sysroot.is_dir():
-        raise ValueError("Rust compiler did not report an installed absolute sysroot")
-    installed_sysroot = sysroot.resolve(strict=True)
-    notice = installed_sysroot / "share/doc/rust" / LIBRARY_NOTICE
-    resolved = notice.resolve()
-    if not resolved.is_relative_to(installed_sysroot):
-        raise ValueError("Rust compiler library notice escapes its installed sysroot")
-    if resolved != notice:
-        raise ValueError("Rust compiler library notice contains a symlink")
-    data = verified_notice(_read_file(notice, recorded["bytes"]), manifest, LIBRARY_NOTICE)
-    return data, RustCompiler(report.strip().splitlines()[0], version, revision, sysroot, report)
-
-
-def notice_files(root, directory, *, env=None, compiler=None, exact=False):
-    """Return retained originals and the verified installed standard-library notice."""
-    version = rust_pin(root)
-    manifest, files = read_retained(directory, version, exact=exact)
-    return files | {
-        LIBRARY_NOTICE: library_notice(root, manifest, version, env=env, compiler=compiler)
-    }

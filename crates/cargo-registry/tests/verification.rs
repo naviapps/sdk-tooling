@@ -1,5 +1,6 @@
 use flate2::{Compression, write::GzEncoder};
-use sdk_cargo_registry::{Notice, PackageRequest, verify};
+use sdk_cargo_registry::{Notice, PackageRequest, Result, verify, verify_retained};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 use tar::{Builder, EntryType, Header};
@@ -53,10 +54,7 @@ impl Cache {
     }
 
     fn lock(&self) -> String {
-        let checksum: String = Sha256::digest(fs::read(self.archive()).unwrap())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let checksum = sha256_hex(&fs::read(self.archive()).unwrap());
         format!(
             "[[package]]\nname = '{}'\nversion = '{VERSION}'\nsource = '{SOURCE}'\nchecksum = '{checksum}'\n",
             self.name,
@@ -78,6 +76,13 @@ impl Cache {
             .remove(0)
             .notices)
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn archive_bytes(root: &str, files: &[(&str, &[u8])], extra: &[(&str, EntryType)]) -> Vec<u8> {
@@ -438,4 +443,173 @@ fn validates_the_complete_gzip_stream() {
     archive.truncate(archive.len() - 2);
     fs::write(cache.archive(), archive).unwrap();
     assert!(cache.verify(&cache.lock()).is_err());
+}
+
+const UPSTREAM_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const VCS_INFO: &[u8] = br#"{"git":{"sha1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#;
+const RETAINED_PATH: &str = "originals/LICENSE-MIT";
+
+struct Retained {
+    cache: Cache,
+    index: Value,
+}
+
+impl Retained {
+    fn new(extra: &[(&str, &[u8])]) -> Self {
+        let mut files = vec![("Cargo.toml", MANIFEST)];
+        files.extend_from_slice(extra);
+        let cache = Cache::new(NAME, &files);
+        let notice = cache
+            .home()
+            .join("ThirdParty/RegistryUpstream")
+            .join(RETAINED_PATH);
+        let original = b"Original terms\r\n";
+        fs::create_dir_all(notice.parent().unwrap()).unwrap();
+        fs::write(&notice, original).unwrap();
+        let index = json!({ROOT: {
+            "source": SOURCE,
+            "checksum": sha256_hex(&fs::read(cache.archive()).unwrap()),
+            "gitSha": UPSTREAM_SHA,
+            "files": {RETAINED_PATH: sha256_hex(original)},
+        }});
+        let retained = Self { cache, index };
+        retained.write_index(&retained.index);
+        retained
+    }
+
+    fn third_party(&self) -> std::path::PathBuf {
+        self.cache.home().join("ThirdParty")
+    }
+
+    fn notice(&self) -> std::path::PathBuf {
+        self.third_party()
+            .join("RegistryUpstream")
+            .join(RETAINED_PATH)
+    }
+
+    fn index_path(&self) -> std::path::PathBuf {
+        self.third_party().join("registry-upstream-notices.json")
+    }
+
+    fn write_index(&self, index: &Value) {
+        fs::write(self.index_path(), serde_json::to_vec(index).unwrap()).unwrap();
+    }
+
+    fn verify(&self) -> Result<()> {
+        let manifest = self.cache.crate_path().join("Cargo.toml");
+        verify_retained(
+            self.cache.lock().as_bytes(),
+            &[self.cache.request(&manifest)],
+            self.cache.home(),
+        )
+    }
+
+    fn rejects(&self, problem: &str) {
+        let error = self.verify().unwrap_err().to_string();
+        assert!(error.contains(problem), "{error}");
+    }
+}
+
+#[test]
+fn binds_retained_originals_to_selected_registry_package_and_archive_git_claim() {
+    let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
+    retained.verify().unwrap();
+    for (field, value, diagnostic) in [
+        ("source", "registry+https://example.com", "locked crate"),
+        ("checksum", &"b".repeat(64), "locked crate"),
+        ("gitSha", &"b".repeat(40), "archive Git revision"),
+    ] {
+        let mut wrong = retained.index.clone();
+        wrong[ROOT][field] = json!(value);
+        retained.write_index(&wrong);
+        retained.rejects(diagnostic);
+    }
+    let mut stale = retained.index.clone();
+    stale["unselected-1.2.3"] = stale[ROOT].clone();
+    retained.write_index(&stale);
+    retained.rejects("outside the selected graph");
+    retained.write_index(&retained.index);
+    fs::write(
+        retained.cache.crate_path().join(".cargo_vcs_info.json"),
+        b"{}",
+    )
+    .unwrap();
+    retained.rejects("differs from its verified locked archive");
+}
+
+#[test]
+fn rejects_unowned_paths_changed_originals_and_duplicate_manifest_fields() {
+    let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
+    let unresolved = retained.notice().with_file_name("unowned");
+    fs::create_dir(&unresolved).unwrap();
+    retained.rejects("owned paths or hashes");
+    fs::remove_dir(&unresolved).unwrap();
+    fs::write(&unresolved, "unowned").unwrap();
+    retained.rejects("owned paths or hashes");
+    fs::remove_file(&unresolved).unwrap();
+    let mut alias = retained.index.clone();
+    alias[ROOT]["files"]["originals/license-mit"] = alias[ROOT]["files"][RETAINED_PATH].clone();
+    retained.write_index(&alias);
+    retained.rejects("alias by case");
+    let mut alias = retained.index.clone();
+    let digest = alias[ROOT]["files"][RETAINED_PATH].clone();
+    alias[ROOT]["files"]["straße/LICENSE"] = digest.clone();
+    alias[ROOT]["files"]["STRASSE/NOTICE"] = digest;
+    retained.write_index(&alias);
+    retained.rejects("alias by case");
+    let duplicate = format!(r#"{{"{ROOT}":{0},"{ROOT}":{0}}}"#, retained.index[ROOT]);
+    fs::write(retained.index_path(), duplicate).unwrap();
+    retained.rejects("Duplicate registry upstream provenance field");
+    retained.write_index(&retained.index);
+    fs::write(retained.notice(), b"replacement").unwrap();
+    retained.rejects("owned paths or hashes");
+    fs::remove_file(retained.index_path()).unwrap();
+    retained.rejects("requires its ownership manifest");
+    fs::remove_dir_all(retained.third_party().join("RegistryUpstream")).unwrap();
+    retained.rejects("Missing upstream license notices");
+}
+
+#[test]
+fn rejects_retained_originals_that_override_an_archived_notice_or_git_claim() {
+    for (files, diagnostic) in [
+        (vec![("LICENSE", b"archive".as_slice())], "already contains license notices"),
+        (vec![("LICENSE", b"".as_slice())], "Missing upstream license notices"),
+        (vec![], "requires archive Git provenance"),
+        (
+            vec![(
+                ".cargo_vcs_info.json",
+                br#"{"git":{"sha1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dirty":true}}"#.as_slice(),
+            )],
+            "archive Git revision",
+        ),
+        (
+            vec![(
+                ".cargo_vcs_info.json",
+                br#"{"git":{"sha1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dirty":true,"dirty":false}}"#.as_slice(),
+            )],
+            "duplicate field",
+        ),
+    ] {
+        Retained::new(&files).rejects(diagnostic);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_links_in_retained_originals_and_their_parent_directory() {
+    use std::os::unix::fs::symlink;
+
+    let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
+    for path in [
+        retained.notice(),
+        retained.notice().parent().unwrap().to_path_buf(),
+    ] {
+        let other = retained.cache.home().join("substitute");
+        fs::rename(&path, &other).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(retained.verify().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::rename(&other, &path).unwrap();
+    }
+    retained.verify().unwrap();
 }

@@ -147,18 +147,21 @@ fn verifies_compiler_commit_and_library_notice_without_following_links() {
     fs::create_dir_all(&documentation).unwrap();
     let notice = documentation.join(LIBRARY_NOTICE);
     fs::write(&notice, LIBRARY_BYTES).unwrap();
+    let reported_sysroot = root.join("reported sysroot");
+    symlink(root.join("sysroot"), &reported_sysroot).unwrap();
     let compiler = root.join("rustc");
-    let script = |revision: &str| {
+    let script = |release: &str, revision: &str, sysroot: &str| {
         format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n  '--version --verbose') printf '%s\\r\\n' 'rustc {VERSION} (test)' 'release: {VERSION}' 'commit-hash: {revision}' ;;\n  '--print sysroot') printf '%s\\n' \"${{0%/*}}/sysroot\" ;;\n  *) exit 2 ;;\nesac\n"
+            "#!/bin/sh\n[ \"${{RUSTUP_AUTO_INSTALL:-}}\" = 0 ] && [ \"${{CARGO_NET_OFFLINE:-}}\" = true ] || exit 2\ncase \"$1 $2\" in\n  '--version --verbose') printf '%s\\r\\n' 'rustc {release} (test)' 'release: {release}' 'commit-hash: {revision}' ;;\n  '--print sysroot') printf '%s\\n' \"{sysroot}\" ;;\n  *) exit 2 ;;\nesac\n"
         )
     };
-    fs::write(&compiler, script(REVISION)).unwrap();
+    let sysroot = "${0%/*}/reported sysroot";
+    fs::write(&compiler, script(VERSION, REVISION, sysroot)).unwrap();
     fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
     let verified = read_compiler(&root, &retained, compiler.as_os_str()).unwrap();
     assert_eq!(verified.banner, format!("rustc {VERSION} (test)"));
     assert_eq!(verified.revision, REVISION);
-    assert_eq!(verified.sysroot, root.join("sysroot"));
+    assert_eq!(verified.sysroot, reported_sysroot);
     assert_eq!(verified.library_notice, LIBRARY_BYTES);
     assert_eq!(
         verified.report,
@@ -194,14 +197,36 @@ fn verifies_compiler_commit_and_library_notice_without_following_links() {
         })
     );
 
-    fs::write(&compiler, script(&"a".repeat(40))).unwrap();
-    assert!(read_compiler(&root, &retained, compiler.as_os_str()).is_err());
-    let output = capture();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    fs::write(&compiler, script(REVISION)).unwrap();
+    let rejected = |error: &str| {
+        let output = capture();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains(error), "{message}");
+    };
+    for (release, revision, sysroot, error) in [
+        ("1.99.0", REVISION, sysroot, "release and commit"),
+        (VERSION, &"a".repeat(40), sysroot, "release and commit"),
+        (VERSION, REVISION, "relative", "installed absolute sysroot"),
+    ] {
+        fs::write(&compiler, script(release, revision, sysroot)).unwrap();
+        rejected(error);
+    }
+    fs::write(&compiler, script(VERSION, REVISION, sysroot)).unwrap();
+    fs::write(
+        root.join("legal/Scoped/Rust").join(LIBRARY_NOTICE),
+        LIBRARY_BYTES,
+    )
+    .unwrap();
+    let mut changed = LIBRARY_BYTES.to_vec();
+    changed[0] ^= 1;
+    fs::write(&notice, changed).unwrap();
+    rejected("differs from retained provenance");
+    fs::remove_file(&notice).unwrap();
+    assert!(!capture().status.success());
+
     let original = root.join("linked-notice");
-    fs::rename(&notice, &original).unwrap();
+    fs::write(&original, LIBRARY_BYTES).unwrap();
     symlink(&original, &notice).unwrap();
-    assert!(read_compiler(&root, &retained, compiler.as_os_str()).is_err());
+    rejected("library notice contains a symlink");
 }

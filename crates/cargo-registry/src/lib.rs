@@ -13,6 +13,10 @@ use std::{
 };
 use tar::Archive;
 
+mod retained;
+
+pub use retained::verify_retained;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The exact identity and manifest path of a selected Cargo metadata package.
@@ -70,6 +74,14 @@ struct Package {
 /// captured from the same checksummed archive bytes used to verify its source
 /// tree. The caller can enforce its own policy for packages with no notices.
 pub fn verify(lock_bytes: &[u8], requests: &[PackageRequest<'_>]) -> Result<Vec<VerifiedPackage>> {
+    verify_packages(lock_bytes, requests, None)
+}
+
+fn verify_packages(
+    lock_bytes: &[u8],
+    requests: &[PackageRequest<'_>],
+    mut retained: Option<&mut retained::Index>,
+) -> Result<Vec<VerifiedPackage>> {
     let lock: Lock = toml::from_slice(lock_bytes).map_err(|_| "Cannot parse Cargo.lock")?;
     requests
         .iter()
@@ -77,7 +89,7 @@ pub fn verify(lock_bytes: &[u8], requests: &[PackageRequest<'_>]) -> Result<Vec<
             if !ordinary_component(request.name) || !ordinary_component(request.version) {
                 return Err("Unsafe Cargo package identity".into());
             }
-            verify_package(&lock, request).map_err(|error| {
+            verify_package(&lock, request, retained.as_deref_mut()).map_err(|error| {
                 format!(
                     "Registry dependency {}-{}: {error}",
                     request.name, request.version
@@ -88,7 +100,11 @@ pub fn verify(lock_bytes: &[u8], requests: &[PackageRequest<'_>]) -> Result<Vec<
         .collect()
 }
 
-fn verify_package(lock: &Lock, request: &PackageRequest<'_>) -> Result<VerifiedPackage> {
+fn verify_package(
+    lock: &Lock,
+    request: &PackageRequest<'_>,
+    retained: Option<&mut retained::Index>,
+) -> Result<VerifiedPackage> {
     if !request.source.starts_with("registry+") && !request.source.starts_with("sparse+") {
         return Err("Expected a registry source".into());
     }
@@ -118,14 +134,23 @@ fn verify_package(lock: &Lock, request: &PackageRequest<'_>) -> Result<VerifiedP
     if sha256_hex(&content) != checksum {
         return Err("Registry archive differs from its locked checksum".into());
     }
-    let (files, manifest) = index_archive(&content, &directory)?;
-    let manifest: Manifest =
-        toml::from_slice(&manifest).map_err(|_| "Cannot parse the locked registry manifest")?;
+    let archive = index_archive(&content, &directory, retained.is_some())?;
+    let manifest: Manifest = toml::from_slice(&archive.manifest)
+        .map_err(|_| "Cannot parse the locked registry manifest")?;
     if manifest.package.name != request.name || manifest.package.version != request.version {
         return Err("Registry archive package identity differs".into());
     }
-    verify_tree(&crate_path, &files)?;
-    let notices = extract_notices(&content, &directory, &files, &manifest.package)?;
+    verify_tree(&crate_path, &archive.files)?;
+    let notices = extract_notices(&content, &directory, &archive.files, &manifest.package)?;
+    if let Some(retained) = retained {
+        retained.verify_package(
+            &directory,
+            request.source,
+            checksum,
+            &notices,
+            archive.vcs_info.as_deref(),
+        )?;
+    }
     Ok(VerifiedPackage {
         name: manifest.package.name,
         version: manifest.package.version,
@@ -227,11 +252,18 @@ fn finish_archive(archive: Archive<GzDecoder<&[u8]>>) -> Result<()> {
     Ok(())
 }
 
-fn index_archive(content: &[u8], directory: &str) -> Result<(Hashes, Vec<u8>)> {
+struct ArchiveIndex {
+    files: Hashes,
+    manifest: Vec<u8>,
+    vcs_info: Option<Vec<u8>>,
+}
+
+fn index_archive(content: &[u8], directory: &str, capture_vcs: bool) -> Result<ArchiveIndex> {
     let mut archive = open_archive(content);
     let mut paths = BTreeSet::new();
     let mut hashes = Hashes::new();
     let mut manifest = None;
+    let mut vcs_info = None;
     for entry in archive.entries()? {
         let mut entry = entry?;
         let entry_type = entry.header().entry_type();
@@ -257,11 +289,15 @@ fn index_archive(content: &[u8], directory: &str) -> Result<(Hashes, Vec<u8>)> {
             return Err("Registry archive contains a link or unsupported entry".into());
         }
         let relative = relative.to_owned();
-        let (size, digest) = if relative == "Cargo.toml" {
+        let (size, digest) = if let Some(metadata) = match relative.as_str() {
+            "Cargo.toml" => Some(&mut manifest),
+            ".cargo_vcs_info.json" if capture_vcs => Some(&mut vcs_info),
+            _ => None,
+        } {
             let mut bytes = Vec::new();
             let size = entry.read_to_end(&mut bytes)?;
             let digest = Sha256::digest(&bytes).into();
-            manifest = Some(bytes);
+            *metadata = Some(bytes);
             (size as u64, digest)
         } else {
             hash_file(&mut entry)?
@@ -281,10 +317,11 @@ fn index_archive(content: &[u8], directory: &str) -> Result<(Hashes, Vec<u8>)> {
             relative = parent;
         }
     }
-    Ok((
-        hashes,
-        manifest.ok_or("Registry archive has no package manifest")?,
-    ))
+    Ok(ArchiveIndex {
+        files: hashes,
+        manifest: manifest.ok_or("Registry archive has no package manifest")?,
+        vcs_info,
+    })
 }
 
 fn verify_tree(root: &Path, files: &Hashes) -> Result<()> {

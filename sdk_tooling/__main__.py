@@ -166,6 +166,7 @@ def main(argv=None):
         c_headers,
         clean,
         distribution,
+        registry_notices,
         sdk_checks,
         windows_rust_acceptance,
         xcframework_archive,
@@ -211,6 +212,7 @@ def main(argv=None):
     command.set_defaults(handler=xcframework_archive.archive_command)
     c_headers.add_command(commands)
     distribution.add_command(commands)
+    registry_notices.add_command(commands)
     sdk_checks.add_commands(commands)
     binding_checks.add_commands(commands)
     commands.add_parser(
@@ -222,6 +224,9 @@ def main(argv=None):
         "windows-rust", help="Run declared Rust SDK acceptance on Windows x64"
     )
     command.add_argument("--desktop", action="store_true", help="Run the optional owned fixture")
+    command.add_argument(
+        "--packaged-desktop", action="store_true", help="Run the optional MSIX fixture"
+    )
     command.set_defaults(handler=windows_rust_acceptance.accept_command)
     commands.add_parser("python", help="Run an SDK-owned Python fixture or -m module")
     args = parser.parse_args(argv)
