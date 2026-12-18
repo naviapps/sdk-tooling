@@ -1,6 +1,5 @@
 """Run consumer checks from an SDK-owned description."""
 
-import json
 import re
 import tomllib
 from pathlib import Path
@@ -39,35 +38,6 @@ def _relative(value, label):
     if canonical_relative(value) is None:
         raise ValueError(f"{label} must be a canonical relative path")
     return value
-
-
-def _c_fixture(config):
-    if "c" not in config:
-        return {}
-    c = _table(config["c"], "[rust_c.c]")
-    options = {
-        key: _relative(c[key], "rust_c.c." + key)
-        for key in ("framework", "header", "c_fixture", "c_receipt")
-        if key in c
-    }
-    for key in ("framework", "header"):
-        if key not in options:
-            raise ValueError(f"rust_c.c.{key} is required")
-
-    if "options" in c:
-        report = _table(c["options"], "[rust_c.c.options]")
-
-        def file_arguments(client, owned):
-            options_file = client / "file-options.json"
-            payload = {
-                key: value.replace("{owned}", str(owned)) if isinstance(value, str) else value
-                for key, value in report.items()
-            }
-            options_file.write_text(json.dumps(payload), encoding="utf-8")
-            return (options_file,)
-
-        options["c_arguments"] = file_arguments
-    return options
 
 
 def _git_dependencies(root, config):
@@ -167,6 +137,8 @@ def _rust_modes(config, packages):
 def rust_c_command(args, *, root):
     root = Path(root).resolve(strict=True)
     config = _section(root, "rust_c")
+    if "c" in config:
+        raise ValueError("[checks.rust_c.c] requires the SDK revision's original tooling pin")
     packages = _strings(config.get("rust_packages"), "rust_c.rust_packages")
     inherited_notice = None
     if "rust_inherited_notice" in config:
@@ -186,13 +158,12 @@ def rust_c_command(args, *, root):
         rust_registry_dependencies=_registry_dependencies(root, config),
         rust_inherited_notice=inherited_notice,
         args=args,
-        **_c_fixture(config),
     )
 
 
 def add_command(commands):
     rust_c_cli = commands.add_parser(
-        "rust-c-consumers", help="Check Rust from Git and C against a copied framework"
+        "rust-c-consumers", help="Check an external Rust client from Git"
     )
     rust_c.add_arguments(rust_c_cli)
     rust_c_cli.set_defaults(handler=rust_c_command)

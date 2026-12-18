@@ -4,20 +4,8 @@ import os
 import re
 import subprocess
 import sys
-from pathlib import Path
 
 from ..git_context import INSPECTION_OPTIONS, checkout_status, inspection_environment
-
-
-def escaping_symlink(root):
-    """Find a copied link that could make the producer part of a consumer build."""
-    for path in root.rglob("*"):
-        if path.is_symlink() and (
-            Path(os.readlink(path)).is_absolute()
-            or not path.resolve(strict=True).is_relative_to(root)
-        ):
-            return path
-    return None
 
 
 def _run(command, *, cwd, env):
@@ -50,22 +38,25 @@ def _source_revision(root, requested):
     return revision, _git(root, "rev-parse", "--verify", revision + "^{tree}")
 
 
-def _environment(work, *, rust=False, windows_architecture=None):
-    allowed = {"HOME", "CFFIXED_USER_HOME", "DEVELOPER_DIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ"}
-    if rust:
-        allowed.update(
-            {
-                "PATH",
-                "RUSTUP_HOME",
-                "HTTPS_PROXY",
-                "HTTP_PROXY",
-                "NO_PROXY",
-                "SYSTEMROOT",
-                "WINDIR",
-                "PATHEXT",
-                "COMSPEC",
-            }
-        )
+def _environment(work, *, windows_architecture=None):
+    allowed = {
+        "CFFIXED_USER_HOME",
+        "COMSPEC",
+        "DEVELOPER_DIR",
+        "HOME",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "NO_PROXY",
+        "PATH",
+        "PATHEXT",
+        "RUSTUP_HOME",
+        "SYSTEMROOT",
+        "TZ",
+        "WINDIR",
+    }
     if windows_architecture:
         allowed.update(
             {
@@ -96,15 +87,14 @@ def _environment(work, *, rust=False, windows_architecture=None):
         env[key] = str(path)
     if os.name == "nt" or windows_architecture:
         env.update(TEMP=env["TMPDIR"], TMP=env["TMPDIR"])
-    if rust:
-        config = work / "gitconfig"
-        config.write_text("", encoding="utf-8")
-        env.update(
-            GIT_CONFIG_GLOBAL=str(config),
-            GIT_CONFIG_NOSYSTEM="1",
-            GIT_TERMINAL_PROMPT="0",
-            GIT_ALLOW_PROTOCOL="file",
-            GIT_NO_REPLACE_OBJECTS="1",
-            GIT_NO_LAZY_FETCH="1",
-        )
+    config = work / "gitconfig"
+    config.write_text("", encoding="utf-8")
+    env.update(
+        GIT_CONFIG_GLOBAL=str(config),
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ALLOW_PROTOCOL="file",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+    )
     return env

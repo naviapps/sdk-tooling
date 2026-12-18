@@ -1,4 +1,4 @@
-"""Select and report independently installed Rust and C clients for one SDK revision."""
+"""Run and report an independent Rust client for one SDK revision."""
 
 import argparse
 import hashlib
@@ -11,7 +11,7 @@ from pathlib import Path
 from .. import vm_environment, windows
 from ..cargo import git_package_identity
 from ..workspaces import temporary_workspace
-from . import c_framework, rust_git
+from . import rust_git
 from .workspace import _source_revision
 
 
@@ -22,7 +22,7 @@ def add_arguments(parser):
         type=Path,
         help="Complete local Git repository or self-contained bundle; defaults to this SDK",
     )
-    parser.add_argument("--language", choices=("rust", "c"), action="append")
+    parser.add_argument("--language", choices=("rust",), help="Defaults to Rust")
     parser.add_argument(
         "--windows-architecture",
         choices=tuple(windows.MSVC_TARGETS),
@@ -51,12 +51,6 @@ def check_installed(
     root,
     git_url,
     rust_packages,
-    framework=None,
-    header=None,
-    c_arguments=None,
-    c_fixture=c_framework._C_FIXTURE,
-    c_receipt=c_framework._C_RECEIPT,
-    c_tools=None,
     argv=None,
     args=None,
     rust_git_dependencies=None,
@@ -64,10 +58,7 @@ def check_installed(
     rust_registry_dependencies=None,
     rust_inherited_notice=None,
 ):
-    """Run the SDK's own Rust/C API assertions using only independently delivered inputs.
-
-    Pass the active value from installed_c_tools to share helpers across C checks.
-    """
+    """Run the SDK's own Rust API assertions using independently delivered inputs."""
     if args is None:
         parser = argparse.ArgumentParser(description=__doc__)
         add_arguments(parser)
@@ -76,24 +67,12 @@ def check_installed(
         raise ValueError("Supply either parsed consumer arguments or argv")
     root = Path(root).resolve(strict=True)
     revision, tree = _source_revision(root, args.revision)
-    default_languages = ("rust", "c") if framework and not args.windows_architecture else ("rust",)
-    selected = tuple(dict.fromkeys(args.language or default_languages))
-    if "c" in selected:
-        if framework is None or header is None:
-            raise ValueError("This SDK check does not declare an installed C framework and header")
-        framework = c_framework._relative(framework)
-        if framework.parts[0] != "Artifacts" or framework.suffix != ".framework":
-            raise ValueError("Select a framework under Artifacts")
-        if c_framework._relative(header).name != header:
-            raise ValueError(
-                "Select a public header filename under the framework Headers directory"
-            )
     packages = tuple(rust_packages)
     dependencies = rust_git._extra_dependencies(rust_git_dependencies, git_url, packages)
     registry_dependencies = rust_git._registry_dependencies(rust_registry_dependencies)
     rust_options = {"dependencies": dependencies} if dependencies else {}
     if args.windows_architecture:
-        if sys.platform != "win32" or "rust" not in selected:
+        if sys.platform != "win32":
             raise ValueError("A Windows architecture requires native Windows Rust acceptance")
         rust_options["windows_architecture"] = args.windows_architecture
     if registry_dependencies:
@@ -105,16 +84,14 @@ def check_installed(
             raise ValueError("The inherited Git notice must select a declared Rust Git dependency")
         rust_options["inherited_notice"] = rust_inherited_notice
     if args.git_dependency_source or args.git_dependencies_from_lock:
-        if not dependencies or "rust" not in selected:
-            raise ValueError("Select the installed Rust consumer and declare its SDK Git sources")
+        if not dependencies:
+            raise ValueError("Declare the installed Rust consumer's SDK Git sources")
         if args.git_dependency_source:
             rust_options["dependency_sources"] = rust_git._local_dependency_sources(
                 args.git_dependency_source, rust_git._dependency_pins(dependencies)
             )
         elif vm_environment.source_manifest() is None:
             rust_options["git_dependencies_from_lock"] = True
-    if "c" in selected and sys.platform != "darwin":
-        raise ValueError("The installed C framework consumer requires owned macOS acceptance")
     destination = args.evidence
     lock_path = None
     metadata_paths = {}
@@ -123,17 +100,14 @@ def check_installed(
         destination = destination.parent.resolve() / destination.name
         if destination.is_relative_to(root):
             raise ValueError("Retained consumer evidence must remain outside the SDK checkout")
-        paths = [destination]
-        if "rust" in selected:
-            lock_path = destination.with_suffix(".Cargo.lock")
-            metadata_paths = {
-                mode: destination.with_suffix(
-                    f".{mode}.cargo-metadata.json" if mode else ".cargo-metadata.json"
-                )
-                for mode in (rust_modes or (None,))
-            }
-            paths.extend((lock_path, *metadata_paths.values()))
-        for path in paths:
+        lock_path = destination.with_suffix(".Cargo.lock")
+        metadata_paths = {
+            mode: destination.with_suffix(
+                f".{mode}.cargo-metadata.json" if mode else ".cargo-metadata.json"
+            )
+            for mode in (rust_modes or (None,))
+        }
+        for path in (destination, lock_path, *metadata_paths.values()):
             if os.path.lexists(path):
                 raise ValueError(f"Consumer evidence output already exists: {path.name}")
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -222,40 +196,25 @@ def check_installed(
                 work = directory.resolve()
                 if work.is_relative_to(root):
                     raise ValueError("External clients must be outside the SDK workspace")
-                for language in selected:
-                    task = work / language
-                    task.mkdir()
-                    if language == "rust":
-                        output = rust_git._run_rust(
-                            root,
-                            task,
-                            git_url,
-                            packages,
-                            revision,
-                            tree,
-                            args.git_source or root,
-                            resolved,
-                            **rust_options,
-                        )
-                        if rust_modes:
-                            output = "".join(output.values())
-                        rust = evidence["rust"]
-                        rust["runtimeOutput"] = output
-                        if args.windows_architecture:
-                            rust["execution"] = (
-                                "native" if rust["host"] == rust["target"] else "emulated"
-                            )
-                    else:
-                        evidence["c"] = c_framework._run_c(
-                            root,
-                            task,
-                            framework,
-                            header,
-                            c_arguments,
-                            c_fixture=c_fixture,
-                            c_receipt=c_receipt,
-                            c_tools=c_tools,
-                        )
+                task = work / "rust"
+                task.mkdir()
+                output = rust_git._run_rust(
+                    root,
+                    task,
+                    git_url,
+                    packages,
+                    revision,
+                    tree,
+                    args.git_source or root,
+                    resolved,
+                    **rust_options,
+                )
+                if rust_modes:
+                    output = "".join(output.values())
+                rust = evidence["rust"]
+                rust["runtimeOutput"] = output
+                if args.windows_architecture:
+                    rust["execution"] = "native" if rust["host"] == rust["target"] else "emulated"
             _source_revision(root, revision)
             evidence["state"] = "passed"
         except Exception as error:
@@ -263,6 +222,5 @@ def check_installed(
             raise
         finally:
             save()
-    for language in selected:
-        print(evidence[language]["runtimeOutput"], end="")
+    print(evidence["rust"]["runtimeOutput"], end="")
     print("Exact SDK Git revision/tree: " + revision + " / " + tree)

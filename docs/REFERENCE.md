@@ -887,19 +887,18 @@ Native x64 delivery clears the inherited Cargo runner for the x64 MSVC target
 before applying SDK-specific build options, so a launcher runner is not used
 for the hosted or local Windows checks.
 
-### Installed Rust and C consumers
+### Installed Rust consumers
 
-`rust-c-consumers` runs independent Git Rust and copied-framework C fixtures from
-the SDK's `[checks.rust_c]` declaration. SDKs select their canonical repository, public Rust
-packages, framework and header. The Rust fixture owns `fixtures/consumers/rust/src/`.
+`rust-c-consumers` runs an independent Git Rust fixture from the SDK's
+`[checks.rust_c]` declaration. SDKs select their canonical repository and public
+Rust packages. The Rust fixture owns `fixtures/consumers/rust/src/`.
 Tooling creates the independent Cargo workspace and appends its dependency table.
 Fixtures with custom features, binary targets, or package metadata can supply an
 optional `Cargo.toml.in` in the same directory. It declares the fixture package
 and its workspace, features and targets. Remove dependency tables and revision
 tokens from existing templates when adopting this version of SDK Tooling.
-The C fixture owns `fixtures/consumers/c/main.c`. Both receive an absolute empty
-directory for runtime data unless the C caller supplies fixture-specific arguments.
-Their code owns the public API assertions.
+The Rust fixture owns the public API assertions and receives an absolute empty
+directory for runtime data.
 
 The producer must be a clean committed SDK tree, including no untracked files.
 `--revision` defaults to that HEAD; an explicit revision must equal HEAD.
@@ -907,8 +906,10 @@ The producer must be a clean committed SDK tree, including no untracked files.
 With mise-managed tools, start producer verification from the SDK root. Use the
 SDK's `mise run check-distribution` task or run the pinned `rust-c-consumers`
 command in the mise environment. This keeps the selected Rust tools on `PATH`
-when the check enters the external Cargo client's directory. Installing or
-using the SDK does not require this check or mise.
+when the check enters the external Cargo client's directory. Existing
+`--language rust` arguments are optional. Historical copied-framework C
+distribution checks use the tooling pinned by the SDK revision. Installing
+or using the SDK does not require this check or mise.
 
 #### Git and registry Rust packages
 
@@ -972,8 +973,7 @@ metadata must record the selected version from crates.io. This uses the same
 fresh client cache, initial fetch and locked offline execution as the other Rust
 fixtures.
 
-Omit the C framework and header for a Rust-only check. Use
-`[checks.rust_c.rust_modes.<name>]` to declare each fixture feature selection.
+Use `[checks.rust_c.rust_modes.<name>]` to declare each fixture feature selection.
 Set `features` to the enabled fixture features (empty by default) and `packages`
 to the exact subset of `rust_packages` expected in the normal dependency graph.
 Declare additional `required_packages` or `excluded_packages` by name and
@@ -990,7 +990,7 @@ output separately for each mode.
 
 On a native Windows worker, pass `--windows-architecture arm64` or
 `--windows-architecture x64` to the SDK's installed consumer command to run the
-same external Cargo fixture. This selects only the Rust consumer by default.
+same external Cargo fixture.
 Prepare native Python, the SDK-pinned native Rust compiler, and Visual Studio
 C++ tools with the Windows SDK. On Windows ARM64, `--windows-architecture x64`
 uses ARM64-hosted MSVC and the pinned x64 Rust standard library. Cargo resolves
@@ -1000,28 +1000,14 @@ unique matching Cargo build artifact. It checks the executable's path and PE
 machine before the launcher runs it. The report records the Rust host and target
 triples and adds the execution mode after the fixture passes.
 
-#### Copied macOS C framework
-
-Prepare the SDK's declared XCFramework before running the macOS C gate. The gate
-verifies the selected product's generated receipt and declarations, then checks
-the copied framework's bytes, Mach-O slices, signature and ABI. It compiles at
-the minimum macOS version recorded in the framework and receipt. The Rust
-inspector resolves the Clang dependency trace, requires the copied header and
-rejects unavailable dependencies or paths within the producer checkout. The
-installed payload must stay intact through compilation and execution.
-SDKs can select a tracked C source with `c_fixture` and the selected product's
-generated JSON receipt under `Artifacts` with `c_receipt`. These paths are
-relative to the SDK.
-The defaults are `fixtures/consumers/c/main.c` and `Artifacts/native-build.json`.
-
 #### Retained evidence
 
 Choose a fresh `--evidence` path outside the SDK. The report and selected Rust
 sidecars refuse existing files or links. Once opened, the report records failures.
 Rust sidecars are written after verifying the lock file and dependency identities.
 Each resolved Rust feature mode records whether its graph checks and runtime
-execution completed, even if a later mode fails. C-only runs do not write Rust
-sidecars. Temporary SDK and client state is removed.
+execution completed, even if a later mode fails. Temporary SDK and client state
+is removed.
 
 A receipt or cached test success does not establish execution on another platform.
 These gates do not test remote publication, feed reachability or private Git authentication.

@@ -1,7 +1,6 @@
 """Verify repository-owned inputs are passed to the shared SDK checks."""
 
 import argparse
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,8 +26,7 @@ class SDKChecksTests(unittest.TestCase):
         options = self.parser.parse_args(arguments)
         options.handler(options, root=self.root)
 
-    def test_installed_consumer_resolves_cargo_pins_and_supplies_owned_c_options(self):
-        self.write("Artifacts/CExample.framework/Headers/example.h", "/* SDK header */")
+    def test_installed_consumer_resolves_rust_cargo_pins(self):
         self.write(
             "Cargo.toml",
             """
@@ -59,19 +57,14 @@ class SDKChecksTests(unittest.TestCase):
             rust_git_dependencies = ["support-crate"]
             rust_registry_dependencies = {tokio = ["rt"]}
             rust_inherited_notice = {package = "support-crate", directory = "ThirdParty/Example"}
-
-            [checks.rust_c.c]
-            framework = "Artifacts/CExample.framework"
-            header = "example.h"
-            options = {path = "{owned}/document.preset", maximumByteCount = 4096}
             """,
         )
         with patch("sdk_tooling.consumers.rust_c.check_installed") as check_installed:
-            self.check("rust-c-consumers", "--language", "c", "--revision", "a" * 40)
+            self.check("rust-c-consumers", "--language", "rust", "--revision", "a" * 40)
         check_installed.assert_called_once()
         options = check_installed.call_args.kwargs
         self.assertEqual(options["root"], self.root)
-        self.assertEqual(options["args"].language, ["c"])
+        self.assertEqual(options["args"].language, "rust")
         self.assertEqual(options["args"].revision, "a" * 40)
         self.assertEqual(options["git_url"], "https://github.com/sdk-team/example-sdk.git")
         self.assertEqual(list(options["rust_packages"]), ["example-sdk"])
@@ -89,17 +82,11 @@ class SDKChecksTests(unittest.TestCase):
             {"tokio": {"version": "=1.49.0", "features": ["rt"]}},
         )
         self.assertEqual(options["rust_inherited_notice"], ("support-crate", "ThirdParty/Example"))
-        self.assertEqual(options["framework"], "Artifacts/CExample.framework")
-        self.assertEqual(options["header"], "example.h")
-        client, owned = self.root / "client", self.root / "owned"
-        client.mkdir()
-        owned.mkdir()
-        (options_file,) = options["c_arguments"](client, owned)
-        self.assertEqual(options_file, client / "file-options.json")
-        self.assertEqual(
-            json.loads(options_file.read_text(encoding="utf-8")),
-            {"path": f"{owned}/document.preset", "maximumByteCount": 4096},
-        )
+
+    def test_installed_consumer_rejects_historical_c_configuration(self):
+        self.write("sdk-tooling.toml", "[checks.rust_c.c]\n")
+        with self.assertRaisesRegex(ValueError, "requires the SDK revision's original tooling pin"):
+            self.check("rust-c-consumers")
 
     def test_installed_consumer_reads_mode_selection_and_policy(self):
         manifest = self.write(

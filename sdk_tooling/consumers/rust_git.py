@@ -425,7 +425,7 @@ def _run_rust(
     require_dependency_head = dependency_sources is None
     if require_dependency_head and git_dependencies_from_lock:
         dependency_sources = locked_git_checkouts(root, dependencies, target=target or "host-tuple")
-    env = _environment(work, rust=True, windows_architecture=windows_architecture)
+    env = _environment(work, windows_architecture=windows_architecture)
     windows_host = None
     rustc = "rustc"
     if windows_architecture:
