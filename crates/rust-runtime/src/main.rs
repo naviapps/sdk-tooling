@@ -1,15 +1,23 @@
-use sdk_rust_runtime::{LIBRARY_NOTICE, Result, read_compiler, read_retained_in};
+use sdk_rust_runtime::{LIBRARY_NOTICE, Result, read_compiler, read_retained_in, retain_notices};
 use serde_json::json;
-use std::{env, io, path::Path, process::ExitCode};
+use std::{env, ffi::OsStr, io, path::Path, process::ExitCode};
 
-fn capture() -> Result<()> {
+fn run() -> Result<()> {
     let arguments = env::args_os().skip(1).collect::<Vec<_>>();
-    let [directory, rustc] = arguments.as_slice() else {
-        return Err("Usage: sdk-rust-runtime <relative-notice-directory> <rustc>".into());
-    };
     let root = env::current_dir()?;
-    let mut retained = read_retained_in(&root, Path::new(directory))?;
-    let compiler = read_compiler(&root, &retained, rustc)?;
+    match arguments.as_slice() {
+        [command, directory, source] if command == "retain" => {
+            let source = (source != "--verify").then(|| Path::new(source));
+            retain_notices(&root, Path::new(directory), source)
+        }
+        [directory, rustc] => capture(&root, Path::new(directory), rustc),
+        _ => Err("Usage: sdk-rust-runtime <relative-notice-directory> <rustc> | retain <relative-notice-directory> <verified-source|--verify>".into()),
+    }
+}
+
+fn capture(root: &Path, directory: &Path, rustc: &OsStr) -> Result<()> {
+    let mut retained = read_retained_in(root, directory)?;
+    let compiler = read_compiler(root, &retained, rustc)?;
     retained
         .files
         .insert(LIBRARY_NOTICE.into(), compiler.library_notice);
@@ -35,7 +43,7 @@ fn capture() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match capture() {
+    match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

@@ -607,6 +607,10 @@ sdk-tooling retain-rust-notices --source /absolute/path/to/verified-rust-source
 
 Use `--product ID` when the manifest declares multiple products. The command
 uses that product's notice directory and preserves previously retained bytes.
+Run it with the SDK's pinned Rust toolchain on `PATH`. It builds the locked
+Rust helper and publishes `provenance.json` after the original files. If
+interrupted before that step, rerun it with the same verified source to adopt
+any original files already written.
 For a Rust compiler distribution archive, verify the archive checksum first.
 Place its `version`, `git-commit-hash`, `COPYRIGHT`, `LICENSE-APACHE`,
 `LICENSE-MIT` and `COPYRIGHT-library.html` in the selected source directory.

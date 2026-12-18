@@ -78,14 +78,16 @@ def _xcframework(args, *, root):
 
 
 def _retain_rust_notices(args, *, root):
-    from .cargo import retain_runtime_notices
+    from . import cargo_tools
+    from .cargo import _notice_environment
     from .native_plan import product_options, select_product
 
     root, products = product_options(root)
     product = select_product(products, args.product)
-    retain_runtime_notices(
-        root, {}, source=args.source, notice_directory=product.get("notice_directory", "ThirdParty")
-    )
+    arguments = ["retain", product.get("notice_directory", "ThirdParty"), args.source.absolute()]
+    return cargo_tools.run(
+        root, "rust-runtime", arguments, env=_notice_environment(os.environ, offline=False)
+    ).returncode
 
 
 def _prepare_macos_source(args, *, root):

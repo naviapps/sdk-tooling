@@ -9,16 +9,14 @@ Native builds read the library notice from the pinned compiler component.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
-import tempfile
 import tomllib
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from . import registry_notices, runtime_notices
+from . import registry_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .git_sources import pinned_checkout_root, verify_checkout
@@ -84,31 +82,6 @@ def notice_root(root, relative="ThirdParty"):
         if current.is_symlink():
             raise RuntimeError("Notice directory must not contain a symlink")
     return current
-
-
-def _file_paths(root, *, exclude=()):
-    """Enumerate a source or notice tree without following directory links."""
-    if root.is_symlink() or not root.is_dir():
-        raise RuntimeError("Source or notice directory must not be a link")
-    for directory, names, files in os.walk(root, followlinks=False):
-        base = Path(directory)
-        for name in list(names):
-            if (base / name).is_symlink():
-                raise RuntimeError("Source or notice directory contains a link")
-            if name in exclude:
-                names.remove(name)
-        for name in files:
-            if name not in exclude:
-                yield base / name
-
-
-def _files(root, *, exclude=()):
-    return dict(
-        sorted(
-            (path.relative_to(root).as_posix(), _read(path))
-            for path in _file_paths(root, exclude=exclude)
-        )
-    )
 
 
 def _hashes(files):
@@ -467,107 +440,3 @@ class CargoDependencies:
             elif (source := package.get("source")) and source.startswith("git+"):
                 _source(source)
                 yield package_identity(package)
-
-
-def _runtime_destination(root, notice_directory):
-    destination = notice_root(root, notice_directory) / "Rust"
-    if destination.is_symlink():
-        raise RuntimeError("Rust runtime notice directory must not be a symlink")
-    return destination
-
-
-def _runtime_input(reader, *arguments, **options):
-    try:
-        return reader(*arguments, **options)
-    except ValueError as error:
-        raise RuntimeError(str(error)) from None
-
-
-def retain_runtime_notices(root: Path, env: dict, source=None, *, notice_directory="ThirdParty"):
-    """Retain three originals and the provenance for all four runtime notices.
-
-    Pass a verified upstream source as a Path or via SDK_TOOLING_RUST_NOTICE_SOURCE.
-    Release trees require version (or src/version), git-commit-hash and all four
-    static notices. A prepared source manifest records version, public Rust
-    repository/revision and per-file bytes/sha256 (optional relative path).
-
-    With no source, validate the retained inputs. A supplied source must match
-    the retained record for all four files. The compiler supplies the library
-    notice during native packaging.
-    """
-    root = Path(root).resolve()
-    pinned = _runtime_input(runtime_notices.rust_pin, root)
-    destination = _runtime_destination(root, notice_directory)
-    manifest_path = destination / "provenance.json"
-    supplied = source if source is not None else env.get("SDK_TOOLING_RUST_NOTICE_SOURCE")
-    retained = None
-    if manifest_path.exists() or manifest_path.is_symlink():
-        previous, originals = _runtime_input(runtime_notices.read_retained, destination, pinned)
-        retained = {
-            "version": pinned,
-            "files": previous["files"],
-            "provenance": {
-                "kind": "retained-manifest",
-                "manifestSHA256": _hash(originals["provenance.json"]),
-            },
-        }
-        if supplied is None:
-            return retained
-    if supplied is None:
-        raise RuntimeError("Supply a verified public Rust notice source for initial retention")
-    manifest, files = _runtime_input(runtime_notices.source_manifest, supplied, pinned)
-    if retained is not None:
-        if manifest["files"] != retained["files"]:
-            raise RuntimeError(
-                "Explicit Rust source differs from already retained notice hashes; no upgrade performed"
-            )
-        return retained
-
-    # Legacy SDKs may have original notices but no manifest. Adopt only equal
-    # bytes, preserve unrelated/manual files and never replace the Rust tree.
-    if destination.exists():
-        _files(destination)
-    for name, data in files.items():
-        path = destination / name
-        if (path.exists() or path.is_symlink()) and _read(path) != data:
-            raise RuntimeError(
-                "Existing Rust notice differs from selected pinned source; preserving originals"
-            )
-    third_party = destination.parent
-    third_party.mkdir(parents=True, exist_ok=True)
-    created_directory = not destination.exists()
-    destination.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".rust-notices-", dir=third_party) as temporary:
-        stage, published = Path(temporary), []
-        payload = {
-            **{name: files[name] for name in runtime_notices.ORIGINALS},
-            "provenance.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
-        }
-        try:
-            for name, data in payload.items():
-                staged, target = stage / name, destination / name
-                staged.write_bytes(data)
-                if target.exists() and name != "provenance.json":
-                    if _read(target) != data:
-                        raise RuntimeError("Rust notices changed during retention")
-                    continue
-                published.append((staged, target))
-                os.link(staged, target)  # Exclusive atomic creation, no overwrites.
-        except BaseException:
-            for staged, target in reversed(published):
-                try:
-                    linked = os.path.samestat(target.lstat(), staged.stat())
-                except FileNotFoundError:
-                    continue
-                if not linked:
-                    continue
-                # A signal may arrive after link succeeds. Provenance is linked
-                # last and commits the complete set, even if the call did not return.
-                if target == manifest_path:
-                    break
-                target.unlink()
-            if created_directory and not any(destination.iterdir()):
-                destination.rmdir()
-            raise
-    _runtime_input(runtime_notices.read_retained, destination, pinned)
-    return manifest

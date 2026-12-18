@@ -1,5 +1,6 @@
 """Offline fixtures: no Cargo builds, real Git commands or network access."""
 
+import argparse
 import copy
 import hashlib
 import io
@@ -18,11 +19,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sdk_tooling import cargo as cargo_module
-from sdk_tooling import registry_notices, registry_sources, runtime_notices
+from sdk_tooling import registry_notices, registry_sources
 from sdk_tooling.cargo import (
     REGISTRY_NOTICE_INDEX,
     CargoDependencies,
-    retain_runtime_notices,
 )
 from sdk_tooling.ffi import FfiProduct
 from sdk_tooling.rust_tools import select_build_rustc
@@ -1041,339 +1041,31 @@ class CargoTests(unittest.TestCase):
         )
 
 
-class RuntimeRetentionTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.base = Path(self.temporary.name).resolve()
-        self.root = self.base / "sdk"
-        self.root.mkdir()
-        (self.root / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.99.1"\n')
-        self.destination = self.root / "ThirdParty/Rust"
-        self.env = {"PATH": "/not-a-real-tool-path"}
-        self.revision = "a" * 40
-        self.files = {
-            name: ("Public Rust 1.99.1 notice: " + name).encode()
-            for name in ("LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT", "COPYRIGHT-library.html")
-        }
-        self.source = self.base / "public-rust-source"
-        self.source.mkdir()
-        (self.source / "version").write_text("1.99.1\n")
-        (self.source / "git-commit-hash").write_text(self.revision + "\n")
-        for name, data in self.files.items():
-            (self.source / name).write_bytes(data)
-        self.commands = patch.object(
-            subprocess,
-            "check_output",
-            side_effect=AssertionError("Unexpected native command"),
-        )
-        self.command = self.commands.start()
-        self.addCleanup(self.commands.stop)
+class RuntimeRetentionCommandTests(unittest.TestCase):
+    def test_cli_routes_the_selected_notice_directory_and_explicit_source_to_rust(self):
+        from sdk_tooling.__main__ import _retain_rust_notices
 
-    def retain(self, source=None):
-        return retain_runtime_notices(
-            self.root, self.env, self.source if source is None else source
-        )
-
-    def test_scoped_runtime_retention_and_verification_preserve_other_owners(self):
-        self.retain()
-        original = self.tree()
-        relative = "ThirdParty/HostCore"
-        retain_runtime_notices(self.root, self.env, self.source, notice_directory=relative)
-        manifest = self.root / relative / "Rust/provenance.json"
-        _, originals = runtime_notices.read_retained(manifest.parent, "1.99.1")
-        self.assertEqual(
-            originals,
-            {name: self.files[name] for name in runtime_notices.ORIGINALS}
-            | {"provenance.json": manifest.read_bytes()},
-        )
-        self.assertEqual(self.tree(), original)
-        (self.root / relative / "Rust/LICENSE-MIT").write_bytes(b"changed")
-        with self.assertRaisesRegex(RuntimeError, "differs"):
-            retain_runtime_notices(self.root, self.env, notice_directory=relative)
-
-    def test_cli_retains_rust_notices_for_the_selected_product(self):
-        (self.root / "sdk-tooling.toml").write_text(
-            '[[native.artifacts]]\nid = "external"\nsymbol_prefix = "external_"\n'
-            'notice_directory = "legal/External"\n'
-            '[[native.artifacts]]\nid = "other"\nsymbol_prefix = "other_"\n'
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                str(Path(__file__).resolve().parents[1] / "ci/run_sdk_tooling.py"),
-                "retain-rust-notices",
-                "--source",
-                str(self.source),
-                "--product",
-                "external",
-            ],
-            cwd=self.root,
-            check=True,
-        )
-        retained = self.root / "legal/External/Rust"
-        result = json.loads((retained / "provenance.json").read_bytes())
-        self.assertEqual(result["version"], "1.99.1")
-        self.assertEqual(
-            sorted(path.name for path in retained.iterdir()),
-            ["COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT", "provenance.json"],
-        )
-        self.assertFalse(self.destination.exists())
-
-    def tree(self):
-        return {
-            p.relative_to(self.destination).as_posix(): p.read_bytes()
-            for p in self.destination.rglob("*")
-            if p.is_file()
-        }
-
-    def source_manifest(self):
-        manifest = {
-            "version": "1.99.1",
-            "provenance": {
-                "repository": "https://github.com/rust-lang/rust",
-                "revision": self.revision,
-                "sourceArchiveURL": "https://static.rust-lang.org/dist/rustc-1.99.1-fixture.tar.xz",
-                "sourceArchiveSHA256": "b" * 64,
-            },
-            "files": {
-                name: {"bytes": len(data), "sha256": sha(data)} for name, data in self.files.items()
-            },
-        }
-        (self.source / "provenance.json").write_text(json.dumps(manifest))
-        return manifest
-
-    def test_explicit_public_tree_retains_three_originals_and_pins_four_exact_files(self):
-        result = self.retain()
-        self.assertEqual(result["version"], "1.99.1")
-        self.assertEqual(result["provenance"]["kind"], "public-release-tree")
-        self.assertEqual(result["provenance"]["revision"], self.revision)
-        self.assertEqual(result["provenance"]["sourceFiles"], {name: name for name in self.files})
-        self.assertEqual(json.loads((self.destination / "provenance.json").read_text()), result)
-        for name in ("COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT"):
-            self.assertEqual((self.destination / name).read_bytes(), self.files[name])
-        html = "COPYRIGHT-library.html"
-        self.assertFalse((self.destination / html).exists())
-        self.assertEqual(result["files"][html]["sha256"], sha(self.files[html]))
-        self.assertNotIn(str(self.base), json.dumps(result))
-        self.command.assert_not_called()
-
-    def test_environment_source_and_explicit_argument_precedence(self):
-        self.env["SDK_TOOLING_RUST_NOTICE_SOURCE"] = str(self.source)
-        result = retain_runtime_notices(self.root, self.env)
-        self.assertEqual(result["files"]["COPYRIGHT"]["sha256"], sha(self.files["COPYRIGHT"]))
-        self.env["SDK_TOOLING_RUST_NOTICE_SOURCE"] = str(self.base / "missing-source")
-        self.assertEqual(self.retain()["provenance"]["kind"], "retained-manifest")
-        self.command.assert_not_called()
-
-    def test_public_source_manifest_validates_version_hashes_revision_and_archive_identity(self):
-        manifest = self.source_manifest()
-        expected = manifest["files"].copy()
-        relative = "notices/LICENSE-MIT"
-        (self.source / "notices").mkdir()
-        (self.source / "LICENSE-MIT").rename(self.source / relative)
-        manifest["files"]["LICENSE-MIT"] = expected["LICENSE-MIT"] | {"path": relative}
-        manifest["provenance"]["repository"] = "rust-lang/rust"
-        (self.source / "provenance.json").write_text(json.dumps(manifest))
-
-        result = self.retain()
-        self.assertEqual(result["provenance"]["kind"], "public-source-manifest")
-        self.assertEqual(result["provenance"]["repository"], runtime_notices.RUST_REPOSITORY)
-        self.assertEqual(result["provenance"]["sourceArchiveSHA256"], "b" * 64)
-        self.assertEqual(
-            result["provenance"]["sourceManifestSHA256"],
-            sha((self.source / "provenance.json").read_bytes()),
-        )
-        self.assertEqual(result["files"], expected)
-
-    def test_source_manifest_corrupt_file_fails_without_sdk_writes(self):
-        self.source_manifest()
-        (self.source / "LICENSE-MIT").write_text("changed")
-        with self.assertRaisesRegex(RuntimeError, "differs from its explicit provenance"):
-            self.retain()
-        self.assertFalse((self.root / "ThirdParty").exists())
-
-    def test_source_manifest_cannot_claim_another_sdk_as_its_public_origin(self):
-        manifest = self.source_manifest()
-        manifest["provenance"]["repository"] = "naviapps/configuration-storage"
-        (self.source / "provenance.json").write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(RuntimeError, "lacks public Rust"):
-            self.retain()
-        self.assertFalse(self.destination.exists())
-
-    def test_version_mismatch_has_no_source_or_compiler_fallback(self):
-        (self.source / "version").write_text("1.99.0\n")
-        with self.assertRaisesRegex(RuntimeError, "version differs from the SDK pin"):
-            self.retain()
-        self.assertFalse(self.destination.exists())
-        self.command.assert_not_called()
-
-    def test_incomplete_static_source_does_not_generate_or_substitute_missing_notice(self):
-        (self.source / "COPYRIGHT-library.html").unlink()
-        with self.assertRaisesRegex(RuntimeError, "source is incomplete"):
-            self.retain()
-        self.assertFalse(self.destination.exists())
-        self.command.assert_not_called()
-
-    def test_valid_retained_notices_need_no_rust_source_docs_or_working_compiler(self):
-        manifest = self.retain()
-        before = self.tree()
-        result = retain_runtime_notices(self.root, {"RUSTC": "/missing/rustc"})
-        self.assertEqual(result["provenance"]["kind"], "retained-manifest")
-        self.assertEqual(result["version"], manifest["version"])
-        self.assertEqual(result["files"], manifest["files"])
-        self.assertEqual(before, self.tree())
-        self.command.assert_not_called()
-
-    def test_retained_runtime_provenance_preserves_original_bytes_and_requires_public_origin(self):
-        manifest = self.retain()
-        path = self.destination / "provenance.json"
-        raw = json.dumps(manifest, indent=4).encode() + b"\r\n"
-        path.write_bytes(raw)
-
-        retained, originals = runtime_notices.read_retained(self.destination, "1.99.1")
-        self.assertEqual(retained, manifest)
-        self.assertEqual(originals["provenance.json"], raw)
-
-        manifest.pop("provenance")
-        manifest["compiler"] = f"release: 1.99.1\ncommit-hash: {self.revision}\n"
-        path.write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(ValueError, "requires the full Rust release commit"):
-            runtime_notices.read_retained(self.destination, "1.99.1")
-        self.command.assert_not_called()
-
-    def test_retention_rejects_repeated_provenance_fields(self):
-        self.retain()
-        path = self.destination / "provenance.json"
-        raw = path.read_bytes()
-        path.write_bytes(raw.replace(b'"version": ', b'"version": "1.99.2", "version": ', 1))
-        with self.assertRaisesRegex(RuntimeError, "Duplicate Rust notice manifest field"):
-            retain_runtime_notices(self.root, self.env)
-        self.command.assert_not_called()
-
-    def test_explicit_mismatching_source_cannot_silently_upgrade_existing_copy(self):
-        self.retain()
-        before = self.tree()
-        (self.source / "version").write_text("1.99.0\n")
-        with self.assertRaisesRegex(RuntimeError, "version differs"):
-            self.retain()
-        self.assertEqual(before, self.tree())
-
-    def test_same_version_different_source_notice_hashes_preserve_existing_copy(self):
-        self.retain()
-        before = self.tree()
-        (self.source / "COPYRIGHT-library.html").write_text(
-            "different source bytes, same release stamp"
-        )
-        with self.assertRaisesRegex(RuntimeError, "no upgrade performed"):
-            self.retain()
-        self.assertEqual(before, self.tree())
-
-    def test_retained_corruption_is_not_silently_repaired_from_available_source(self):
-        self.retain()
-        (self.destination / "LICENSE-MIT").write_text("changed retained original")
-        with self.assertRaisesRegex(RuntimeError, "differs from retained provenance"):
-            self.retain()
-        self.assertEqual(
-            (self.destination / "LICENSE-MIT").read_text(), "changed retained original"
-        )
-
-    def test_sibling_sdk_copy_is_rejected_even_with_valid_retention_provenance(self):
-        self.retain()
-        other = self.base / "another-sdk"
-        other.mkdir()
-        (other / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.99.1"\n')
-        with self.assertRaisesRegex(RuntimeError, "not an upstream source"):
-            retain_runtime_notices(other, self.env, source=self.destination)
-        self.assertFalse((other / "ThirdParty").exists())
-
-    def test_existing_unmanifested_equal_files_are_adopted_without_replacing_manual_material(self):
-        self.destination.mkdir(parents=True)
-        (self.destination / "LICENSE-MIT").write_bytes(self.files["LICENSE-MIT"])
-        (self.destination / "README-original.txt").write_text("manual explanation")
-        self.retain()
-        self.assertEqual(
-            (self.destination / "README-original.txt").read_text(), "manual explanation"
-        )
-        self.assertEqual((self.destination / "LICENSE-MIT").read_bytes(), self.files["LICENSE-MIT"])
-
-    def test_existing_unmanifested_different_file_is_preserved(self):
-        self.destination.mkdir(parents=True)
-        (self.destination / "COPYRIGHT").write_text("manual original")
-        with self.assertRaisesRegex(RuntimeError, "preserving originals"):
-            self.retain()
-        self.assertEqual((self.destination / "COPYRIGHT").read_text(), "manual original")
-        self.assertFalse((self.destination / "provenance.json").exists())
-
-    def test_initial_retention_requires_a_verified_public_source(self):
-        with self.assertRaisesRegex(RuntimeError, "Supply a verified public Rust notice source"):
-            retain_runtime_notices(self.root, self.env)
-        self.assertFalse((self.root / "ThirdParty").exists())
-        self.command.assert_not_called()
-
-    def test_manifest_relative_source_file_cannot_escape_its_public_tree(self):
-        manifest = self.source_manifest()
-        outside = self.base / "outside"
-        outside.mkdir()
-        (outside / "LICENSE-MIT").write_bytes(self.files["LICENSE-MIT"])
-        symlink_or_skip(self, self.source / "redirect", outside, target_is_directory=True)
-        manifest["files"]["LICENSE-MIT"]["path"] = "redirect/LICENSE-MIT"
-        (self.source / "provenance.json").write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(RuntimeError, "escapes its selected tree"):
-            self.retain()
-        self.assertFalse(self.destination.exists())
-
-    def test_interrupt_after_runtime_notice_link_rolls_back_its_file(self):
-        self.destination.mkdir(parents=True)
-        (self.destination / "README-original.txt").write_text("manual original")
-        before = self.tree()
-        link = os.link
-
-        def interrupt(source, target):
-            link(source, target)
-            raise KeyboardInterrupt()
-
-        with patch("sdk_tooling.cargo.os.link", side_effect=interrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                self.retain()
-        self.assertEqual(before, self.tree())
-        self.retain()
-        self.assertTrue((self.destination / "provenance.json").is_file())
-
-    def test_interrupt_after_runtime_provenance_link_keeps_complete_tree(self):
-        link = os.link
-
-        def interrupt(source, target):
-            link(source, target)
-            if Path(target).name == "provenance.json":
-                raise KeyboardInterrupt()
-
-        with patch("sdk_tooling.cargo.os.link", side_effect=interrupt):
-            with self.assertRaises(KeyboardInterrupt):
-                self.retain()
-        committed = self.tree()
-        self.assertIn("provenance.json", committed)
-        self.retain()
-        self.assertEqual(committed, self.tree())
-
-    def test_failed_manifest_publication_rolls_back_only_new_files(self):
-        self.destination.mkdir(parents=True)
-        (self.destination / "LICENSE-MIT").write_bytes(self.files["LICENSE-MIT"])
-        (self.destination / "README-original.txt").write_text("manual original")
-        before = self.tree()
-        link = os.link
-
-        def fail_manifest(source, target):
-            if Path(target).name == "provenance.json":
-                raise OSError("injected publish failure")
-            return link(source, target)
-
-        with patch("sdk_tooling.cargo.os.link", side_effect=fail_manifest):
-            with self.assertRaises(OSError):
-                self.retain()
-        self.assertEqual(before, self.tree())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "sdk-tooling.toml").write_text(
+                '[[native.artifacts]]\nid = "external"\nsymbol_prefix = "external_"\n'
+                'notice_directory = "legal/External"\n'
+                '[[native.artifacts]]\nid = "other"\nsymbol_prefix = "other_"\n'
+            )
+            source = Path("public-rust-source")
+            args = argparse.Namespace(product="external", source=source)
+            with (
+                patch.dict(os.environ, {"SDK_TOOLING_RUST_NOTICE_SOURCE": "ignored"}),
+                patch(
+                    "sdk_tooling.cargo_tools.run", return_value=subprocess.CompletedProcess([], 7)
+                ) as run,
+            ):
+                self.assertEqual(_retain_rust_notices(args, root=root), 7)
+            self.assertEqual(
+                run.call_args.args,
+                (root, "rust-runtime", ["retain", "legal/External", source.absolute()]),
+            )
+            self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_AUTO_INSTALL"], "0")
 
 
 if __name__ == "__main__":

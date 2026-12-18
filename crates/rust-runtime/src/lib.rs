@@ -16,6 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod retention;
+mod retention_source;
+pub use retention::retain_notices;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub const LIBRARY_NOTICE: &str = "COPYRIGHT-library.html";
@@ -196,9 +200,8 @@ fn stable_pin(root: &Path) -> Result<String> {
     Ok(version)
 }
 
-fn read_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+fn ordinary_file_options() -> OpenOptions {
     let mut options = OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -210,7 +213,11 @@ fn read_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = options.open(path)?;
+    options
+}
+
+fn read_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
+    let file = ordinary_file_options().read(true).open(path)?;
     let metadata = file.metadata()?;
     #[cfg(windows)]
     {
