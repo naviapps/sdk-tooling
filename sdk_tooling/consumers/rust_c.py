@@ -12,7 +12,7 @@ from .. import vm_environment, windows
 from ..cargo import git_package_identity
 from ..workspaces import temporary_workspace
 from . import rust_git
-from .workspace import _source_revision
+from .workspace import _clean_revision, _source_revision
 
 
 def add_arguments(parser):
@@ -215,7 +215,7 @@ def check_installed(
                 rust["runtimeOutput"] = output
                 if args.windows_architecture:
                     rust["execution"] = "native" if rust["host"] == rust["target"] else "emulated"
-            _source_revision(root, revision)
+            _clean_revision(root, revision)
             evidence["state"] = "passed"
         except Exception as error:
             evidence.update(state="failed", failure=str(error))

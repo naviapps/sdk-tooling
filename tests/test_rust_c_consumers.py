@@ -1090,6 +1090,39 @@ class InstalledConsumersTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "clean committed SDK"):
             self.cli(root, ["--language", "rust"])
 
+    def test_rust_consumer_rechecks_producer_with_one_tree_lookup(self):
+        for change, diagnostic in (
+            (None, None),
+            ("dirty", "clean committed SDK"),
+            ("moved", "source HEAD"),
+        ):
+            with self.subTest(change=change):
+                root = self.repository(f"producer-{change}")
+                report = self.work / f"consumer-{change}.json"
+
+                def run_rust(root, work, git_url, packages, revision, tree, delivery, resolved):
+                    resolved(tree, git_package_identity(git_url, revision), b"", {"packages": []})
+                    if change:
+                        (root / "untracked").touch()
+                    if change == "moved":
+                        self.commit(root)
+                    return "fixture passed\n"
+
+                with (
+                    patch.object(rust_git, "_run_rust", run_rust),
+                    patch.object(workspace, "_git", wraps=workspace._git) as git,
+                ):
+                    arguments = ["--evidence", str(report)]
+                    if diagnostic:
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            self.cli(root, arguments)
+                    else:
+                        self.cli(root, arguments)
+                tree_queries = [call for call in git.call_args_list if call.args[1] == "rev-parse"]
+                self.assertEqual(len(tree_queries), 1)
+                evidence = json.loads(report.read_bytes())
+                self.assertEqual(evidence["state"], "failed" if diagnostic else "passed")
+
     def test_producer_requires_a_commit_before_delivery(self):
         root = self.directory("unborn")
         workspace._git(root, "init", "--quiet", "--initial-branch", "main")

@@ -25,7 +25,7 @@ def _git(root, *arguments, env=None):
     ).stdout.strip()
 
 
-def _source_revision(root, requested):
+def _clean_revision(root, requested):
     revision, dirty = checkout_status(root, isolated=True)
     if revision is None:
         raise ValueError("The producer source must be a clean committed SDK tree")
@@ -35,6 +35,11 @@ def _source_revision(root, requested):
         raise ValueError("The producer source HEAD must equal the requested SDK revision")
     if dirty:
         raise ValueError("The producer source must be a clean committed SDK tree")
+    return revision
+
+
+def _source_revision(root, requested):
+    revision = _clean_revision(root, requested)
     return revision, _git(root, "rev-parse", "--verify", revision + "^{tree}")
 
 
