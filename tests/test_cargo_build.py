@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -14,6 +15,7 @@ from sdk_tooling.cargo_build import (
     compile_units,
     verify_units,
 )
+from sdk_tooling.cargo_tools import build_executable
 from sdk_tooling.ffi import cargo_build_receipt
 from tests.cargo_build_fixtures import FIXTURE_PACKAGE, FIXTURE_UNIT, fixture_dependencies
 
@@ -36,6 +38,99 @@ def cargo_process(**options):
             CalledProcessError=subprocess.CalledProcessError,
         ),
     )
+
+
+class CargoHelperBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.cargo = self.root / "pinned tools" / "cargo"
+        self.target_dir = self.root / "build products"
+        self.env = dict(PATH=str(self.cargo.parent))
+        self.enterContext(
+            patch("sdk_tooling.cargo_tools.shutil.which", return_value=str(self.cargo))
+        )
+
+    def build(self):
+        return build_executable(
+            self.root,
+            "tool-crate",
+            "helper",
+            env=self.env,
+            target=TARGET,
+            target_dir=self.target_dir,
+        )
+
+    def test_helper_build_keeps_one_absolute_existing_executable(self):
+        executable = self.root / "helper.exe"
+        executable.touch()
+        artifact = {
+            "reason": "compiler-artifact",
+            "target": {"name": "helper"},
+            "executable": str(executable),
+        }
+        other = artifact | {"target": {"name": "other"}}
+        no_executable = artifact | {"executable": None}
+        output = cargo_output([other, no_executable, artifact])
+        with cargo_process(return_value=SimpleNamespace(stdout=output)) as cargo:
+            self.assertEqual(self.build(), executable)
+        command = cargo.run.call_args.args[0]
+        self.assertEqual(
+            command[:8],
+            [
+                self.cargo,
+                "build",
+                "--quiet",
+                "--locked",
+                "--target",
+                TARGET,
+                "--target-dir",
+                self.target_dir,
+            ],
+        )
+        self.assertEqual(command[-3:], ["--bin", "helper", "--message-format=json"])
+
+        for artifacts in (
+            [other, no_executable],
+            [artifact, artifact],
+            [artifact | {"executable": executable.name}],
+            [artifact | {"executable": str(self.root / "missing.exe")}],
+        ):
+            with (
+                self.subTest(artifacts=artifacts),
+                cargo_process(return_value=SimpleNamespace(stdout=cargo_output(artifacts))),
+                self.assertRaisesRegex(ValueError, "one SDK Tooling executable for helper"),
+            ):
+                self.build()
+
+    def test_helper_build_failure_keeps_compiler_and_cargo_diagnostics(self):
+        source = self.root / "source with spaces" / "main.rs"
+        rendered = f"error: invalid helper source\n --> {source}:4:3\n"
+        message = json.dumps({"reason": "compiler-message", "message": {"rendered": rendered}})
+        plain = "error: could not compile helper"
+        cargo_script = (
+            f"import sys\nprint({message!r})\nprint({plain!r}, file=sys.stderr)\nsys.exit(101)\n"
+        )
+        run = subprocess.run
+        compiler_stderr = StringIO()
+        with tempfile.TemporaryFile() as cargo_stderr:
+
+            def run_fixture(command, **options):
+                if not options.get("capture_output") and options.get("stderr") is None:
+                    options["stderr"] = cargo_stderr
+                options["env"] = None
+                return run([sys.executable, "-B", "-c", cargo_script, *command], **options)
+
+            with (
+                patch.object(subprocess, "run", side_effect=run_fixture),
+                redirect_stderr(compiler_stderr),
+                self.assertRaises(subprocess.CalledProcessError) as error,
+            ):
+                self.build()
+            cargo_stderr.seek(0)
+            self.assertEqual(cargo_stderr.read().decode().splitlines(), [plain])
+        self.assertEqual(compiler_stderr.getvalue(), rendered)
+        self.assertEqual(error.exception.returncode, 101)
+        self.assertIn(self.target_dir, error.exception.cmd)
 
 
 class CargoBuildTests(unittest.TestCase):

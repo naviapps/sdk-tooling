@@ -1,12 +1,12 @@
 """Run locked Rust development commands from the checkout or packaged sources."""
 
-import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
 from .artifacts import file_sha256, files
+from .cargo_build import compiler_artifacts
 
 
 def source_root(*, package=None):
@@ -119,23 +119,12 @@ def run(root, crate, arguments, *, env=None, target="host-tuple", target_dir=Non
 def build_executable(root, crate, binary, *, env, target="host-tuple", target_dir=None):
     """Build a locked host tool once and return its executable for direct requests."""
     command = _command(root, crate, "build", env=env, target=target, target_dir=target_dir)
-    result = subprocess.run(
-        [*command, "--bin", binary, "--message-format=json"],
-        cwd=root,
-        env=env,
-        capture_output=True,
-    )
-    if result.returncode:
-        raise RuntimeError(f"Could not build the SDK Tooling helper {binary}")
-    paths = []
-    for line in result.stdout.splitlines():
-        message = json.loads(line)
-        if (
-            message.get("reason") == "compiler-artifact"
-            and message["target"]["name"] == binary
-            and message["executable"]
-        ):
-            paths.append(Path(message["executable"]))
+    command.extend(("--bin", binary, "--message-format=json"))
+    paths = [
+        Path(message["executable"])
+        for message in compiler_artifacts(command, root=root, env=env)
+        if message["target"]["name"] == binary and message["executable"]
+    ]
     if len(paths) != 1 or not paths[0].is_absolute() or not paths[0].is_file():
         raise ValueError(f"Cargo did not produce one SDK Tooling executable for {binary}")
     return paths[0]
