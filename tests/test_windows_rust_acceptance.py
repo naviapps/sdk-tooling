@@ -797,8 +797,8 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
 
         def corrupt_staged_pe(native, operation, **arguments):
             result = request(native, operation, **arguments)
-            if operation == "fixtures":
-                Path(result["paths"][0]).write_bytes(X64_PE[:-2] + struct.pack("<H", 0xAA64))
+            if operation == "capture-fixtures":
+                Path(result[0]).write_bytes(X64_PE[:-2] + struct.pack("<H", 0xAA64))
             return result
 
         with (

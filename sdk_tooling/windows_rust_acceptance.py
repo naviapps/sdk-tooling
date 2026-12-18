@@ -6,6 +6,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from subprocess import run as run_inspector
 from tempfile import mkdtemp
@@ -171,29 +172,46 @@ class _NativeAcceptance:
             raise ValueError(message.removeprefix(prefix))
         return result.stdout
 
+    @contextmanager
+    def session(self):
+        with subprocess.Popen(
+            [self._executable, "windows-rust"],
+            cwd=self._root,
+            env=self._env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as process:
+            self._process = process
+            try:
+                yield
+            except BaseException:
+                if process.poll() is None:
+                    process.kill()
+                with suppress(BrokenPipeError):
+                    process.stdin.close()
+                raise
+            process.stdin.close()
+            if process.wait():
+                raise RuntimeError("Windows Rust source or artifact inspection failed")
+
     def request(self, operation, **request):
-        return json.loads(
-            self.invoke(
-                "windows-rust",
-                root=self._root,
-                env=self._env,
-                input_bytes=json.dumps({"operation": operation, **request}, default=str).encode(),
-            )
+        self._process.stdin.write(
+            (json.dumps({"operation": operation, **request}, default=str) + "\n").encode()
         )
-
-
-def _desktop_report(acceptance, native, controller, target, evidence):
-    env = acceptance.env.copy()
-    vm_environment.set_value(env, vm_environment.Variable.ARTIFACTS_DIR, evidence.parent)
-    acceptance.run(controller, target, evidence, cwd=controller.parent, env=env)
-    return native.request("desktop-report", evidence=evidence)
+        self._process.stdin.flush()
+        if not (line := self._process.stdout.readline()):
+            raise RuntimeError("Windows Rust source or artifact inspection failed")
+        response = json.loads(line)
+        if "error" in response:
+            raise ValueError(response["error"])
+        return response["result"]
 
 
 def _check_fixtures(acceptance, native, source, workspace, plan, *, verify_source):
     fixtures = plan["fixtures"]
     kind = fixtures["kind"]
     if kind == "probes" and not fixtures["run"]:
-        return None, {"desktopProbes": []}
+        return None
 
     build = workspace / "target"
     build_env = None
@@ -202,58 +220,31 @@ def _check_fixtures(acceptance, native, source, workspace, plan, *, verify_sourc
         build_env = acceptance.env | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
     acceptance.build(*plan["build"], target_dir=build, cwd=source, env=build_env)
 
-    single = kind == "single"
-    if single:
-        names = [fixtures["executable"]]
-    elif kind == "pair":
-        names = [fixtures["controller"], fixtures["target"]]
-    else:
-        names = [probe["executable"] for probe in fixtures["run"]]
-    inventory = native.request(
-        "fixtures",
-        directory=build / TARGET,
-        names=names,
-        stage=workspace / "consumer" if plan["stage"] else None,
-    )
-    executable_paths = tuple(map(Path, inventory["paths"]))
-    hashes = inventory["hashes"]
-
-    def verify_fixtures():
-        native.request(
-            "verify-fixtures",
-            directory=inventory["directory"],
-            names=[path.name for path in executable_paths],
-            expected=hashes,
-        )
-
-    executables_key = "fixtureExecutables" if single else "desktopExecutables"
-    fields = {executables_key: hashes}
+    executable_paths = tuple(map(Path, native.request("capture-fixtures", workspace=workspace)))
     report = kind == "pair" and fixtures["desktop_report"]
     if report and not fixtures["execute"]:
-        verify_fixtures()
-        return None, fields | {"desktopFixture": None}
+        return None
 
     verify_source()
-    verify_fixtures()
     if kind == "probes":
         for executable, probe in zip(executable_paths, fixtures["run"], strict=True):
+            native.request("verify-fixtures")
             acceptance.run(executable, *probe["arguments"])
-            verify_fixtures()
-        return None, fields | {"desktopProbes": [path.stem for path in executable_paths]}
+        return None
 
-    output = None
+    native.request("verify-fixtures")
     if report:
         output = acceptance.output(f"{plan['name']}-")
-        fields["desktopFixture"] = _desktop_report(
-            acceptance, native, *executable_paths, output / "desktop"
-        )
-    else:
-        acceptance.run(*executable_paths, cwd=executable_paths[0].parent if single else None)
-    packaged_desktop = fixtures.get("packaged_desktop")
-    if packaged_desktop is not None:
-        fields["packagedDesktop"] = packaged_desktop
-    if packaged_desktop:
-        verify_fixtures()
+        evidence = output / "desktop"
+        env = acceptance.env.copy()
+        vm_environment.set_value(env, vm_environment.Variable.ARTIFACTS_DIR, output)
+        acceptance.run(*executable_paths, evidence, cwd=executable_paths[0].parent, env=env)
+        native.request("desktop-report", evidence=evidence)
+        return output
+
+    acceptance.run(*executable_paths, cwd=executable_paths[0].parent if kind == "single" else None)
+    if fixtures.get("packaged_desktop"):
+        native.request("verify-fixtures")
         work = workspace / "msix"
         work.mkdir()
         subprocess.run(
@@ -263,8 +254,7 @@ def _check_fixtures(acceptance, native, source, workspace, plan, *, verify_sourc
             check=True,
             timeout=180,
         )
-    verify_fixtures()
-    return output, fields
+    return None
 
 
 def accept_manifest(
@@ -286,9 +276,11 @@ def accept_manifest(
     with temporary_workspace(None, prefix="sdk-x64-") as workspace:
         workspace = workspace.resolve()
         native = _NativeAcceptance(root, environment, workspace)
-        plan = native.request("plan", root=root, options=options)
-        receipt, host = _accept_plan(root, environment, workspace, native, plan)
-    print(f"Windows x64 Rust acceptance passed for {plan['name']} on {host}.")
+        with native.session():
+            plan = native.request("plan", root=root, options=options)
+            receipt, acceptance, fields = _accept_plan(root, environment, workspace, native, plan)
+        acceptance.write_receipt(receipt, fields)
+    print(f"Windows x64 Rust acceptance passed for {plan['name']} on {acceptance.host}.")
     print(f"Accepted Windows evidence: {receipt}")
     return receipt
 
@@ -296,7 +288,6 @@ def accept_manifest(
 def _accept_plan(root, environment, workspace, native, plan):
     source_changed = "Windows Rust sources or tools changed during acceptance"
     detached = plan["detached_source"]
-    packages = plan["input_packages"]
     acceptance = RustAcceptance(
         root,
         environment,
@@ -311,30 +302,22 @@ def _accept_plan(root, environment, workspace, native, plan):
         if detached:
             verify_checkout_revision(root, acceptance.commit)
 
-    fields = {}
-    if plan["acceptance"] is not None:
-        fields["acceptance"] = plan["acceptance"]
-
     source = root
     if detached:
         source = workspace / "source"
         detached_checkout(root, acceptance.commit, source)
-        native.request("verify-manifest", root=source, normalized_sha256=plan["normalized_sha256"])
-    inputs = None
-    if packages:
-        inputs = native.request("inputs", root=source, packages=packages)
-        fields["rustInputs"] = inputs
 
-    def verify_source():
+    def verify_checkouts():
         verify_original()
         if detached:
             verify_checkout_revision(source, acceptance.commit)
-        if packages and native.request("inputs", root=source, packages=packages) != inputs:
-            raise ValueError(source_changed)
 
-    pins = {}
-    if plan["git_dependencies"]:
-        pins = native.request("git-pins", root=source, packages=plan["git_dependencies"])
+    def verify_source():
+        verify_checkouts()
+        native.request("verify-inputs")
+
+    fields = {}
+    pins = native.request("capture-source", root=source)
     acceptance.fetch(cwd=source)
     if pins:
         locked_git_checkouts(
@@ -365,20 +348,18 @@ def _accept_plan(root, environment, workspace, native, plan):
         consumer_files = artifacts.hashes(artifacts.files(consumer_directory), consumer_directory)
     if plan["rust_consumer"]:
         fields["rustConsumer"] = consumer_files
-    output, fixture_fields = _check_fixtures(
+    output = _check_fixtures(
         acceptance, native, source, workspace, plan, verify_source=verify_source
     )
-    fields.update(fixture_fields)
-    verify_source()
+    verify_checkouts()
+    fields.update(native.request("finish"))
     name = plan["name"]
     output = output or acceptance.output(f"{name}-")
     for relative, digest in (consumer_files or {}).items():
         artifacts.stage_file(
             consumer_directory / relative, output / relative, expected_sha256=digest
         )
-    receipt = output / f"{name}.json"
-    acceptance.write_receipt(receipt, fields)
-    return receipt, acceptance.host
+    return output / f"{name}.json", acceptance, fields
 
 
 def accept_command(args, *, root):

@@ -202,18 +202,29 @@ class _MacOSInspector:
         abi_macro,
         expected_sha256,
         expected_header_sha256,
+        signed_framework=None,
+        expected_abi=None,
     ):
         if not self._matches(expected_sha256, expected_header_sha256):
             raise ValueError("Mach-O inspector source differs from the build receipt")
-        result = self._run(
-            "--inspect-c-header",
+        arguments = [
             Path(library).absolute(),
             minimum_macos,
             install_name,
             symbol_prefix,
             abi_macro,
-            input_bytes=header,
-        )
+        ]
+        if signed_framework is None:
+            mode = "--inspect-c-header"
+        else:
+            mode = "--inspect-signed-framework"
+            arguments.extend(
+                (
+                    Path(signed_framework).absolute(),
+                    "" if expected_abi is None else str(expected_abi),
+                )
+            )
+        result = self._run(mode, *arguments, input_bytes=header)
         if result.returncode == 2 and result.stderr and not result.stdout:
             raise ValueError(os.fsdecode(result.stderr).strip())
         if result.returncode or result.stderr:

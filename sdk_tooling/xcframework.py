@@ -369,10 +369,9 @@ class XcframeworkBuilder(FfiProduct):
                 header=b"\n".join(path.read_bytes() for path in self.headers),
                 symbol_prefix=self.symbol_prefix,
                 abi_macro=self._abi_getter.upper(),
+                signed_framework=framework,
+                expected_abi=expected_abi,
             )
-        if expected_abi is not None and version != expected_abi:
-            raise ValueError("Native ABI receipt differs from the public headers")
-        macos_framework.verify_signature(framework, env=env)
         self.probe_abi(library, env, expected_sha256=digest, abi_version=version)
         return version
 

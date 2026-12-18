@@ -1,5 +1,4 @@
 use super::*;
-use serde_json::json;
 
 const DECLARATION: &str = r#"
 [checks.windows_rust]
@@ -167,24 +166,25 @@ fn rejects_mixed_invalid_and_untyped_declarations() {
 fn binds_the_manifest_bytes_and_accepts_detached_windows_line_endings() {
     let checkout = tempfile::tempdir().unwrap();
     let root = checkout.path().canonicalize().unwrap();
-    let manifest = format!("{DECLARATION}executable = 'release/app.exe'\n");
+    let manifest = format!("{DECLARATION}executable = 'release/app.exe'\ndetached_source = true\n");
     fs::write(root.join(MANIFEST), &manifest).unwrap();
-    let first = admit_windows_rust(
-        &serde_json::to_vec(&json!({ "operation": "plan", "root": root, "options": {} })).unwrap(),
-    )
-    .unwrap();
+    let mut acceptance = Acceptance::default();
+    let first = acceptance
+        .request(Request::Plan {
+            root: root.clone(),
+            options: Options::default(),
+        })
+        .unwrap();
     assert_eq!(first["manifest_sha256"], sha256_hex(manifest.as_bytes()));
-    let verify = serde_json::to_vec(&json!({
-        "operation": "verify-manifest",
-        "root": root,
-        "normalized_sha256": first["normalized_sha256"],
-    }))
-    .unwrap();
+    let captured_source = || Request::CaptureSource { root: root.clone() };
     fs::write(root.join(MANIFEST), manifest.replace('\n', "\r\n")).unwrap();
-    admit_windows_rust(&verify).unwrap();
+    acceptance.request(captured_source()).unwrap();
     fs::write(root.join(MANIFEST), format!("{manifest}\n# changed")).unwrap();
     assert_eq!(
-        admit_windows_rust(&verify).unwrap_err().to_string(),
+        acceptance
+            .request(captured_source())
+            .unwrap_err()
+            .to_string(),
         SOURCE_CHANGED
     );
 }

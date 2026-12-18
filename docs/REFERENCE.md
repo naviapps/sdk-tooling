@@ -376,12 +376,12 @@ The context compiles the inspector once. Its `inspect_c_header` method takes the
 library path, `minimum_macos`, `install_name`, `header` bytes, `symbol_prefix`,
 `abi_macro` and the source digests `expected_sha256` and `expected_header_sha256`.
 It verifies that both slices export exactly the C declarations and returns the
-ABI version. SDK builds use `production_sources` on the same inspector
-before assembly. It reads both compiler rules, resolves repository-local
-sources, excludes the target directory and requires the declared FFI source in
-the result. The same inspector verifies local build-script roots against the
-metadata and output paths and inventories their files and directories for the
-producer receipt.
+ABI version. The SDK producer passes `signed_framework` to check the packaged
+signature in the same request and `expected_abi` to validate a receipt's ABI.
+Before assembly, the producer uses `native_inputs` on the same inspector to
+read both compiler rules, resolve repository-local sources and require the
+declared FFI source. It excludes target output, verifies local build-script
+roots and inventories their files and directories for the producer receipt.
 Use `verify_signature` from the `macos-framework` role to check the packaged
 framework's signature.
 Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
@@ -765,9 +765,10 @@ capture on an owned Windows worker. The `[checks.windows_rust]` declaration in
 `sdk-tooling.toml` gives the receipt `name`, Cargo `check` and `build` argument
 arrays, and executable paths relative to Cargo's x64 target directory. The
 gate builds SDK Tooling's locked Rust helper once, using the host Rust target.
-The helper validates the declaration, captures source and fixture hashes, and
-checks x64 PE machines. The gate fetches the SDK's locked graph, runs offline
-Clippy and tests, and builds the selected fixtures in a fresh target directory.
+One helper process validates the declaration, retains the source and fixture
+hashes, checks the x64 PE machines and returns the verified receipt fields. The
+gate fetches the SDK's locked graph, runs offline Clippy and tests, and builds
+the selected fixtures in a fresh target directory.
 
 The gate stages a single executable in a directory of its own and runs it
 without arguments. Set `static_crt = true` to add the static CRT flag to the

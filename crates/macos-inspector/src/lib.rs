@@ -7,7 +7,7 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{Command, ExitCode},
 };
 
 #[path = "../../c_header.rs"]
@@ -525,7 +525,7 @@ fn inspect_c_header(
     install: &OsStr,
     prefix: &OsStr,
     abi_macro: &OsStr,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let prefix = c_header::identifier(prefix).ok_or("A C identifier prefix is required")?;
     let text = io::read_to_string(io::stdin())
         .map_err(|error| format!("Cannot read C header: {error}"))?;
@@ -541,17 +541,53 @@ fn inspect_c_header(
         .collect();
     let exports = names.iter().map(|name| name.as_bytes()).collect();
     inspect_library_file(library, minimum, install, &exports)?;
-    write!(io::stdout(), "{version}").map_err(|error| error.to_string())
+    Ok(version)
+}
+
+fn verify_framework_signature(framework: &OsStr) -> Result<(), String> {
+    let result = Command::new("codesign")
+        .args(["--verify", "--strict"])
+        .arg(framework)
+        .output()
+        .map_err(|error| format!("Cannot verify the native framework signature: {error}"))?;
+    if !result.status.success() {
+        return Err(format!(
+            "Native framework signature verification failed ({}): {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
-    match arguments {
+    let version = match arguments {
         [mode, library, minimum, install, prefix, abi_macro] if mode == "--inspect-c-header" => {
             inspect_c_header(library, minimum_macos(minimum)?, install, prefix, abi_macro)
         }
+        [mode, library, minimum, install, prefix, abi_macro, framework, expected_abi]
+            if mode == "--inspect-signed-framework" =>
+        {
+            let root = fs::canonicalize(framework).map_err(|error| error.to_string())?;
+            let binary = fs::canonicalize(library).map_err(|error| error.to_string())?;
+            if !root.is_dir() || !binary.starts_with(&root) || !binary.is_file() {
+                return Err("Native framework library escapes its bundle".into());
+            }
+            let version =
+                inspect_c_header(binary.as_os_str(), minimum_macos(minimum)?, install, prefix, abi_macro)?;
+            if !expected_abi.is_empty()
+                && expected_abi.to_str().and_then(|value| value.parse().ok()) != Some(version)
+            {
+                return Err("Native ABI receipt differs from the public headers".into());
+            }
+            verify_framework_signature(root.as_os_str())?;
+            Ok(version)
+        }
         [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO".into()),
-        _ => Err("Expected --inspect-c-header, --production-sources, --build-script-inputs, --native-inputs or --verify-clang-dependencies".into()),
-    }
+        [mode, ..] if mode == "--inspect-signed-framework" => Err("Usage: sdk-macos-inspector --inspect-signed-framework LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO FRAMEWORK EXPECTED_ABI".into()),
+        _ => Err("Expected --inspect-c-header, --inspect-signed-framework, --production-sources, --build-script-inputs, --native-inputs or --verify-clang-dependencies".into()),
+    }?;
+    write!(io::stdout(), "{version}").map_err(|error| error.to_string())
 }
 
 fn rust_dependencies(text: &str) -> Result<Vec<String>, &'static str> {

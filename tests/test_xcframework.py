@@ -160,7 +160,13 @@ class NativeInputsTests(unittest.TestCase):
 
     def framework_inspection(self):
         inspector = Mock()
-        inspector.inspect_c_header.return_value = 1
+
+        def inspect_library(*args, expected_abi=None, **kwargs):
+            if expected_abi is not None and expected_abi != 1:
+                raise ValueError("Native ABI receipt differs from the public headers")
+            return 1
+
+        inspector.inspect_c_header.side_effect = inspect_library
         source_inspector = self.enterContext(xcframework.framework_inspector())
         inspector.build_script_inputs.side_effect = source_inspector.build_script_inputs
         inspector.native_inputs.side_effect = source_inspector.native_inputs
@@ -254,7 +260,6 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.c_headers.prepare_generated") as generate,
             patch.object(xcframework, "cargo_build_receipt", wraps=ffi.cargo_build_receipt),
             patch.object(xcframework, "framework_inspector", return_value=nullcontext(inspect)),
-            patch.object(macos_framework, "verify_signature"),
             patch.object(
                 XcframeworkBuilder,
                 "probe_abi",
@@ -302,24 +307,24 @@ class NativeInputsTests(unittest.TestCase):
         self.accept([])
         report = self.root / "receipts.json"
         command = ["xcframework", str(self.root), "--ensure", "--product", "fixture"]
+        inspect = self.framework_inspection()
+        accepted = inspect.inspect_c_header.side_effect
+        inspect.inspect_c_header.side_effect = ValueError("bad artifact")
         with (
             patch.dict(os.environ, SDK_TOOLING_XCFRAMEWORK_RECEIPTS=str(report)),
             patch("sdk_tooling.c_headers.prepare_generated"),
             patch.object(
                 xcframework,
                 "framework_inspector",
-                return_value=nullcontext(self.framework_inspection()),
+                return_value=nullcontext(inspect),
             ),
-            patch.object(
-                macos_framework, "verify_signature", side_effect=ValueError("bad artifact")
-            ) as signature,
             patch.object(XcframeworkBuilder, "probe_abi"),
             patch.object(XcframeworkBuilder, "build", side_effect=ValueError("rebuild failed")),
         ):
             with self.assertRaisesRegex(ValueError, "rebuild failed"):
                 main(command)
             self.assertFalse(report.exists())
-            signature.side_effect = None
+            inspect.inspect_c_header.side_effect = accepted
             self.assertEqual(main(command), 0)
             existing = report.read_bytes()
             self.assertEqual(
@@ -432,7 +437,6 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(ffi.FfiProduct, "prepare_dependencies") as prepare,
             patch.object(subprocess, "run", side_effect=source_inspection_only),
             patch.object(xcframework, "framework_inspector") as inspector,
-            patch.object(macos_framework, "verify_signature"),
             patch.object(XcframeworkBuilder, "probe_abi"),
         ):
             (builder or self.builder).verify(inspector=inspect)
@@ -482,7 +486,6 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(
                 xcframework, "framework_inspector", return_value=nullcontext(inspect)
             ) as open_inspector,
-            patch.object(macos_framework, "verify_signature") as signature,
             patch.object(self.builder, "probe_abi") as probe,
         ):
             self.builder.verify(env=env)
@@ -509,8 +512,9 @@ class NativeInputsTests(unittest.TestCase):
             abi_macro="FIXTURE_ABI_VERSION",
             expected_sha256=receipt["toolInputs"][MACHO_INSPECTOR.as_posix()],
             expected_header_sha256=receipt["toolInputs"][C_HEADER_SOURCE.as_posix()],
+            signed_framework=framework,
+            expected_abi=1,
         )
-        signature.assert_called_once_with(framework, env=env)
         probe.assert_called_once_with(
             library,
             env,
@@ -651,12 +655,21 @@ class NativeInputsTests(unittest.TestCase):
                 inspect.inspect_c_header(binary, **policy, **operands),
                 1,
             )
+            signed = {"signed_framework": framework, "expected_abi": 1}
+            self.assertEqual(inspect.inspect_c_header(binary, **policy, **operands, **signed), 1)
+            with self.assertRaisesRegex(ValueError, "ABI receipt differs"):
+                inspect.inspect_c_header(
+                    binary, **policy, **operands, **(signed | {"expected_abi": 2})
+                )
             with self.assertRaisesRegex(ValueError, "Native exports differ"):
                 inspect.inspect_c_header(
                     binary,
                     **policy,
                     **(operands | {"header": operands["header"] + b"void fixture_missing(void);"}),
                 )
+            (framework / "Resources/ThirdPartyNotices.txt").write_bytes(b"changed notice\n")
+            with self.assertRaisesRegex(ValueError, "framework signature verification failed"):
+                inspect.inspect_c_header(binary, **policy, **operands, **signed)
         compile.assert_called_once()
 
     def test_scoped_notices_and_specification_exclude_unrelated_host_material(self):
@@ -1420,7 +1433,6 @@ class NativeInputsTests(unittest.TestCase):
                 ) as compile_slices,
                 patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
                 patch.object(macos_framework, "create_xcframework", side_effect=assemble),
-                patch.object(macos_framework, "verify_signature") as signature,
                 patch.object(xcframework, "framework_inspector", return_value=nullcontext(inspect)),
                 patch.object(self.builder, "probe_abi") as probe,
                 patch.object(
@@ -1436,7 +1448,6 @@ class NativeInputsTests(unittest.TestCase):
                 publish.assert_not_called()
                 self.receipt_tool.verify.assert_called_once()
             else:
-                signature.assert_called_once()
                 probe.assert_called_once()
                 publish.assert_called_once()
                 first, installed = self.receipt_tool.verify.call_args_list

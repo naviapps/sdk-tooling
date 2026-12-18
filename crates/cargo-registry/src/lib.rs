@@ -43,7 +43,7 @@ pub use retained::{
 #[doc(hidden)]
 pub use snapshot::{capture_snapshot, prepare_native, verify_selected_notices};
 #[doc(hidden)]
-pub use windows_acceptance::admit_windows_rust;
+pub use windows_acceptance::run_windows_rust_admission;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

@@ -1,6 +1,5 @@
 use super::relative_path;
 use crate::{Result, hash_file, is_link, sha256_hex, workspace};
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -12,11 +11,22 @@ use std::{
 const X64_MACHINE: u16 = 0x8664;
 const FIXTURES_CHANGED: &str = "Windows Rust fixture executables changed during acceptance";
 
-#[derive(Serialize)]
 pub(super) struct FixtureInventory {
     pub(super) paths: Vec<PathBuf>,
     pub(super) directory: PathBuf,
     pub(super) hashes: BTreeMap<String, String>,
+}
+
+impl FixtureInventory {
+    pub(super) fn verify_unchanged(&self) -> Result<()> {
+        let names = self.hashes.keys().cloned().collect::<Vec<_>>();
+        if fixture_inventory(&self.directory, &names, None)
+            .is_ok_and(|inventory| inventory.hashes == self.hashes)
+        {
+            return Ok(());
+        }
+        Err(FIXTURES_CHANGED.into())
+    }
 }
 
 pub(super) fn rust_inputs(root: &Path, packages: &[String]) -> Result<BTreeMap<String, String>> {
@@ -143,19 +153,6 @@ pub(super) fn fixture_inventory(
     Ok(inventory)
 }
 
-pub(super) fn verify_fixtures(
-    directory: &Path,
-    names: &[String],
-    expected: &BTreeMap<String, String>,
-) -> Result<()> {
-    if fixture_inventory(directory, names, None)
-        .is_ok_and(|inventory| inventory.hashes == *expected)
-    {
-        return Ok(());
-    }
-    Err(FIXTURES_CHANGED.into())
-}
-
 pub(super) fn desktop_report(evidence: &Path) -> Result<Value> {
     let evidence = ordinary_directory(evidence)?;
     let bytes = fs::read(ordinary_file(&evidence, Path::new("result.json"))?)?;
@@ -264,13 +261,10 @@ mod tests {
         assert_eq!(stage.read_dir().unwrap().count(), 2);
         assert_eq!(inventory.hashes["z.exe"], sha256_hex(&controller));
         assert_eq!(fs::read(&inventory.paths[0]).unwrap(), controller);
-        let staged = ["z.exe".into(), "a.exe".into()];
-        verify_fixtures(&stage, &staged, &inventory.hashes).unwrap();
+        inventory.verify_unchanged().unwrap();
         fs::write(stage.join("z.exe"), pe(X64_MACHINE, b"replaced")).unwrap();
         assert_eq!(
-            verify_fixtures(&stage, &staged, &inventory.hashes)
-                .unwrap_err()
-                .to_string(),
+            inventory.verify_unchanged().unwrap_err().to_string(),
             FIXTURES_CHANGED
         );
         fs::write(build.join(&names[0]), pe(0xaa64, b"arm64")).unwrap();

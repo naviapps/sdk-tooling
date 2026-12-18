@@ -4,10 +4,11 @@ use crate::{
     Result, check_relative_path, git_checkout, is_link, sha256_hex, workspace::input_file,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     fs,
+    io::{BufRead, Write},
     path::{Path, PathBuf},
 };
 use toml::Table;
@@ -15,40 +16,19 @@ use toml::Table;
 mod inputs;
 
 const MANIFEST: &str = "sdk-tooling.toml";
+const TARGET: &str = "x86_64-pc-windows-msvc";
 const SOURCE_CHANGED: &str = "Windows Rust sources or tools changed during acceptance";
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
 enum Request {
-    Plan {
-        root: PathBuf,
-        options: Options,
-    },
-    VerifyManifest {
-        root: PathBuf,
-        normalized_sha256: String,
-    },
-    Inputs {
-        root: PathBuf,
-        packages: Vec<String>,
-    },
-    Fixtures {
-        directory: PathBuf,
-        names: Vec<String>,
-        stage: Option<PathBuf>,
-    },
-    VerifyFixtures {
-        directory: PathBuf,
-        names: Vec<String>,
-        expected: BTreeMap<String, String>,
-    },
-    DesktopReport {
-        evidence: PathBuf,
-    },
-    GitPins {
-        root: PathBuf,
-        packages: Vec<String>,
-    },
+    Plan { root: PathBuf, options: Options },
+    CaptureSource { root: PathBuf },
+    VerifyInputs {},
+    CaptureFixtures { workspace: PathBuf },
+    VerifyFixtures {},
+    DesktopReport { evidence: PathBuf },
+    Finish {},
 }
 
 #[derive(Default, Deserialize)]
@@ -97,12 +77,16 @@ struct Plan {
     check: Vec<String>,
     build: Vec<String>,
     fixtures: Fixtures,
+    #[serde(skip)]
     stage: bool,
     static_crt: bool,
     disable_incremental: bool,
     detached_source: bool,
+    #[serde(skip)]
     input_packages: Vec<String>,
+    #[serde(skip)]
     git_dependencies: Vec<String>,
+    #[serde(skip)]
     acceptance: Option<Vec<String>>,
     rust_consumer: bool,
     run_consumer: bool,
@@ -113,6 +97,7 @@ struct AdmittedPlan {
     #[serde(flatten)]
     plan: Plan,
     manifest_sha256: String,
+    #[serde(skip)]
     normalized_sha256: String,
 }
 
@@ -156,53 +141,198 @@ struct Workspace {
     dependencies: BTreeMap<String, toml::Value>,
 }
 
+#[derive(Default)]
+struct Acceptance {
+    admitted: Option<AdmittedPlan>,
+    source: Option<SourceInputs>,
+    fixtures: Option<inputs::FixtureInventory>,
+    desktop_report: Option<Value>,
+}
+
+struct SourceInputs {
+    root: PathBuf,
+    hashes: BTreeMap<String, String>,
+}
+
 #[doc(hidden)]
-pub fn admit_windows_rust(input: &[u8]) -> Result<Value> {
-    match serde_json::from_slice(input)? {
-        Request::Plan { root, options } => {
-            let manifest = read_input(&root, MANIFEST)?;
-            let normalized = normalized_manifest(&manifest)?;
-            Ok(serde_json::to_value(AdmittedPlan {
-                plan: plan(&normalized, options)?,
-                manifest_sha256: sha256_hex(&manifest),
-                normalized_sha256: sha256_hex(normalized.as_bytes()),
-            })?)
-        }
-        Request::VerifyManifest {
-            root,
-            normalized_sha256,
-        } => {
-            let manifest = read_input(&root, MANIFEST)?;
-            if sha256_hex(normalized_manifest(&manifest)?.as_bytes()) != normalized_sha256 {
-                return Err(SOURCE_CHANGED.into());
-            }
-            Ok(Value::Null)
-        }
-        Request::Inputs { root, packages } => Ok(serde_json::to_value(inputs::rust_inputs(
-            &root, &packages,
-        )?)?),
-        Request::Fixtures {
-            directory,
-            names,
-            stage,
-        } => Ok(serde_json::to_value(inputs::fixture_inventory(
-            &directory,
-            &names,
-            stage.as_deref(),
-        )?)?),
-        Request::VerifyFixtures {
-            directory,
-            names,
-            expected,
-        } => {
-            inputs::verify_fixtures(&directory, &names, &expected)?;
-            Ok(Value::Null)
-        }
-        Request::DesktopReport { evidence } => inputs::desktop_report(&evidence),
-        Request::GitPins { root, packages } => {
-            Ok(serde_json::to_value(git_pins(&root, &packages)?)?)
+pub fn run_windows_rust_admission(input: impl BufRead, mut output: impl Write) -> Result<()> {
+    let mut acceptance = Acceptance::default();
+    for line in input.split(b'\n') {
+        let result = serde_json::from_slice(&line?)
+            .map_err(Into::into)
+            .and_then(|request| acceptance.request(request));
+        let failed = result.is_err();
+        let response = match result {
+            Ok(result) => json!({ "result": result }),
+            Err(error) => json!({ "error": error.to_string() }),
+        };
+        serde_json::to_writer(&mut output, &response)?;
+        writeln!(output)?;
+        output.flush()?;
+        if failed {
+            break;
         }
     }
+    Ok(())
+}
+
+impl Acceptance {
+    fn request(&mut self, request: Request) -> Result<Value> {
+        match request {
+            Request::Plan { root, options } => {
+                let manifest = read_input(&root, MANIFEST)?;
+                let normalized = normalized_manifest(&manifest)?;
+                let admitted = AdmittedPlan {
+                    plan: plan(&normalized, options)?,
+                    manifest_sha256: sha256_hex(&manifest),
+                    normalized_sha256: sha256_hex(normalized.as_bytes()),
+                };
+                *self = Self::default();
+                let response = serde_json::to_value(&admitted)?;
+                self.admitted = Some(admitted);
+                Ok(response)
+            }
+            Request::CaptureSource { root } => self.capture_source(root),
+            Request::VerifyInputs {} => {
+                self.verify_inputs(&self.admitted()?.plan)?;
+                Ok(Value::Null)
+            }
+            Request::CaptureFixtures { workspace } => self.capture_fixtures(&workspace),
+            Request::VerifyFixtures {} => {
+                self.fixtures()?.verify_unchanged()?;
+                Ok(Value::Null)
+            }
+            Request::DesktopReport { evidence } => {
+                self.desktop_report = Some(inputs::desktop_report(&evidence)?);
+                Ok(Value::Null)
+            }
+            Request::Finish {} => self.finish(),
+        }
+    }
+
+    fn admitted(&self) -> Result<&AdmittedPlan> {
+        self.admitted
+            .as_ref()
+            .ok_or("Admit the Windows Rust plan first".into())
+    }
+
+    fn capture_source(&mut self, root: PathBuf) -> Result<Value> {
+        let admitted = self.admitted()?;
+        let plan = &admitted.plan;
+        if plan.detached_source {
+            let manifest = read_input(&root, MANIFEST)?;
+            if sha256_hex(normalized_manifest(&manifest)?.as_bytes()) != admitted.normalized_sha256
+            {
+                return Err(SOURCE_CHANGED.into());
+            }
+        }
+        let hashes = source_hashes(&root, plan)?;
+        let pins = git_pins(&root, &plan.git_dependencies)?;
+        self.source = Some(SourceInputs { root, hashes });
+        Ok(serde_json::to_value(pins)?)
+    }
+
+    fn verify_inputs(&self, plan: &Plan) -> Result<&BTreeMap<String, String>> {
+        let source = self
+            .source
+            .as_ref()
+            .ok_or("Capture the Windows Rust source inputs first")?;
+        if source_hashes(&source.root, plan)? != source.hashes {
+            return Err(SOURCE_CHANGED.into());
+        }
+        Ok(&source.hashes)
+    }
+
+    fn capture_fixtures(&mut self, workspace: &Path) -> Result<Value> {
+        let plan = &self.admitted()?.plan;
+        let names = match &plan.fixtures {
+            Fixtures::Single { executable, .. } => vec![executable.clone()],
+            Fixtures::Pair {
+                controller, target, ..
+            } => vec![controller.clone(), target.clone()],
+            Fixtures::Probes { run } => run.iter().map(|probe| probe.executable.clone()).collect(),
+        };
+        let stage = plan.stage.then(|| workspace.join("consumer"));
+        let fixtures = inputs::fixture_inventory(
+            &workspace.join("target").join(TARGET),
+            &names,
+            stage.as_deref(),
+        )?;
+        let paths = serde_json::to_value(&fixtures.paths)?;
+        self.fixtures = Some(fixtures);
+        Ok(paths)
+    }
+
+    fn fixtures(&self) -> Result<&inputs::FixtureInventory> {
+        self.fixtures
+            .as_ref()
+            .ok_or("Capture the Windows Rust fixture executables first".into())
+    }
+
+    fn finish(&self) -> Result<Value> {
+        let plan = &self.admitted()?.plan;
+        let mut fields = Map::new();
+        let source = self.verify_inputs(plan)?;
+        if !source.is_empty() {
+            fields.insert("rustInputs".into(), json!(source));
+        }
+        if let Some(acceptance) = &plan.acceptance {
+            fields.insert("acceptance".into(), json!(acceptance));
+        }
+        if !matches!(&plan.fixtures, Fixtures::Probes { run } if run.is_empty()) {
+            let inventory = self.fixtures()?;
+            inventory.verify_unchanged()?;
+            let key = if matches!(plan.fixtures, Fixtures::Single { .. }) {
+                "fixtureExecutables"
+            } else {
+                "desktopExecutables"
+            };
+            fields.insert(key.into(), json!(inventory.hashes));
+        }
+        match &plan.fixtures {
+            Fixtures::Single {
+                packaged_desktop: Some(selected),
+                ..
+            } => {
+                fields.insert("packagedDesktop".into(), json!(selected));
+            }
+            Fixtures::Pair {
+                desktop_report: true,
+                execute,
+                ..
+            } => {
+                let report = if *execute {
+                    self.desktop_report
+                        .clone()
+                        .ok_or("Expected Windows Rust desktop report")?
+                } else {
+                    Value::Null
+                };
+                fields.insert("desktopFixture".into(), report);
+            }
+            Fixtures::Probes { run } => {
+                let probes = run
+                    .iter()
+                    .map(|probe| {
+                        Path::new(&probe.executable)
+                            .file_stem()
+                            .and_then(|name| name.to_str())
+                            .ok_or("Expected a Windows Rust desktop probe name")
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                fields.insert("desktopProbes".into(), json!(probes));
+            }
+            _ => {}
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+fn source_hashes(root: &Path, plan: &Plan) -> Result<BTreeMap<String, String>> {
+    if plan.input_packages.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    inputs::rust_inputs(root, &plan.input_packages)
 }
 
 fn normalized_manifest(bytes: &[u8]) -> Result<String> {
