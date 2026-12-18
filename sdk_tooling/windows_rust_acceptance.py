@@ -41,10 +41,14 @@ def fixture_executable(directory, name):
 class FixtureInventory:
     """Capture the fixture bytes used for the receipt and verify them after execution."""
 
-    def __init__(self, directory, executables):
+    def __init__(self, directory, executables, *, staged_hashes=None):
         self._directory = directory
         self._executables = tuple(executables)
-        self.hashes = artifacts.hashes(self._executables, self._directory)
+        self.hashes = (
+            artifacts.hashes(self._executables, self._directory)
+            if staged_hashes is None
+            else staged_hashes
+        )
 
     def verify_unchanged(self, error_message):
         if artifacts.hashes(self._executables, self._directory) != self.hashes:
@@ -277,10 +281,16 @@ def _check_fixtures(
     keys = ("executable",) if single else ("controller", "target")
     paths = probes or (settings[key] for key in keys)
     fixtures = tuple(fixture_executable(build / TARGET, path) for path in paths)
+    staged_hashes = None
     if settings.get("detached_source", False) or single:
         candidate = workspace / "consumer"
-        fixtures = tuple(artifacts.stage_native(path, candidate / path.name) for path in fixtures)
-    inventory = FixtureInventory(fixtures[0].parent, fixtures)
+        staged_hashes = {
+            path.name: artifacts.stage_file(path, candidate / path.name) for path in fixtures
+        }
+        fixtures = tuple(fixture_executable(candidate, path.name) for path in fixtures)
+    inventory = FixtureInventory(
+        fixtures[0].parent, fixtures, staged_hashes=None if probes else staged_hashes
+    )
     executables_key = "fixtureExecutables" if single else "desktopExecutables"
     fields = {executables_key: inventory.hashes}
     changed = "Windows Rust fixture executables changed during acceptance"

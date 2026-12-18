@@ -347,6 +347,7 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
             "VM_RUNNER_ARTIFACTS_DIR": str(evidence),
         }
         real_run = subprocess.run
+        fixture_bytes = {name: X64_PE + name.encode() for name in (CONTROLLER, CHILD)}
 
         for failure in (None, "pin mismatch", "changed source"):
             with self.subTest(failure=failure):
@@ -370,9 +371,8 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                             command[command.index("--target-dir") + 1] / TARGET / "debug/examples"
                         )
                         build.mkdir(parents=True)
-                        header = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
-                        for name in (CONTROLLER, CHILD):
-                            (build / name).write_bytes(header)
+                        for name, data in fixture_bytes.items():
+                            (build / name).write_bytes(data)
                         (build / "other.dll").touch()
                         if failure == "changed source":
                             (cwd / "Cargo.toml").write_text("# changed\n", encoding="utf-8")
@@ -402,6 +402,9 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                     patch.object(driver.subprocess, "run", side_effect=run),
                     patch.object(driver.platform, "platform", return_value="Windows-fixture"),
                     patch.object(driver, "locked_git_checkouts", side_effect=verify_pins),
+                    patch.object(
+                        driver.artifacts, "file_sha256", wraps=driver.artifacts.file_sha256
+                    ) as hash_file,
                     patch.dict(
                         os.environ, {"GIT_DIR": "/elsewhere", "Git_Work_Tree": "/elsewhere"}
                     ),
@@ -424,7 +427,21 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                             self.assertEqual(
                                 data["gitSources"], {"sdk": revision, "sdk-windows": revision}
                             )
-                            self.assertEqual(set(data["desktopExecutables"]), {CONTROLLER, CHILD})
+                            self.assertEqual(
+                                data["desktopExecutables"],
+                                {
+                                    name: hashlib.sha256(data).hexdigest()
+                                    for name, data in fixture_bytes.items()
+                                },
+                            )
+                            self.assertCountEqual(
+                                [
+                                    entry.args[0].name
+                                    for entry in hash_file.call_args_list
+                                    if entry.args[0].parent.name == "consumer"
+                                ],
+                                [CONTROLLER, CHILD],
+                            )
                             expected.append("desktop")
                 self.assertEqual(actions, expected)
                 self.assertFalse(tree.parent.exists())
@@ -758,15 +775,22 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                     self.environment.update(
                         GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted"
                     )
-                receipt = driver.accept_manifest(
-                    self.root, self.environment, packaged_desktop=packaged
-                )
+                with patch.object(
+                    driver.artifacts, "file_sha256", wraps=driver.artifacts.file_sha256
+                ) as hash_file:
+                    receipt = driver.accept_manifest(
+                        self.root, self.environment, packaged_desktop=packaged
+                    )
                 self.assertEqual(
                     [command[1] for command in commands[:4]], ["fetch", "clippy", "test", "build"]
                 )
                 (executable,) = commands[4]
                 self.assertFalse(executable.parent.parent.exists())
                 self.assertEqual(commands[5:], [(executable, "--verify-msix")] if packaged else [])
+                self.assertEqual(
+                    hash_file.call_args_list.count(call(executable)),
+                    2 if packaged else 1,
+                )
                 evidence = json.loads(receipt.read_bytes())
                 self.assertEqual(evidence["source"], COMMIT)
                 self.assertEqual(evidence["workspaceFingerprint"], FINGERPRINT)
@@ -777,6 +801,24 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                     evidence["fixtureExecutables"], {SINGLE: hashlib.sha256(X64_PE).hexdigest()}
                 )
                 self.assertIs(evidence["packagedDesktop"], packaged)
+
+    def test_single_fixture_rejects_a_staged_non_x64_pe_before_execution(self):
+        self.declare_single_fixture()
+        commands = self.simulate_single_fixture()
+        stage_file = driver.artifacts.stage_file
+
+        def replace_staged_pe(source, destination, **options):
+            digest = stage_file(source, destination, **options)
+            destination.write_bytes(X64_PE[:-2] + struct.pack("<H", 0xAA64))
+            return digest
+
+        with (
+            patch.object(driver.artifacts, "stage_file", side_effect=replace_staged_pe),
+            self.assertRaisesRegex(ValueError, "Expected target-native x64"),
+        ):
+            driver.accept_manifest(self.root, self.environment)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
     def test_msix_requires_both_hosted_runner_markers_before_host_setup(self):
         self.declare_single_fixture()
@@ -794,16 +836,22 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         self.select_environment.assert_not_called()
         self.support.assert_not_called()
 
-    def test_msix_rejects_fixture_changes_before_packaged_execution(self):
+    def test_msix_rejects_fixture_changes_before_and_after_packaged_execution(self):
         self.declare_single_fixture()
         self.environment.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted")
-        commands = self.simulate_single_fixture(
-            after_run=lambda executable, _: executable.write_bytes(b"changed")
-        )
-        with self.assertRaisesRegex(ValueError, "fixture executables changed"):
-            driver.accept_manifest(self.root, self.environment, packaged_desktop=True)
-        self.assertEqual(len(commands), 5)
-        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+        def mutate_fixture(executable, arguments):
+            if bool(arguments) == during_msix:
+                executable.write_bytes(X64_PE + b"changed")
+
+        commands = self.simulate_single_fixture(after_run=mutate_fixture)
+        for during_msix in (False, True):
+            with self.subTest(during_msix=during_msix):
+                commands.clear()
+                with self.assertRaisesRegex(ValueError, "fixture executables changed"):
+                    driver.accept_manifest(self.root, self.environment, packaged_desktop=True)
+                self.assertEqual(len(commands), 6 if during_msix else 5)
+                self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
     def test_msix_failure_removes_workspace_without_publishing_receipt(self):
         self.declare_single_fixture()
