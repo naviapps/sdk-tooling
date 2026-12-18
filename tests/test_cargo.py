@@ -244,12 +244,6 @@ class CargoTests(unittest.TestCase):
             )
             request["metadata"] = {target: self.metadata(target).decode() for target in targets}
             input = json.dumps(request).encode()
-        elif arguments[0] == "resolve-git-checkouts":
-            request = json.loads(input)
-            self.assertNotIn("metadata", request)
-            self.assertTrue(Path(request.pop("cargo_metadata")["cargo"]).is_absolute())
-            request["metadata"] = self.metadata(request.pop("target")).decode()
-            input = json.dumps(request).encode()
         self.registry_result = subprocess.run(
             [self.registry_helper, *arguments], cwd=root, env=env, input=input, capture_output=True
         )
@@ -797,85 +791,6 @@ class CargoTests(unittest.TestCase):
         self.core["targets"] = [{"kind": ["custom-build"], "src_path": str(linked)}]
         with self.assertRaisesRegex(RuntimeError, "contains a link"):
             self.dependencies().provenance()
-
-    def test_locked_git_checkout_rejects_wrong_metadata_source_or_lock_version(self):
-        package = self.add_git()
-        url = "https://github.com/naviapps/LicenseKit.git"
-        checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
-        source = package["source"]
-        self.write_lock()
-        for invalid in (None, source.replace("?rev=", "?branch=")):
-            with (
-                self.subTest(source=invalid),
-                self.assertRaisesRegex(ValueError, "metadata must select one immutable"),
-            ):
-                package["source"] = invalid
-                cargo_module.locked_git_checkouts(
-                    self.root, checkout, target=TARGETS[0], environment=self.env
-                )
-        package["source"] = source
-        package["version"] = "9.0.0"
-        with self.assertRaisesRegex(RuntimeError, "no exact Cargo.lock identity"):
-            cargo_module.locked_git_checkouts(
-                self.root, checkout, target=TARGETS[0], environment=self.env
-            )
-
-    def test_locked_git_checkout_rejects_head_at_another_commit(self):
-        self.add_git()
-        checkout = {
-            "private-dep": {
-                "git": "https://github.com/naviapps/LicenseKit.git",
-                "rev": self.git_sha,
-            }
-        }
-        self.write_lock()
-        fixture_git(self.git_root, "commit", "--quiet", "--allow-empty", "-m", "Another revision")
-        with self.assertRaisesRegex(ValueError, "checkout for private-dep differs"):
-            cargo_module.locked_git_checkouts(
-                self.root, checkout, target=TARGETS[0], environment=self.env
-            )
-
-    def test_locked_git_checkout_resolves_nested_manifest_within_reported_root(self):
-        package = self.add_git()
-        url = "https://github.com/naviapps/LicenseKit.git"
-        checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
-        self.write_lock()
-        (Path(package["manifest_path"]).parent / "src/lib.rs").write_text("dirty but discoverable")
-        self.assertEqual(
-            cargo_module.locked_git_checkouts(
-                self.root, checkout, target=TARGETS[0], environment=self.env
-            ),
-            {url: self.git_root},
-        )
-
-        call = self.registry_run.call_args
-        self.assertEqual(call.args, (self.root, "cargo-registry", ["resolve-git-checkouts"]))
-        self.assertFalse(call.kwargs["target_dir"].is_relative_to(self.root))
-        self.assertFalse(call.kwargs["target_dir"].exists())
-        helper_env = call.kwargs["env"]
-        self.assertEqual(helper_env["CARGO_HOME"], self.env["CARGO_HOME"])
-        self.assertEqual(helper_env["CARGO_NET_OFFLINE"], "true")
-
-    def test_locked_git_checkout_requires_the_expected_workspace(self):
-        self.add_git()
-        url = "https://github.com/naviapps/LicenseKit.git"
-        checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
-        self.write_lock()
-
-        fixture_metadata = self.metadata
-
-        def report_unrelated_workspace(target):
-            metadata = json.loads(fixture_metadata(target))
-            metadata["workspace_root"] = str(self.base)
-            return json.dumps(metadata).encode()
-
-        with (
-            patch.object(self, "metadata", side_effect=report_unrelated_workspace),
-            self.assertRaisesRegex(RuntimeError, "different workspace root"),
-        ):
-            cargo_module.locked_git_checkouts(
-                self.root, checkout, target=TARGETS[0], environment=self.env
-            )
 
     def test_git_requires_exact_lock_identity_clean_head_and_source_bytes(self):
         self.add_git()

@@ -39,8 +39,9 @@ fn isolated_git(program: impl AsRef<OsStr>, config: &Path) -> Command {
     command
 }
 
-fn request(body: &Value) -> Output {
+fn request(root: &Path, body: &Value) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-cargo-registry"))
+        .current_dir(root)
         .arg("installed-consumer")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -51,15 +52,15 @@ fn request(body: &Value) -> Output {
     command.wait_with_output().unwrap()
 }
 
-fn admitted(body: &Value) -> Value {
-    let output = request(body);
+fn admitted(root: &Path, body: &Value) -> Value {
+    let output = request(root, body);
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty());
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn rejected_identity(body: &Value, label: &str) {
-    let output = request(body);
+fn rejected_identity(root: &Path, body: &Value, label: &str) {
+    let output = request(root, body);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(output.stdout.is_empty());
     assert_eq!(
@@ -71,7 +72,9 @@ fn rejected_identity(body: &Value, label: &str) {
 #[test]
 fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
     let temp = tempfile::tempdir().unwrap();
-    let root = path::absolute(temp.path()).unwrap();
+    let root = path::absolute(temp.path())
+        .unwrap()
+        .join("consumer with # %");
     let sdk = root.join("sdk");
     write(
         &sdk,
@@ -123,11 +126,55 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
     let revision = revision.trim();
     let identity = format!("git+{ORIGIN}?rev={revision}#{revision}");
     let pins = json!({"git": {"recognition": identity, "rendering": identity}, "registry": {}});
-    let dependencies = admitted(&json!({
-        "operation": "fixture-dependencies",
+    let mut work_uri = String::from(if cfg!(windows) { "file:///" } else { "file://" });
+    for byte in root
+        .to_str()
+        .unwrap()
+        .replace(path::MAIN_SEPARATOR, "/")
+        .bytes()
+    {
+        if byte.is_ascii_alphanumeric() || b":/._~-".contains(&byte) {
+            work_uri.push(char::from(byte));
+        } else {
+            work_uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let tree = git(&["rev-parse", "HEAD^{tree}"]);
+    let setup = json!({
+        "operation": "setup",
+        "producer_root": sdk,
+        "source": sdk,
+        "url": ORIGIN,
+        "revision": revision,
+        "tree": tree.trim(),
+        "dependencies": {},
+        "require_dependency_head": false,
+        "work_uri": work_uri,
         "pins": pins,
         "optional": ["rendering"],
-    }));
+    });
+    let occupied = root.join("occupied");
+    let existing_config = "[core]\n\tlongpaths = true\n";
+    write(&occupied, "gitconfig", existing_config);
+    let mut blocked_setup = setup.clone();
+    blocked_setup["work_uri"] = json!(format!("{work_uri}/occupied"));
+    let blocked = request(&occupied, &blocked_setup);
+    assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
+    assert!(blocked.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr)
+            .starts_with("Cannot create private Rust consumer Git configuration:")
+    );
+    assert_eq!(
+        fs::read_to_string(occupied.join("gitconfig")).unwrap(),
+        existing_config
+    );
+
+    let dependencies = admitted(&root, &setup);
+    assert_eq!(
+        git(&["ls-remote", "--get-url", ORIGIN]).trim(),
+        format!("{work_uri}/sdk.git")
+    );
     let client = root.join("client");
     write(
         &client,
@@ -140,16 +187,6 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
         ),
     );
     write(&client, "src/main.rs", "fn main() {}\n");
-    let sdk_path = sdk.to_str().unwrap().replace(path::MAIN_SEPARATOR, "/");
-    git(&[
-        "config",
-        "--file",
-        configuration.to_str().unwrap(),
-        "--add",
-        &format!("url.{sdk_path}.insteadOf"),
-        ORIGIN,
-    ]);
-
     let cargo_home = root.join("cargo-home");
     let cargo = |arguments: &[&str]| {
         run(isolated_git(env!("CARGO"), &configuration)
@@ -171,10 +208,10 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
     let lock = fs::read_to_string(client.join("Cargo.lock")).unwrap();
     let mut lock_request =
         json!({"operation": "verify", "pins": pins, "lock": lock, "windows": false});
-    assert!(admitted(&lock_request).is_null());
+    assert!(admitted(&root, &lock_request).is_null());
     let wrong_identity = format!("git+https://example.org/unrelated?rev={revision}#{revision}");
     lock_request["pins"]["git"]["recognition"] = json!(wrong_identity);
-    rejected_identity(&lock_request, "Cargo.lock");
+    rejected_identity(&root, &lock_request, "Cargo.lock");
 
     for (feature, packages, expected) in [
         (
@@ -224,17 +261,17 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
             },
             "windows": false,
         });
-        let resolution = admitted(&verification);
+        let resolution = admitted(&root, &verification);
         assert_eq!(resolution["package_count"], json!(expected.len() + 1));
         assert_eq!(resolution["normal_dependencies"], json!(expected));
         assert!(resolution["graph_error"].is_null());
         assert!(resolution["binary"].is_null());
         if feature.is_empty() {
             verification["mode"]["packages"] = json!(["recognition", "rendering"]);
-            rejected_identity(&verification, "Cargo metadata");
+            rejected_identity(&root, &verification, "Cargo metadata");
             verification["mode"]["packages"] = json!(packages);
         }
         verification["pins"]["git"]["recognition"] = json!(wrong_identity);
-        rejected_identity(&verification, "Cargo metadata");
+        rejected_identity(&root, &verification, "Cargo metadata");
     }
 }

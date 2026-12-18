@@ -10,14 +10,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .. import artifacts, cargo_tools, windows
-from ..cargo import (
-    _notice_environment,
-    git_package_identity,
-    locked_git_checkouts,
-    verify_inherited_notice_tree,
-)
+from ..cargo import _notice_environment, git_metadata_environment, git_package_identity
 from ..git_context import source_url
-from .workspace import _environment, _git, _run
+from ..registry_sources import cargo_metadata_request
+from .workspace import _environment, _run
 
 _REVISION = re.compile(r"[a-f0-9]{40}")
 PUBLIC_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -41,34 +37,6 @@ class ConsumerMode:
     required_features: tuple[tuple[str, str], ...] = ()
     excluded_features: tuple[tuple[str, str], ...] = ()
     excluded_package_affixes: tuple[tuple[str, str], ...] = ()
-
-
-def _prepare_git_delivery(
-    source, work, env, git_url, revision, tree, *, name="sdk.git", require_head=False
-):
-    source = Path(source).resolve(strict=True)
-    if not (source.is_dir() or source.is_file()):
-        raise ValueError("Git delivery requires a local repository or bundle")
-    if source.is_dir() and _git(source, "rev-parse", "--is-shallow-repository", env=env) == "true":
-        raise ValueError("A shallow Git source needs a complete local mirror or bundle")
-    mirror = work / name
-    _git(work, "clone", "--bare", "--no-local", "--", str(source), str(mirror), env=env)
-    objects = [revision + "^{commit}", revision + "^{tree}"]
-    if require_head:
-        objects.append("HEAD^{commit}")
-    shallow, actual_revision, actual_tree, *head = _git(
-        mirror, "rev-parse", "--is-shallow-repository", *objects, env=env
-    ).splitlines()
-    if shallow != "false":
-        raise ValueError("The local Git delivery must contain complete history")
-    _git(mirror, "fsck", "--full", "--no-reflogs", env=env)
-    if actual_revision != revision or (tree is not None and actual_tree != tree):
-        raise ValueError("The local Git delivery differs from the clean producer commit/tree")
-    if require_head and head != [revision]:
-        raise ValueError("The local Git mirror HEAD differs from the SDK Git pin")
-    with Path(env["GIT_CONFIG_GLOBAL"]).open("a", encoding="utf-8") as configuration:
-        configuration.write(f'[url "{mirror.as_uri()}"]\n  insteadOf = {git_url}\n')
-    return mirror
 
 
 def _extra_dependencies(spec, git_url, packages):
@@ -178,7 +146,7 @@ def _host_mirror(url, work, env):
     return path
 
 
-def _rust_manifest(fixture, verifier, pins, *, optional=()):
+def _rust_manifest_header(fixture):
     template = fixture / "Cargo.toml.in"
     if template.is_symlink() or (template.exists() and not template.is_file()):
         raise ValueError("Expected an ordinary Rust fixture manifest template")
@@ -198,8 +166,7 @@ def _rust_manifest(fixture, verifier, pins, *, optional=()):
                 "The Rust fixture template may declare its own package, workspace, features and targets; "
                 "SDK Tooling generates all dependencies"
             )
-    generated = verifier("fixture-dependencies", pins=pins, optional=sorted(optional))
-    return f"{header.rstrip()}\n\n{generated}"
+    return header.rstrip()
 
 
 class ConsumerPreparationError(ValueError):
@@ -230,7 +197,7 @@ class _ConsumerVerifier:
                 cwd=self.cwd,
                 env=self.env,
                 capture_output=True,
-                timeout=120,
+                timeout=None if operation == "setup" else 120,
             )
         except (OSError, subprocess.TimeoutExpired):
             raise ValueError("Cannot run the installed-consumer verifier") from None
@@ -287,6 +254,10 @@ def _prepare_consumer_verifier(work, env, target=None, *, executable=None, targe
             artifacts.stage_file(executable, staged)
             shutil.copymode(executable, staged)
             executable = staged
+    # Notice checks inspect the producer's worktree with its existing Git ignore policy.
+    helper_env.pop("XDG_CONFIG_HOME", None)
+    if "XDG_CONFIG_HOME" in os.environ:
+        helper_env["XDG_CONFIG_HOME"] = os.environ["XDG_CONFIG_HOME"]
     return _ConsumerVerifier(executable, work, helper_env)
 
 
@@ -330,6 +301,7 @@ def _run_rust(
 ):
     run = runner or _run
     target = windows.MSVC_TARGETS.get(windows_architecture)
+    dependencies = dependencies or {}
     require_dependency_head = dependency_sources is None
     env = _environment(
         work, windows_architecture=windows_architecture, _msvc_environment=_msvc_environment
@@ -380,32 +352,36 @@ def _run_rust(
             ).stdout.strip(),
             target,
         )
-    # Check producer cleanliness with its host Git ignores. The client's Cargo cache
-    # and Git configuration continue to use the isolated workspace.
-    inspection_env = dict(os.environ) | {
-        key: value
-        for key, value in env.items()
-        if not key.startswith("GIT_") and key != "XDG_CONFIG_HOME"
-    }
     cache = root / "target" / "sdk-tooling"
     verifier = _prepare_consumer_verifier(
         work,
-        env.copy(),
+        env,
         target,
         executable=_registry_executable,
         target_dir=cache if cache.is_dir() and cache.resolve() == cache else None,
     )
-    if require_dependency_head and git_dependencies_from_lock:
-        dependency_sources = locked_git_checkouts(
-            root,
-            dependencies,
-            target=target or "host-tuple",
-            environment=inspection_env,
-            executable=verifier.executable,
-        )
+    locked = None
+    if require_dependency_head and git_dependencies_from_lock and dependencies:
+        # Inspect the prepared producer cache before isolating the client's Cargo home.
+        inspection_env = dict(os.environ) | {
+            key: value
+            for key, value in env.items()
+            if not key.startswith("GIT_") and key != "XDG_CONFIG_HOME"
+        }
+        locked = {
+            "cargo_metadata": cargo_metadata_request(
+                root, None, git_metadata_environment(inspection_env)
+            ),
+            "target": target or "host-tuple",
+        }
+    elif require_dependency_head:
+        dependency_sources = {
+            url: _host_mirror(url, work, env) for url in sorted(_dependency_pins(dependencies))
+        }
     cargo_home = work / "cargo-home"
     cargo_home.mkdir()
-    env.update(
+    env = dict(
+        env,
         CARGO_HOME=str(cargo_home),
         CARGO_TARGET_DIR=str(work / "target"),
         CARGO_NET_GIT_FETCH_WITH_CLI="true",
@@ -418,8 +394,7 @@ def _run_rust(
     pins = {
         "git": dict.fromkeys(packages, expected)
         | {
-            name: git_package_identity(pin["git"], pin["rev"])
-            for name, pin in (dependencies or {}).items()
+            name: git_package_identity(pin["git"], pin["rev"]) for name, pin in dependencies.items()
         },
         "registry": registry_dependencies or {},
     }
@@ -428,46 +403,33 @@ def _run_rust(
         for name in packages
         if modes and any(name not in selection.packages for selection in modes.values())
     }
-    (client / "Cargo.toml").write_text(
-        _rust_manifest(fixture, verifier, pins, optional=optional), encoding="utf-8"
+    header = _rust_manifest_header(fixture)
+    generated = verifier(
+        "setup",
+        producer_root=root,
+        source=Path(delivery).resolve(strict=True),
+        url=git_url,
+        revision=revision,
+        tree=tree,
+        dependencies=dependencies,
+        dependency_sources=(
+            None
+            if dependency_sources is None
+            else {url: path.resolve(strict=True) for url, path in dependency_sources.items()}
+        ),
+        require_dependency_head=require_dependency_head,
+        locked=locked,
+        inherited_notice=inherited_notice,
+        work_uri=work.as_uri(),
+        pins=pins,
+        optional=sorted(optional),
     )
-    _prepare_git_delivery(delivery, work, env, git_url, revision, tree)
-    if dependencies:
-        repositories = _dependency_pins(dependencies)
-        used = [Path(delivery)]
-        for index, (url, pin) in enumerate(sorted(repositories.items())):
-            source = (
-                _host_mirror(url, work, env)
-                if dependency_sources is None
-                else dependency_sources[url]
-            )
-            if any(source.samefile(path) for path in used):
-                raise ValueError("Each SDK Git repository requires a distinct delivery")
-            used.append(source)
-            mirror = _prepare_git_delivery(
-                source,
-                work,
-                env,
-                url,
-                pin,
-                None,
-                name=f"dependency-{index}.git",
-                require_head=require_dependency_head,
-            )
-            if inherited_notice is not None:
-                package, directory = inherited_notice
-                if url == dependencies[package]["git"]:
-                    verify_inherited_notice_tree(
-                        root,
-                        revision,
-                        mirror,
-                        pin,
-                        directory,
-                        environment=inspection_env,
-                        target=target or "host-tuple",
-                        executable=verifier.executable,
-                    )
-                    print(f"Inherited Git notice {directory} matches {package} at {pin}.")
+    (client / "Cargo.toml").write_text(f"{header}\n\n{generated}", encoding="utf-8")
+    if inherited_notice is not None:
+        package, directory = inherited_notice
+        print(
+            f"Inherited Git notice {directory} matches {package} at {dependencies[package]['rev']}."
+        )
     target_flags = ["--target", target] if target else []
     platform = target or host_target
     metadata_command = [cargo, "metadata", "--format-version", "1"]

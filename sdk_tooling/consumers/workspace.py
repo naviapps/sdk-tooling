@@ -117,10 +117,8 @@ def _environment(work, *, windows_architecture=None, _msvc_environment=None):
         env[key] = str(path)
     if os.name == "nt" or windows_architecture:
         env.update(TEMP=env["TMPDIR"], TMP=env["TMPDIR"])
-    config = work / "gitconfig"
-    config.write_text("", encoding="utf-8")
     env.update(
-        GIT_CONFIG_GLOBAL=str(config),
+        GIT_CONFIG_GLOBAL=str(work / "gitconfig"),
         GIT_CONFIG_NOSYSTEM="1",
         GIT_TERMINAL_PROMPT="0",
         GIT_ALLOW_PROTOCOL="file",

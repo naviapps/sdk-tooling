@@ -1,8 +1,8 @@
 use sdk_cargo_registry::{
     PackageRequest, Result, capture_notices, capture_snapshot, installed_consumer,
     native_output_inventory, prepare_native_from_workspace, read_workspace_lock,
-    require_remote_source, resolve_git_checkouts, run_windows_rust_admission,
-    verify_inherited_notice, verify_retained, verify_selected_notices_from_workspace,
+    require_remote_source, run_windows_rust_admission, verify_retained,
+    verify_selected_notices_from_workspace,
 };
 use serde::Deserialize;
 use std::{
@@ -27,7 +27,6 @@ enum Mode<'a> {
     Snapshot(Option<&'a str>),
     PrepareNative(Option<&'a str>),
     VerifySelectedNotices,
-    ResolveGitCheckouts,
 }
 
 fn notice_directory(directory: &OsStr) -> Result<&str> {
@@ -47,21 +46,6 @@ fn run() -> Result<()> {
         writeln!(stdout)?;
         return Ok(());
     }
-    if let [command, revision, upstream, upstream_revision, directory] = args.as_slice()
-        && command == "verify-inherited-notice"
-    {
-        return verify_inherited_notice(
-            &env::current_dir()?,
-            revision
-                .to_str()
-                .ok_or("Expected an immutable Git revision")?,
-            std::path::Path::new(upstream),
-            upstream_revision
-                .to_str()
-                .ok_or("Expected an immutable Git revision")?,
-            notice_directory(directory)?,
-        );
-    }
     if matches!(args.as_slice(), [command] if command == "windows-rust") {
         return run_windows_rust_admission(io::stdin().lock(), io::stdout().lock());
     }
@@ -72,35 +56,26 @@ fn run() -> Result<()> {
         [command, directory] if command == "prepare-native" => {
             Mode::PrepareNative(Some(notice_directory(directory)?))
         }
-        [command] if command == "resolve-git-checkouts" => Mode::ResolveGitCheckouts,
         [command, directory] if command == "capture" => Mode::Capture(notice_directory(directory)?),
         [command] if command == "snapshot" => Mode::Snapshot(None),
         [command, directory] if command == "snapshot" => {
             Mode::Snapshot(Some(notice_directory(directory)?))
         }
         _ => {
-            return Err(
-                concat!(
-                    "Usage: sdk-cargo-registry ",
-                    "[verify-selected-notices | resolve-git-checkouts | capture notice-directory | ",
-                    "snapshot [notice-directory] | ",
-                    "prepare-native [notice-directory]] < request.json\n",
-                    "       sdk-cargo-registry verify-inherited-notice revision upstream upstream-revision notice-directory\n",
-                    "       sdk-cargo-registry windows-rust < requests.jsonl",
-                )
-                    .into(),
-            );
+            return Err(concat!(
+                "Usage: sdk-cargo-registry ",
+                "[verify-selected-notices | capture notice-directory | ",
+                "snapshot [notice-directory] | ",
+                "prepare-native [notice-directory]] < request.json\n",
+                "       sdk-cargo-registry windows-rust < requests.jsonl",
+            )
+            .into());
         }
     };
     let mut input = Vec::new();
     io::stdin().lock().read_to_end(&mut input)?;
     let mut stdout = io::stdout().lock();
     let cwd = env::current_dir()?;
-    if matches!(mode, Mode::ResolveGitCheckouts) {
-        serde_json::to_writer(&mut stdout, &resolve_git_checkouts(&cwd, &input)?)?;
-        writeln!(stdout)?;
-        return Ok(());
-    }
     let root = cwd.canonicalize()?;
     if let Mode::PrepareNative(directory) = mode {
         let preparation = prepare_native_from_workspace(&input, &root, &cwd, directory)?;

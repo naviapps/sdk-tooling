@@ -31,7 +31,7 @@ pub use git_build::{
     verify_git_package_notices,
 };
 #[doc(hidden)]
-pub use git_consumer::{resolve_git_checkouts, verify_inherited_notice};
+pub use git_consumer::verify_inherited_notice;
 #[doc(hidden)]
 pub use graph::{select_graphs, select_locked_graph_from_metadata};
 #[doc(hidden)]

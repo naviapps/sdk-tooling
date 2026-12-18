@@ -970,9 +970,9 @@ to this URL-to-path form.
 A host can instead supply an absolute Git configuration file in `GIT_CONFIG_GLOBAL`.
 Each dependency URL must have one exact `insteadOf` entry pointing to a local
 repository by `file:///` URI. Its HEAD must match the declared revision. The
-verifier reads those entries with includes disabled and gives Cargo its own
-configuration containing only the freshly verified mirrors. Hosts that deliver
-bundles check their transport checksums before preparing those repositories.
+launcher reads those entries with includes disabled. Cargo uses a private
+configuration containing only the newly cloned and verified mirrors. Hosts that
+deliver bundles check their transport checksums before preparing those repositories.
 
 Use `--git-dependencies-from-lock` after fetching the producer's locked dependencies
 to find their Git checkouts in the current Cargo cache. Tooling verifies the locked
@@ -980,12 +980,12 @@ package identities and checkout revisions offline before building the independen
 fixture with a fresh Cargo home. Explicit source arguments and VM Runner's captured
 mirrors take precedence.
 
-The installed Rust consumer uses the pinned `sdk-cargo-registry` helper for
-fixture dependencies, Cargo.lock and metadata verification, and Windows
-executable selection. It also uses the helper for producer checkout resolution
-and inherited notices when requested. Prepare the helper's locked dependencies
-in the host Cargo home before its offline build. Add the following argument
-array to the distribution plan after Rust setup.
+The launcher builds the pinned `sdk-cargo-registry` helper offline with the SDK's
+selected Rust compiler. In one setup call, the helper generates the fixture
+dependency table, resolves locked dependency checkouts when requested, clones and
+verifies the complete mirrors, and checks any inherited notices. Fetch the
+helper's locked dependencies into the host Cargo home before the build by adding
+the following argument array to the distribution plan after Rust setup.
 
 ```json
 ["cargo", "fetch", "--locked", "--manifest-path", "{tooling-rust}/crates/cargo-registry/Cargo.toml"]
@@ -1017,13 +1017,10 @@ lock and the consumer graph, filtered to the selected target on Windows. The
 Rust verifier checks both against the same pins in one invocation and selects
 the fixture binary on Windows.
 
-The launcher builds the helper with the SDK's pinned compiler and the host's
-prepared cache before creating the fresh client Cargo home. The Rust helper
-generates the dependency table, reads Cargo.lock and metadata, and confirms
-package manifests are inside the client or its cache. On Windows it reads Cargo
-build messages and checks the selected executable path and PE machine. The
-launcher retains the verified lockfile and original metadata and runs the SDK's
-fixture, which owns its API and feature assertions.
+The Rust helper confirms package manifests are inside the client or its cache.
+On Windows it reads Cargo build messages and checks the selected executable path
+and PE machine. The launcher retains the verified lockfile and original metadata
+and runs the SDK's fixture, which owns its API and feature assertions.
 
 For a client that needs one public registry library, declare its exact version
 and explicit features through `rust_registry_dependencies`. Cargo's lock and

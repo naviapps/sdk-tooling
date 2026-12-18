@@ -17,11 +17,7 @@ from pathlib import Path, PurePosixPath
 
 from . import registry_notices
 from .cargo_build import rustflags
-from .git_context import repository_environment, source_url
-from .registry_sources import (
-    cargo_metadata_request,
-    run_git_inspection,
-)
+from .git_context import repository_environment
 
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
@@ -118,46 +114,6 @@ def workspace_git_pins(root, names):
 def git_metadata_environment(environment):
     """Select the offline environment for inspecting already fetched Git sources."""
     return dict(_offline_environment(repository_environment(environment)), RUSTUP_AUTO_INSTALL="0")
-
-
-def locked_git_checkouts(
-    root, dependencies, *, target="host-tuple", environment=None, target_dir=None, executable=None
-):
-    """Locate exact Git packages using the producer's locked offline Cargo metadata."""
-    if not dependencies:
-        return {}
-    root = Path(root).resolve(strict=True)
-    pins = {
-        name: {"git": source_url(pin["git"]), "rev": pin["rev"]}
-        for name, pin in dependencies.items()
-    }
-    metadata_env = git_metadata_environment(environment)
-    env = _notice_environment(metadata_env, offline=True)
-    metadata = cargo_metadata_request(root, None, metadata_env)
-    request = json.dumps({"cargo_metadata": metadata, "target": target, "dependencies": pins})
-    result = run_git_inspection(
-        root,
-        ["resolve-git-checkouts"],
-        env=env,
-        target=target if os.name == "nt" and target.endswith("-pc-windows-msvc") else "host-tuple",
-        target_dir=target_dir,
-        input_bytes=request.encode(),
-        executable=executable,
-    )
-    return {url: Path(path) for url, path in json.loads(result).items()}
-
-
-def verify_inherited_notice_tree(
-    root, revision, upstream, upstream_revision, directory, *, environment, target, executable
-):
-    """Check the producer's retained notice files against the pinned delivery."""
-    run_git_inspection(
-        root,
-        ["verify-inherited-notice", revision, upstream, upstream_revision, directory],
-        env=_notice_environment(repository_environment(environment), offline=True),
-        target=target,
-        executable=executable,
-    )
 
 
 def _graph_selection(packages, targets):

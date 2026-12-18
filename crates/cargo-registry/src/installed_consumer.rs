@@ -1,9 +1,10 @@
-use crate::{Lock, Result, graph::Dependency};
+use crate::{Lock, Result, git_consumer::Delivery, graph::Dependency};
 use sdk_windows_pe::executable_machine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
     fs::File,
     path::{Path, PathBuf},
 };
@@ -14,10 +15,7 @@ const INVALID_GRAPH: &str = "Invalid Cargo normal graph record";
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
 enum Request {
-    FixtureDependencies {
-        pins: Pins,
-        optional: BTreeSet<String>,
-    },
+    Setup(Box<Delivery>),
     Verify {
         pins: Pins,
         lock: Option<String>,
@@ -35,7 +33,7 @@ enum Request {
 }
 
 #[derive(Deserialize)]
-struct Pins {
+pub(super) struct Pins {
     git: BTreeMap<String, String>,
     registry: BTreeMap<String, RegistryPin>,
 }
@@ -107,9 +105,11 @@ struct Binary {
 pub fn installed_consumer(input: &[u8]) -> Result<Vec<u8>> {
     let request = serde_json::from_slice(input).map_err(|_| "Invalid Cargo consumer request")?;
     match request {
-        Request::FixtureDependencies { pins, optional } => Ok(serde_json::to_vec(
-            &fixture_dependencies(&pins, &optional)?,
-        )?),
+        Request::Setup(delivery) => {
+            let dependencies = fixture_dependencies(&delivery.pins, &delivery.optional)?;
+            delivery.prepare(&env::current_dir()?)?;
+            Ok(serde_json::to_vec(&dependencies)?)
+        }
         Request::Verify {
             pins,
             lock,

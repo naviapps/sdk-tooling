@@ -22,3 +22,6 @@ toml = { version = "1.2", default-features = false, features = [
   "preserve_order",
   "serde",
 ] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

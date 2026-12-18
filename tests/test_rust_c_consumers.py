@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -11,9 +12,8 @@ import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from sdk_tooling import cargo as cargo_module
 from sdk_tooling import windows
 from sdk_tooling.cargo import git_package_identity
 from sdk_tooling.consumers import rust_c, rust_git, workspace
@@ -47,9 +47,46 @@ class InstalledConsumersTests(unittest.TestCase):
 
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.operations = []
         self.prepare_verifier = self.enterContext(
-            patch.object(rust_git, "_prepare_consumer_verifier", return_value=type(self).verifier)
+            patch.object(rust_git, "_prepare_consumer_verifier", side_effect=self.prebuilt_verifier)
         )
+
+    def prebuilt_verifier(self, work, env, target=None, *, executable=None, target_dir=None):
+        verifier = self.prepare_consumer_verifier(
+            work, env, target, executable=executable or type(self).verifier.executable
+        )
+
+        def verify(operation, **options):
+            self.operations.append(operation)
+            return verifier(operation, **options)
+
+        return verify
+
+    def prepare_delivery(self, root, work, env, *, packages=("configuration-storage",), **options):
+        revision, tree = workspace._source_revision(root, None)
+        request = {
+            "producer_root": root,
+            "source": root,
+            "url": GIT_URL,
+            "revision": revision,
+            "tree": tree,
+            "dependencies": {},
+            "dependency_sources": None,
+            "require_dependency_head": True,
+            "locked": None,
+            "inherited_notice": None,
+            "work_uri": work.as_uri(),
+            "optional": [],
+        }
+        request.update(options)
+        git = dict.fromkeys(packages, git_package_identity(request["url"], revision))
+        git.update(
+            (name, git_package_identity(pin["git"], pin["rev"]))
+            for name, pin in request["dependencies"].items()
+        )
+        request.setdefault("pins", {"git": git, "registry": {}})
+        return self.prebuilt_verifier(work, env)("setup", **request)
 
     def directory(self, name):
         path = self.work / name
@@ -98,7 +135,8 @@ class InstalledConsumersTests(unittest.TestCase):
         workspace._git(root, "bundle", "create", str(bundle), "HEAD")
         task = self.directory("task")
         env = workspace._environment(task)
-        mirror = rust_git._prepare_git_delivery(bundle, task, env, GIT_URL, rev, tree)
+        self.prepare_delivery(root, task, env, source=bundle)
+        mirror = task / "sdk.git"
         self.assertEqual(
             workspace._git(mirror, "rev-parse", "--is-shallow-repository", env=env), "false"
         )
@@ -109,23 +147,27 @@ class InstalledConsumersTests(unittest.TestCase):
 
     def test_host_mirror_head_must_match_its_pin(self):
         root = self.repository()
-        revision, tree = workspace._source_revision(root, None)
-        (root / "producer").write_text("another revision", encoding="utf-8")
-        self.commit(root)
+        dependency, row = self.dependency_repository()
+        revision, tree = workspace._source_revision(dependency, None)
+        (dependency / "producer").write_text("another revision", encoding="utf-8")
+        self.commit(dependency)
         bundle = self.work / "dependency.bundle"
-        workspace._git(root, "bundle", "create", str(bundle), "HEAD")
+        workspace._git(dependency, "bundle", "create", str(bundle), "HEAD")
+        request = {
+            "dependencies": {"dependency": {"git": row["url"], "rev": revision}},
+            "dependency_sources": {row["url"]: bundle},
+        }
 
         task = self.directory("ci")
         env = workspace._environment(task)
         with self.assertRaisesRegex(ValueError, "HEAD differs from the SDK Git pin"):
-            rust_git._prepare_git_delivery(
-                bundle, task, env, GIT_URL, revision, tree, require_head=True
-            )
-        self.assertEqual(Path(env["GIT_CONFIG_GLOBAL"]).read_bytes(), b"")
+            self.prepare_delivery(root, task, env, **request)
+        self.assertFalse(Path(env["GIT_CONFIG_GLOBAL"]).exists())
 
         task = self.directory("local")
         env = workspace._environment(task)
-        mirror = rust_git._prepare_git_delivery(bundle, task, env, GIT_URL, revision, tree)
+        self.prepare_delivery(root, task, env, require_dependency_head=False, **request)
+        mirror = task / "dependency-0.git"
         self.assertEqual(workspace._git(mirror, "rev-parse", revision + "^{tree}", env=env), tree)
 
     def dependency_repository(self, name="dependency"):
@@ -139,14 +181,46 @@ class InstalledConsumersTests(unittest.TestCase):
         }
         return source, row
 
+    def fake_producer_cargo(self):
+        metadata = self.work / "producer-metadata.json"
+        capture = self.work / "producer-cargo-invocation.json"
+        script = self.work / "producer_cargo.py"
+        script.write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "keys = ('CARGO_HOME', 'CARGO_NET_OFFLINE', 'RUSTUP_AUTO_INSTALL', "
+            "'XDG_CONFIG_HOME', 'GH_TOKEN', 'VM_RUNNER_SOURCE_MANIFEST')\n"
+            f"Path({str(capture)!r}).write_text(json.dumps(dict("
+            "cwd=os.getcwd(), args=sys.argv[1:], env={k: os.environ[k] "
+            "for k in keys if k in os.environ})), encoding='utf-8')\n"
+            f"sys.stdout.buffer.write(Path({str(metadata)!r}).read_bytes())\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            launcher = self.work / "fixture-cargo.cmd"
+            launcher.write_text(f'@"{sys.executable}" -I "{script}" %*\n', encoding="utf-8")
+        else:
+            launcher = self.work / "fixture-cargo"
+            launcher.write_text(
+                f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(script))} "$@"\n',
+                encoding="utf-8",
+            )
+            launcher.chmod(0o755)
+        return launcher, metadata, capture
+
     def test_additional_sdk_uses_exact_file_only_delivery(self):
         root = self.repository()
         source, row = self.dependency_repository()
         producer_cache = self.directory("producer-cache")
         source = source.rename(producer_cache / source.name)
-        manifest = source / "Cargo.toml"
+        manifest = source / "crates/dependency/Cargo.toml"
+        manifest.parent.mkdir(parents=True)
         manifest.touch()
+        notice = source / "ThirdParty/LICENSE"
+        notice.parent.mkdir()
+        notice.write_text("Example license\n", encoding="utf-8")
         self.commit(source)
+        shutil.copytree(notice.parent, root / notice.parent.name)
         revision = workspace._git(source, "rev-parse", "HEAD")
         workspace._git(source, "checkout", "--quiet", "--detach", revision)
         extra = git_package_identity(DEPENDENCY_URL, revision)
@@ -173,44 +247,28 @@ class InstalledConsumersTests(unittest.TestCase):
             f'[url "{source.as_uri()}"]\n  insteadOf = {row["url"]}\n', encoding="utf-8"
         )
         original = rust_git._run_rust
-        producer_metadata = []
+        producer_cargo, producer_metadata, producer_invocation = self.fake_producer_cargo()
+        producer_metadata.write_text(
+            json.dumps(
+                {
+                    "workspace_root": str(root),
+                    "packages": [
+                        {
+                            "name": "dependency",
+                            "version": "0.1.0",
+                            "source": extra,
+                            "manifest_path": str(manifest),
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (manifest.parent / "untracked").touch()
+        which = shutil.which
 
-        def inspect_git(
-            cwd, arguments, *, env, target, executable, target_dir=None, input_bytes=b""
-        ):
-            self.assertEqual((cwd, target), (root, "host-tuple"))
-            self.assertEqual(executable, type(self).verifier.executable)
-            self.assertIsNone(target_dir)
-            self.assertFalse(executable.is_relative_to(root))
-            self.assertEqual(env["CARGO_HOME"], str(producer_cache))
-            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
-            self.assertEqual(env.get("XDG_CONFIG_HOME"), str(host_config))
-            self.assertEqual(
-                workspace._git(root, "status", "--porcelain", "--untracked-files=all", env=env), ""
-            )
-            self.assertNotIn("GH_TOKEN", env)
-            if arguments == ["resolve-git-checkouts"]:
-                request = json.loads(input_bytes)
-                self.assertEqual(request["dependencies"], {"dependency": pin})
-                self.assertNotIn("metadata", request)
-                self.assertEqual(request["target"], "host-tuple")
-                settings = request["cargo_metadata"]
-                self.assertTrue(Path(settings["cargo"]).is_absolute())
-                self.assertTrue(settings["clear_env"])
-                self.assertEqual(settings["remove"], [])
-                metadata_env = settings["set"]
-                self.assertEqual(metadata_env["CARGO_HOME"], str(producer_cache))
-                self.assertEqual(metadata_env["CARGO_NET_OFFLINE"], "true")
-                self.assertEqual(metadata_env["RUSTUP_AUTO_INSTALL"], "0")
-                self.assertNotIn("GH_TOKEN", metadata_env)
-                producer_metadata.append(settings)
-                return json.dumps({DEPENDENCY_URL: str(source)}).encode()
-            operation, sdk_pin, mirror, upstream_pin, directory = arguments
-            self.assertEqual(operation, "verify-inherited-notice")
-            self.assertEqual((sdk_pin, upstream_pin, directory), (producer, revision, "ThirdParty"))
-            self.assertEqual(workspace._git(mirror, "rev-parse", "HEAD"), revision)
-            self.assertEqual(input_bytes, b"")
-            return b""
+        def select_executable(name, **options):
+            return str(producer_cargo) if name == "cargo" else which(name, **options)
 
         def cargo(command, *, cwd, env):
             if command[1] == "-vV":
@@ -262,7 +320,6 @@ class InstalledConsumersTests(unittest.TestCase):
         pin = {"git": DEPENDENCY_URL, "rev": revision}
         for delivery in ("controller", "explicit", "lock"):
             report = self.work / f"evidence-{delivery}.json"
-            producer_metadata.clear()
             selected = dict(
                 os.environ,
                 CARGO_HOME=str(producer_cache),
@@ -278,8 +335,7 @@ class InstalledConsumersTests(unittest.TestCase):
             with (
                 self.subTest(delivery=delivery),
                 patch.object(rust_git, "_run_rust", side_effect=run_rust),
-                patch.object(shutil, "which", return_value="prepared-cargo"),
-                patch.object(cargo_module, "run_git_inspection", side_effect=inspect_git) as helper,
+                patch.object(shutil, "which", side_effect=select_executable),
                 patch.dict(os.environ, selected, clear=True),
             ):
                 argv = [
@@ -297,14 +353,38 @@ class InstalledConsumersTests(unittest.TestCase):
                     rust_git_dependencies={"dependency": pin},
                     rust_inherited_notice=("dependency", "ThirdParty"),
                 )
-                self.assertEqual(len(producer_metadata), int(delivery == "lock"))
-                self.assertEqual(helper.call_count, 1 + int(delivery == "lock"))
+                self.assertEqual(producer_invocation.exists(), delivery == "lock")
+                if delivery == "lock":
+                    invocation = json.loads(producer_invocation.read_bytes())
+                    self.assertEqual(Path(invocation["cwd"]), root)
+                    self.assertEqual(
+                        invocation["args"],
+                        [
+                            "metadata",
+                            "--locked",
+                            "--offline",
+                            "--format-version",
+                            "1",
+                            "--filter-platform",
+                            "host-tuple",
+                        ],
+                    )
+                    self.assertEqual(
+                        invocation["env"],
+                        {
+                            "CARGO_HOME": str(producer_cache),
+                            "CARGO_NET_OFFLINE": "true",
+                            "RUSTUP_AUTO_INSTALL": "0",
+                            "XDG_CONFIG_HOME": str(host_config),
+                        },
+                    )
                 evidence = json.loads(report.read_text(encoding="utf-8"))
                 self.assertEqual(evidence["state"], "passed")
                 self.assertEqual(evidence["rust"]["mirrorTree"], tree)
                 self.assertEqual(evidence["rust"]["gitIdentity"], sources["configuration-storage"])
                 self.assertEqual(evidence["rust"]["gitDependencies"], {"dependency": extra})
 
+        producer_invocation.unlink()
         with (
             patch.dict(
                 os.environ,
@@ -313,18 +393,91 @@ class InstalledConsumersTests(unittest.TestCase):
                 XDG_CONFIG_HOME=str(host_config),
             ),
             patch.object(rust_git, "_run_rust", side_effect=run_rust),
-            patch.object(shutil, "which", return_value="prepared-cargo"),
-            patch.object(rust_git, "locked_git_checkouts") as fallback,
-            self.assertRaisesRegex(
-                ValueError, "^Supply a local Git mirror with --git-dependency-source$"
-            ),
+            patch.object(shutil, "which", side_effect=select_executable),
         ):
-            self.cli(
+            with self.assertRaisesRegex(
+                ValueError, "^Supply a local Git mirror with --git-dependency-source$"
+            ):
+                self.cli(
+                    root,
+                    ["--language", "rust", "--git-dependencies-from-lock"],
+                    rust_git_dependencies={"dependency": pin},
+                )
+
+            relative_notice = "ThirdParty/LICENSE"
+            (root / relative_notice).write_text("Changed license\n", encoding="utf-8")
+            workspace._git(root, "add", "--", relative_notice)
+            workspace._git(root, "commit", "--quiet", "-m", "Changed notice")
+            with self.assertRaisesRegex(ValueError, "inherited Git notice tree differs"):
+                self.cli(
+                    root,
+                    ["--git-dependency-source", f"{DEPENDENCY_URL}={source}"],
+                    rust_git_dependencies={"dependency": pin},
+                    rust_inherited_notice=("dependency", "ThirdParty"),
+                )
+        self.assertFalse(producer_invocation.exists())
+
+    def test_locked_dependency_delivery_requires_matching_workspace_source_lock_and_head(self):
+        root = self.repository()
+        dependency, row = self.dependency_repository()
+        manifest = dependency / "Cargo.toml"
+        manifest.touch()
+        self.commit(dependency)
+        revision = workspace._git(dependency, "rev-parse", "HEAD")
+        identity = git_package_identity(row["url"], revision)
+        (root / "Cargo.lock").write_text(
+            'version = 4\n\n[[package]]\nname = "dependency"\nversion = "0.1.0"\n'
+            f'source = "{identity}"\n',
+            encoding="utf-8",
+        )
+        self.commit(root)
+        executable, metadata, _ = self.fake_producer_cargo()
+        package = {
+            "name": "dependency",
+            "version": "0.1.0",
+            "source": identity,
+            "manifest_path": str(manifest),
+        }
+        for scenario, reported_root, reported_package, diagnostic in (
+            ("workspace", self.work, package, "different workspace root"),
+            ("missing-source", root, package | {"source": None}, "select one immutable"),
+            (
+                "branch-source",
                 root,
-                ["--language", "rust", "--git-dependencies-from-lock"],
-                rust_git_dependencies={"dependency": pin},
-            )
-        fallback.assert_not_called()
+                package | {"source": identity.replace("?rev=", "?branch=")},
+                "select one immutable",
+            ),
+            ("lock-version", root, package | {"version": "9.0.0"}, "no exact Cargo.lock identity"),
+            ("checkout-head", root, package, "checkout for dependency differs"),
+        ):
+            with self.subTest(scenario=scenario):
+                if scenario == "checkout-head":
+                    workspace._git(dependency, "commit", "--quiet", "--allow-empty", "-m", "Moved")
+                metadata.write_text(
+                    json.dumps(
+                        {"workspace_root": str(reported_root), "packages": [reported_package]}
+                    ),
+                    encoding="utf-8",
+                )
+                work = self.directory(scenario)
+                env = workspace._environment(work)
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    self.prepare_delivery(
+                        root,
+                        work,
+                        env,
+                        dependencies={"dependency": {"git": row["url"], "rev": revision}},
+                        locked={
+                            "target": "host-tuple",
+                            "cargo_metadata": {
+                                "cargo": executable,
+                                "clear_env": True,
+                                "set": dict(env, CARGO_NET_OFFLINE="true"),
+                                "remove": [],
+                            },
+                        },
+                    )
+                self.assertFalse(Path(env["GIT_CONFIG_GLOBAL"]).exists())
 
     def test_only_imports_one_exact_file_rewrite_from_the_selected_git_config(self):
         env = workspace._environment(self.directory("client"))
@@ -532,26 +685,23 @@ class InstalledConsumersTests(unittest.TestCase):
 
     def test_shallow_source_cannot_replace_complete_delivery(self):
         root = self.repository()
-        rev, tree = workspace._source_revision(root, None)
         shallow = self.work / "shallow"
         workspace._git(self.work, "clone", "--depth=1", root.as_uri(), str(shallow))
         task = self.directory("task")
         with self.assertRaisesRegex(ValueError, "complete local mirror or bundle"):
-            rust_git._prepare_git_delivery(
-                shallow, task, workspace._environment(task), GIT_URL, rev, tree
-            )
+            self.prepare_delivery(root, task, workspace._environment(task), source=shallow)
         self.assertFalse((task / "sdk.git").exists())
 
     def test_default_manifest_uses_only_the_verified_git_dependency_inputs(self):
+        root = self.repository()
         fixture = self.directory("consumer")
         packages = ("preset-documents", "preset-documents-file-io")
-        revision = "a" * 40
-        pins = {
-            "git": dict.fromkeys(packages, git_package_identity(GIT_URL, revision)),
-            "registry": {},
-        }
-
-        manifest = tomllib.loads(rust_git._rust_manifest(fixture, type(self).verifier, pins))
+        revision, _ = workspace._source_revision(root, None)
+        task = self.directory("task")
+        generated = self.prepare_delivery(
+            root, task, workspace._environment(task), packages=packages
+        )
+        manifest = tomllib.loads(f"{rust_git._rust_manifest_header(fixture)}\n\n{generated}")
 
         self.assertEqual(
             manifest["package"],
@@ -564,6 +714,8 @@ class InstalledConsumersTests(unittest.TestCase):
         self.assertEqual(list(fixture.iterdir()), [])
 
     def test_manifest_preserves_fixture_features_and_renders_exact_optional_and_registry_pins(self):
+        root = self.repository()
+        source, row = self.dependency_repository()
         fixture = self.directory("consumer")
         template = fixture / "Cargo.toml.in"
         template.write_text(
@@ -574,17 +726,26 @@ class InstalledConsumersTests(unittest.TestCase):
             encoding="utf-8",
         )
         packages = ("recognition", "rendering")
-        revision = "a" * 40
-        dependency = "b" * 40
+        revision, _ = workspace._source_revision(root, None)
+        dependency = row["revision"]
         registry = {"tokio": {"version": "=1.54.1", "features": ["macros", "rt"]}}
         pins = {
             "git": dict.fromkeys(packages, git_package_identity(GIT_URL, revision))
             | {"dependency": git_package_identity(DEPENDENCY_URL, dependency)},
             "registry": registry,
         }
-        manifest = tomllib.loads(
-            rust_git._rust_manifest(fixture, type(self).verifier, pins, optional=("rendering",))
+        task = self.directory("task")
+        generated = self.prepare_delivery(
+            root,
+            task,
+            workspace._environment(task),
+            packages=packages,
+            dependencies={"dependency": {"git": DEPENDENCY_URL, "rev": dependency}},
+            dependency_sources={DEPENDENCY_URL: source},
+            pins=pins,
+            optional=["rendering"],
         )
+        manifest = tomllib.loads(f"{rust_git._rust_manifest_header(fixture)}\n\n{generated}")
 
         self.assertEqual(manifest["package"]["default-run"], "selected")
         self.assertEqual(manifest["workspace"], {"resolver": "3"})
@@ -605,8 +766,6 @@ class InstalledConsumersTests(unittest.TestCase):
         template = fixture / "Cargo.toml.in"
         package = '[package]\nname = "outside-client"\nversion = "0.0.0"\nedition = "2024"\n'
         workspace = "[workspace]\n"
-        verifier = Mock(side_effect=AssertionError("A redirected fixture reached generation"))
-        pins = {"git": {"producer": git_package_identity(GIT_URL, "a" * 40)}, "registry": {}}
         for invalid in (
             package,
             package + 'workspace = "../developer"\n' + workspace,
@@ -622,7 +781,7 @@ class InstalledConsumersTests(unittest.TestCase):
             with self.subTest(manifest=invalid):
                 template.write_text(invalid, encoding="utf-8")
                 with self.assertRaises(ValueError):
-                    rust_git._rust_manifest(fixture, verifier, pins)
+                    rust_git._rust_manifest_header(fixture)
 
     def test_rust_metadata_rejects_a_manifest_outside_the_client_and_fresh_cache(self):
         client, cache = self.directory("client"), self.directory("cargo-home")
@@ -856,8 +1015,6 @@ class InstalledConsumersTests(unittest.TestCase):
         report = self.work / "features.json"
         actions, caches = [], set()
         geometry_issue = None
-        verifier = Mock(wraps=type(self).verifier)
-        self.prepare_verifier.return_value = verifier
         original = rust_git._run_rust
 
         def edge(name, kind=None):
@@ -958,8 +1115,8 @@ class InstalledConsumersTests(unittest.TestCase):
 
         check()
         self.assertEqual(
-            [call.args[0] for call in verifier.call_args_list],
-            ["fixture-dependencies", *(["verify"] * (1 + len(modes)))],
+            self.operations,
+            ["setup", *(["verify"] * (1 + len(modes)))],
         )
         self.assertEqual(actions.count("fetch"), 1)
         self.assertEqual(len(caches), 1)
@@ -1017,8 +1174,6 @@ class InstalledConsumersTests(unittest.TestCase):
         report = self.work / "evidence.json"
         events = []
         work_dirs = []
-        verifier = Mock(wraps=type(self).verifier)
-        self.prepare_verifier.return_value = verifier
         original = rust_git._run_rust
 
         def fake_cargo(command, *, cwd, env):
@@ -1080,10 +1235,7 @@ class InstalledConsumersTests(unittest.TestCase):
         self.assertEqual(evidence["rust"]["gitIdentity"], identity)
         self.assertEqual(evidence["rust"]["cargoLockSHA256"], hashlib.sha256(lock).hexdigest())
         self.assertEqual(events, ["-vV", "metadata", "run"])
-        self.assertEqual(
-            [call.args[0] for call in verifier.call_args_list],
-            ["fixture-dependencies", "verify"],
-        )
+        self.assertEqual(self.operations, ["setup", "verify"])
         self.assertTrue(work_dirs and not any(path.exists() for path in work_dirs))
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")
@@ -1242,11 +1394,16 @@ class InstalledConsumersTests(unittest.TestCase):
             compiler: "verified-cl.exe",
         }
 
-        def verify(operation, **options):
-            actions.append(operation)
-            return type(self).verifier(operation, **options)
+        def prepare(*args, **kwargs):
+            verifier = self.prebuilt_verifier(*args, **kwargs)
 
-        self.prepare_verifier.return_value = verify
+            def verify(operation, **options):
+                actions.append(operation)
+                return verifier(operation, **options)
+
+            return verify
+
+        self.prepare_verifier.side_effect = prepare
 
         def msvc(architecture, *, environment, target_architecture):
             self.assertEqual((architecture, target_architecture), (host, target_arch))
@@ -1458,7 +1615,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 ["-vV"]
                 + (["--print"] if host != target_arch else [])
                 + [
-                    "fixture-dependencies",
+                    "setup",
                     "metadata",
                     "verify",
                     "build",
@@ -1476,7 +1633,6 @@ class InstalledConsumersTests(unittest.TestCase):
             patch.object(windows, "host_architecture", return_value="arm64"),
             patch.object(windows, "native_msvc_environment", return_value=({"PATH": ""}, None)),
             patch.object(shutil, "which", return_value="prepared-cargo"),
-            patch.object(rust_git, "_prepare_git_delivery") as delivery,
             self.assertRaisesRegex(ValueError, "compiler host must match"),
         ):
             rust_git._run_rust(
@@ -1493,4 +1649,4 @@ class InstalledConsumersTests(unittest.TestCase):
                 ),
                 windows_architecture="arm64",
             )
-        delivery.assert_not_called()
+        self.prepare_verifier.assert_not_called()

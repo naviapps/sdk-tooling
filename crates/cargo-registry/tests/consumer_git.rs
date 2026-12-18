@@ -1,15 +1,17 @@
 use flate2::{Compression, write::ZlibEncoder};
-use serde_json::{Value, json};
+use sdk_cargo_registry::{Result, verify_inherited_notice};
 use std::{
-    env,
     ffi::OsStr,
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    slice,
 };
 use tempfile::TempDir;
+
+#[path = "support/git_consumer.rs"]
+mod fixture;
+
+use fixture::{commit, git, head, init, write};
 
 const DIRECTORY: &str = "ThirdParty/LicenseKit";
 const LICENSE: &str = "ThirdParty/LicenseKit/LICENSE";
@@ -42,7 +44,7 @@ impl Repositories {
         }
     }
 
-    fn verify(&self) -> Output {
+    fn verify(&self) -> Result<()> {
         verify_notice(
             &self.producer,
             &head(&self.producer),
@@ -52,89 +54,18 @@ impl Repositories {
     }
 }
 
-fn init(path: &Path) -> PathBuf {
-    fs::create_dir(path).unwrap();
-    git(
-        path,
-        ["init", "--quiet", "--object-format=sha1", "--template="],
-    );
-    PathBuf::from(git(path, ["rev-parse", "--show-toplevel"]))
-}
-
-fn git(root: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> String {
-    let null = if cfg!(windows) { "nul" } else { "/dev/null" };
-    let mut command = Command::new("git");
-    for (name, _) in env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            command.env_remove(name);
-        }
-    }
-    let output = command
-        .current_dir(root)
-        .env("GIT_CONFIG_GLOBAL", null)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args([
-            "-c",
-            &format!("core.hooksPath={null}"),
-            "-c",
-            "core.longpaths=true",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "user.name=SDK Tooling Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{command:?}: {output:?}");
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .trim_end()
-        .to_owned()
-}
-
-fn write(root: &Path, relative: &str, data: &[u8]) {
-    let path = root.join(relative);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, data).unwrap();
-}
-
-fn commit(root: &Path) {
-    git(root, ["add", "--all"]);
-    git(root, ["commit", "--quiet", "-m", "Fixture"]);
-}
-
-fn head(root: &Path) -> String {
-    git(root, ["rev-parse", "HEAD"])
-}
-
 fn verify_notice(
     producer: &Path,
     revision: &str,
     upstream: &Path,
     upstream_revision: &str,
-) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_sdk-cargo-registry"))
-        .current_dir(producer)
-        .args(["verify-inherited-notice", revision])
-        .arg(upstream)
-        .args([upstream_revision, DIRECTORY])
-        .output()
-        .unwrap()
+) -> Result<()> {
+    verify_inherited_notice(producer, revision, upstream, upstream_revision, DIRECTORY)
 }
 
-fn assert_rejected(output: Output, message: &str) {
-    assert!(!output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.starts_with("Registry notices: "), "{stderr}");
-    assert!(stderr.contains(message), "{stderr}");
+fn assert_rejected(result: Result<()>, message: &str) {
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(message), "{error}");
 }
 
 #[test]
@@ -178,9 +109,7 @@ fn matches_binary_notices_at_the_pinned_bare_revision() {
         &mirror,
         &upstream_revision,
     );
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    output.unwrap();
 
     write(&repositories.producer, "README.md", b"Later producer\n");
     commit(&repositories.producer);
@@ -315,233 +244,4 @@ fn rejects_modified_worktree_bytes_even_when_git_status_is_clean() {
         ""
     );
     assert_rejected(repositories.verify(), "bytes differ from the pinned commit");
-}
-
-const GIT_URL: &str = "https://example.invalid/dependency.git";
-const MANIFEST: &str = "crates/private/Cargo.toml";
-
-struct Resolver {
-    _temp: TempDir,
-    workspace: PathBuf,
-    checkout: PathBuf,
-    revision: String,
-    package: Value,
-}
-
-impl Resolver {
-    fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let checkout = init(&temp.path().join("checkout"));
-        let workspace = temp.path().join("workspace");
-        write(
-            &checkout,
-            MANIFEST,
-            b"[package]\nname = 'private-dep'\nversion = '1.2.3'\n",
-        );
-        write(
-            &checkout,
-            "crates/private/src/lib.rs",
-            b"// Original source\n",
-        );
-        commit(&checkout);
-        let revision = head(&checkout);
-        let source = format!("git+{GIT_URL}?rev={revision}#{revision}");
-        let lock = format!(
-            "version = 4\n\n[[package]]\nname = 'private-dep'\nversion = '1.2.3'\nsource = '{source}'\n"
-        );
-        write(&workspace, "Cargo.lock", lock.as_bytes());
-        let package = json!({
-            "name": "private-dep",
-            "version": "1.2.3",
-            "source": source,
-            "manifest_path": checkout.join(MANIFEST),
-        });
-        Self {
-            _temp: temp,
-            workspace,
-            checkout,
-            revision,
-            package,
-        }
-    }
-
-    fn resolve(&self, packages: &[Value]) -> Output {
-        self.resolve_dependencies(packages, &["private-dep"])
-    }
-
-    fn resolve_dependencies(&self, packages: &[Value], names: &[&str]) -> Output {
-        let metadata = json!({"workspace_root": self.workspace, "packages": packages});
-        let request = json!({
-            "metadata": metadata.to_string(),
-            "dependencies": names.iter().map(|name| (
-                name.to_string(), json!({"git": GIT_URL, "rev": self.revision})
-            )).collect::<serde_json::Map<_, _>>(),
-        });
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sdk-cargo-registry"))
-            .current_dir(&self.workspace)
-            .arg("resolve-git-checkouts")
-            .env("GIT_DIR", self.workspace.join("missing.git"))
-            .env("GIT_CONFIG_COUNT", "invalid")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        serde_json::to_writer(child.stdin.take().unwrap(), &request).unwrap();
-        child.wait_with_output().unwrap()
-    }
-
-    fn second_package(&self, checkout: &Path) -> Value {
-        let mut package = self.package.clone();
-        package["name"] = json!("second-dep");
-        package["manifest_path"] = json!(checkout.join(MANIFEST));
-        let lock_path = self.workspace.join("Cargo.lock");
-        let lock = fs::read_to_string(lock_path).unwrap();
-        let additional = lock
-            .split_once("[[package]]")
-            .unwrap()
-            .1
-            .replace("private-dep", "second-dep");
-        let lock = format!("{lock}\n[[package]]{additional}");
-        write(&self.workspace, "Cargo.lock", lock.as_bytes());
-        package
-    }
-}
-
-#[test]
-fn resolves_the_root_of_a_dirty_checkout_with_a_nested_crate() {
-    let resolver = Resolver::new();
-    write(
-        &resolver.checkout,
-        "crates/private/src/lib.rs",
-        b"// Dirty source\n",
-    );
-    let mut sibling = resolver.package.clone();
-    sibling["name"] = json!("sibling-dep");
-    sibling["source"] = json!("git+https://example.invalid/sibling.git?branch=main#ignored");
-    let output = resolver.resolve(&[sibling, resolver.package.clone()]);
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    let checkouts: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(checkouts, json!({(GIT_URL): resolver.checkout}));
-}
-
-#[test]
-fn packages_from_one_url_must_use_the_same_checkout() {
-    let resolver = Resolver::new();
-    #[cfg(windows)]
-    let alias = resolver.checkout.with_file_name("cHeCkOuT");
-    #[cfg(not(windows))]
-    let alias = &resolver.checkout;
-    let mut second = resolver.second_package(alias.as_ref());
-    let names = ["private-dep", "second-dep"];
-    let output = resolver.resolve_dependencies(&[resolver.package.clone(), second.clone()], &names);
-    assert!(output.status.success(), "{output:?}");
-    let checkouts: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(checkouts, json!({(GIT_URL): resolver.checkout}));
-
-    let clone = resolver.workspace.join("other");
-    git(
-        &resolver.workspace,
-        [
-            OsStr::new("clone"),
-            OsStr::new("--quiet"),
-            OsStr::new("--no-local"),
-            OsStr::new("--"),
-            resolver.checkout.as_os_str(),
-            clone.as_os_str(),
-        ],
-    );
-    second["manifest_path"] = json!(clone.join(MANIFEST));
-    assert_rejected(
-        resolver.resolve_dependencies(&[resolver.package.clone(), second], &names),
-        "Each Cargo Git repository requires one resolved checkout",
-    );
-}
-
-#[test]
-fn requires_one_exact_immutable_metadata_and_lock_identity() {
-    let resolver = Resolver::new();
-    let mut package = resolver.package.clone();
-    let branch_source = package["source"]
-        .as_str()
-        .unwrap()
-        .replace("?rev=", "?branch=");
-    for source in [Value::Null, json!(branch_source)] {
-        package["source"] = source;
-        assert_rejected(
-            resolver.resolve(slice::from_ref(&package)),
-            "metadata must select one immutable private-dep dependency",
-        );
-    }
-    assert_rejected(
-        resolver.resolve(&[resolver.package.clone(), package]),
-        "metadata must select one immutable private-dep dependency",
-    );
-
-    let mut package = resolver.package.clone();
-    package["version"] = json!("9.0.0");
-    assert_rejected(resolver.resolve(&[package]), "no exact Cargo.lock identity");
-}
-
-#[test]
-fn rejects_checkout_head_at_another_commit() {
-    let resolver = Resolver::new();
-    git(
-        &resolver.checkout,
-        [
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "Another revision",
-        ],
-    );
-    assert_rejected(
-        resolver.resolve(slice::from_ref(&resolver.package)),
-        "checkout for private-dep differs from its pinned revision",
-    );
-}
-
-#[test]
-fn rejects_missing_manifests_and_manifests_outside_a_checkout() {
-    let resolver = Resolver::new();
-    let mut package = resolver.package.clone();
-    package["manifest_path"] = json!(resolver.checkout.join("missing/Cargo.toml"));
-    assert_rejected(
-        resolver.resolve(slice::from_ref(&package)),
-        "must have an ordinary manifest",
-    );
-
-    write(&resolver.workspace, "Cargo.toml", b"[workspace]\n");
-    package["manifest_path"] = json!(resolver.workspace.join("Cargo.toml"));
-    assert_rejected(
-        resolver.resolve(&[package]),
-        "checkout for private-dep differs",
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn rejects_linked_manifests_and_linked_ancestors() {
-    use std::os::unix::fs::symlink;
-
-    let resolver = Resolver::new();
-    let mut package = resolver.package.clone();
-    let manifest = resolver.checkout.join(MANIFEST);
-    let linked_file = resolver.workspace.join("Cargo.toml");
-    symlink(&manifest, &linked_file).unwrap();
-    package["manifest_path"] = json!(linked_file);
-    assert_rejected(
-        resolver.resolve(slice::from_ref(&package)),
-        "must have an ordinary manifest",
-    );
-
-    let linked_crate = resolver.workspace.join("linked");
-    symlink(manifest.parent().unwrap(), &linked_crate).unwrap();
-    package["manifest_path"] = json!(linked_crate.join("Cargo.toml"));
-    assert_rejected(
-        resolver.resolve(&[package]),
-        "checkout for private-dep differs",
-    );
 }

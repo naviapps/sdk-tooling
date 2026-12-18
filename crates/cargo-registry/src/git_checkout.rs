@@ -164,13 +164,18 @@ fn inspect_with_input(
     input: Option<Vec<u8>>,
     git: &Path,
 ) -> Result<Vec<u8>> {
+    let mut command = isolated_command(git, root);
+    command.args(arguments);
+    capture(command, operation, input)
+}
+
+pub(super) fn isolated_command(git: &Path, root: &Path) -> Command {
     let mut command = Command::new(git);
     command
         .current_dir(root)
         .arg("-c")
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .args(["-c", "core.fsmonitor=false", "-c", "core.longpaths=true"])
-        .args(arguments)
         .stderr(Stdio::null());
     for (name, _) in env::vars_os() {
         if name
@@ -190,5 +195,5 @@ fn inspect_with_input(
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_TERMINAL_PROMPT", "0"),
     ]);
-    capture(command, operation, input)
+    command
 }

@@ -3,26 +3,48 @@ use crate::{
     git_build::{check_blob, inventory, tree_name, tree_records},
     git_checkout,
     graph::{self, CargoMetadata},
+    inspection::capture,
     is_link, read_workspace_lock,
+    remote::require_canonical_git_url,
     workspace::input_file,
 };
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs,
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
 #[derive(Deserialize)]
-struct CheckoutRequest {
-    metadata: Option<String>,
-    cargo_metadata: Option<CargoMetadata>,
-    target: Option<String>,
+#[serde(deny_unknown_fields)]
+pub(super) struct Delivery {
+    producer_root: PathBuf,
+    source: PathBuf,
+    url: String,
+    revision: String,
+    tree: Option<String>,
     dependencies: BTreeMap<String, Pin>,
+    dependency_sources: Option<BTreeMap<String, PathBuf>>,
+    require_dependency_head: bool,
+    locked: Option<LockedDonors>,
+    inherited_notice: Option<(String, String)>,
+    work_uri: String,
+    pub(super) pins: crate::installed_consumer::Pins,
+    pub(super) optional: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockedDonors {
+    cargo_metadata: CargoMetadata,
+    target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Pin {
     pub(super) git: String,
     pub(super) rev: String,
@@ -42,18 +64,239 @@ struct Package {
     manifest_path: PathBuf,
 }
 
-/// Locate the locked Git sources already available for an installed consumer.
-/// A checkout may be dirty because delivery reads only the verified Git objects.
-pub fn resolve_git_checkouts(cwd: &Path, input: &[u8]) -> Result<BTreeMap<String, PathBuf>> {
-    let request: CheckoutRequest =
-        serde_json::from_slice(input).map_err(|_| "Invalid Cargo Git checkout request")?;
-    let root = cwd.canonicalize()?;
-    let metadata = match (request.metadata, request.cargo_metadata, request.target) {
-        (Some(document), None, None) => document.into_bytes(),
-        (None, Some(cargo), Some(target)) => cargo.output(cwd, &target)?,
-        _ => return Err("Select exactly one source of Cargo Git metadata".into()),
+impl Delivery {
+    pub(super) fn prepare(&self, work: &Path) -> Result<()> {
+        require_canonical_git_url(&self.url)?;
+        if !git_checkout::is_commit_id(&self.revision)
+            || self
+                .tree
+                .as_deref()
+                .is_some_and(|tree| !git_checkout::is_commit_id(tree))
+        {
+            return Err("Git delivery requires a full immutable commit and tree ID".into());
+        }
+        let work_uri = self.work_uri.trim_end_matches('/');
+        if !work_uri.starts_with("file:///")
+            || !work_uri
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b":/%._~-".contains(&byte))
+        {
+            return Err("Expected a local file URI for the Rust consumer workspace".into());
+        }
+        if let Some((package, _)) = &self.inherited_notice
+            && !self.dependencies.contains_key(package)
+        {
+            return Err("Select an additional Git dependency for the inherited notice".into());
+        }
+
+        let mut repositories = BTreeMap::new();
+        for pin in self.dependencies.values() {
+            require_canonical_git_url(&pin.git)?;
+            if !git_checkout::is_commit_id(&pin.rev) {
+                return Err("Cargo Git dependencies require full immutable revisions".into());
+            }
+            if pin.git == self.url {
+                return Err(
+                    "The additional SDK Git dependency duplicates the producer repository".into(),
+                );
+            }
+            if repositories
+                .insert(pin.git.as_str(), pin.rev.as_str())
+                .is_some_and(|rev| rev != pin.rev)
+            {
+                return Err("Each SDK Git URL needs one exact revision".into());
+            }
+        }
+        let locked;
+        let sources = match (&self.dependency_sources, &self.locked) {
+            (Some(sources), None) => sources,
+            (None, Some(donors)) if !repositories.is_empty() => {
+                let root = self.producer_root.canonicalize()?;
+                let metadata = donors
+                    .cargo_metadata
+                    .output(&self.producer_root, &donors.target)?;
+                locked = resolve_pinned_checkouts(
+                    &root,
+                    &metadata,
+                    &self.dependencies,
+                    Path::new("git"),
+                )?;
+                &locked
+            }
+            (None, _) if repositories.is_empty() => &BTreeMap::new(),
+            _ => return Err("Supply each SDK Git source once as HTTPS_URL=PATH".into()),
+        };
+        if !sources
+            .keys()
+            .map(String::as_str)
+            .eq(repositories.keys().copied())
+        {
+            return Err("Supply each SDK Git source once as HTTPS_URL=PATH".into());
+        }
+
+        let mut identities = BTreeSet::from([delivery_identity(&self.source)?]);
+        prepare_mirror(
+            work,
+            &self.source,
+            "sdk.git",
+            &self.revision,
+            self.tree.as_deref(),
+            false,
+        )?;
+        let mut rewrites = format!("[url \"{work_uri}/sdk.git\"]\n  insteadOf = {}\n", self.url);
+        for (index, (url, revision)) in repositories.into_iter().enumerate() {
+            let source = &sources[url];
+            if !identities.insert(delivery_identity(source)?) {
+                return Err("Each SDK Git repository requires a distinct delivery".into());
+            }
+            let name = format!("dependency-{index}.git");
+            prepare_mirror(
+                work,
+                source,
+                &name,
+                revision,
+                None,
+                self.require_dependency_head || self.locked.is_some(),
+            )?;
+            if let Some((package, directory)) = &self.inherited_notice
+                && self.dependencies[package].git == url
+            {
+                verify_inherited_notice(
+                    &self.producer_root,
+                    &self.revision,
+                    &work.join(&name),
+                    revision,
+                    directory,
+                )?;
+            }
+            writeln!(rewrites, "[url \"{work_uri}/{name}\"]\n  insteadOf = {url}")?;
+        }
+        // Publish the rewrites only after every mirror and inherited notice is admitted.
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(work.join("gitconfig"))
+            .map_err(|error| {
+                format!("Cannot create private Rust consumer Git configuration: {error}")
+            })?
+            .write_all(rewrites.as_bytes())?;
+        Ok(())
+    }
+}
+
+fn prepare_mirror(
+    work: &Path,
+    source: &Path,
+    name: &str,
+    revision: &str,
+    tree: Option<&str>,
+    require_head: bool,
+) -> Result<()> {
+    let metadata = fs::metadata(source)?;
+    if !source.is_absolute() || !(metadata.is_dir() || metadata.is_file()) {
+        return Err("Git delivery requires a local repository or bundle".into());
+    }
+    let git = |directory: &Path| {
+        let mut command = git_checkout::isolated_command(Path::new("git"), directory);
+        command
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("XDG_CONFIG_HOME", work.join("config"));
+        command
     };
-    resolve_pinned_checkouts(&root, &metadata, &request.dependencies, Path::new("git"))
+    if metadata.is_dir() {
+        let mut command = git(source);
+        command.args(["rev-parse", "--is-shallow-repository"]);
+        if str::from_utf8(&capture(command, "Git source history", None)?)?.trim_end() == "true" {
+            return Err("A shallow Git source needs a complete local mirror or bundle".into());
+        }
+    }
+    let mut command = git(work);
+    command
+        .args(["clone", "--bare", "--no-local", "--"])
+        .arg(source)
+        .arg(name);
+    capture(command, "Git delivery clone", None)?;
+
+    let mirror = work.join(name);
+    let mut command = git(&mirror);
+    command
+        .args(["rev-parse", "--is-shallow-repository"])
+        .arg(format!("{revision}^{{commit}}"))
+        .arg(format!("{revision}^{{tree}}"));
+    if require_head {
+        command.arg("HEAD^{commit}");
+    }
+    let output = capture(command, "Git delivery identity", None)?;
+    let mut objects = str::from_utf8(&output)?.lines();
+    if objects.next() != Some("false") {
+        return Err("The local Git delivery must contain complete history".into());
+    }
+    let mut command = git(&mirror);
+    command.args(["fsck", "--full", "--no-reflogs"]);
+    capture(command, "Git delivery integrity", None)?;
+
+    let actual_revision = objects.next();
+    let actual_tree = objects.next();
+    if actual_revision != Some(revision)
+        || actual_tree.is_none()
+        || tree.is_some_and(|tree| Some(tree) != actual_tree)
+    {
+        return Err("The local Git delivery differs from the clean producer commit/tree".into());
+    }
+    if require_head && objects.next() != Some(revision) {
+        return Err("The local Git mirror HEAD differs from the SDK Git pin".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn delivery_identity(path: &Path) -> io::Result<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino().into()))
+}
+
+#[cfg(windows)]
+fn delivery_identity(path: &Path) -> io::Result<(u64, u128)> {
+    use std::{
+        mem::MaybeUninit,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+
+    let file = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut extended = MaybeUninit::<FILE_ID_INFO>::uninit();
+    // The file owns the live handle and the arguments describe a writable result buffer.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            extended.as_mut_ptr().cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+    {
+        let extended = unsafe { extended.assume_init() };
+        return Ok((
+            extended.VolumeSerialNumber,
+            u128::from_le_bytes(extended.FileId.Identifier),
+        ));
+    }
+    let mut legacy = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), legacy.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let legacy = unsafe { legacy.assume_init() };
+    Ok((
+        legacy.dwVolumeSerialNumber.into(),
+        (u128::from(legacy.nFileIndexHigh) << 32) | u128::from(legacy.nFileIndexLow),
+    ))
 }
 
 pub(super) fn resolve_pinned_checkouts(
@@ -246,3 +489,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod checkout_tests;
