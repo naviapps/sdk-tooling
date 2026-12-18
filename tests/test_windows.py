@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import json
 import os
 import shutil
@@ -12,7 +13,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sdk_tooling import (
-    runtime_notices,
     rust_tools,
     windows,
     windows_delivery,
@@ -461,17 +461,23 @@ class WindowsPublicationTests(unittest.TestCase):
         sysroot = root / "sysroot"
         sysroot.mkdir()
         (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.99.1"\n')
-        runtime = {name: f"Rust {name}\r\n".encode() for name in runtime_notices.RUNTIME_NOTICES}
+        library_notice = "COPYRIGHT-library.html"
+        runtime = {
+            name: f"Rust {name}\r\n".encode()
+            for name in ("LICENSE-APACHE", "LICENSE-MIT", "COPYRIGHT", library_notice)
+        }
         manifest = {
             "version": "1.99.1",
             "provenance": {
-                "repository": runtime_notices.RUST_REPOSITORY,
+                "repository": "https://github.com/rust-lang/rust",
                 "revision": FIXTURE_COMPILER_REVISION,
             },
-            "files": {name: runtime_notices.notice_record(data) for name, data in runtime.items()},
+            "files": {
+                name: {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                for name, data in runtime.items()
+            },
         }
         runtime["provenance.json"] = json.dumps(manifest).encode()
-        library_notice = runtime_notices.LIBRARY_NOTICE
         original = {
             "LICENSE": b"retained\n",
             "ThirdParty/notice.txt": b"original\r\nnotice",

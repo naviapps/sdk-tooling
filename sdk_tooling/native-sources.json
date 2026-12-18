@@ -8,10 +8,7 @@
   "macos-inspector": "crates/macos-inspector/src/lib.rs",
   "manifest": "sdk_tooling/manifest.py",
   "pe-header": "crates/pe_header.rs",
-  "runtime-notices": "sdk_tooling/runtime_notices.py",
-  "rust-copyright": "sdk_tooling/rust-notices/1.100.0/COPYRIGHT",
-  "rust-license-apache": "sdk_tooling/rust-notices/1.100.0/LICENSE-APACHE",
-  "rust-license-mit": "sdk_tooling/rust-notices/1.100.0/LICENSE-MIT",
+  "rust-provenance": "sdk_tooling/rust-notices/1.100.0/provenance.json",
   "rust-tools": "sdk_tooling/rust_tools.py",
   "windows-msvc": "sdk_tooling/windows_msvc.py",
   "windows-pe": "crates/windows-pe/src/lib.rs"

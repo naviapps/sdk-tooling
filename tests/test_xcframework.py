@@ -826,7 +826,6 @@ class NativeInputsTests(unittest.TestCase):
             "registry_notices.py",
             "registry_sources.py",
             "rust_tools.py",
-            "runtime_notices.py",
         }
         windows_sources = {"windows.py", "windows_msvc.py", "workspaces.py"}
         for name in expected_shared | windows_sources | {"xcframework.py", "macos_framework.py"}:
@@ -1003,7 +1002,6 @@ class NativeInputsTests(unittest.TestCase):
                 "git_context.py",
                 "registry_notices.py",
                 "registry_sources.py",
-                "runtime_notices.py",
             ):
                 (package / name).write_text("new shared helper", encoding="utf-8")
                 self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)

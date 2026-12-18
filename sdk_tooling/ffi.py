@@ -83,7 +83,6 @@ def tool_input_hashes(*platform_sources):
         package / "native_plan.py",
         package / "registry_notices.py",
         package / "registry_sources.py",
-        package / "runtime_notices.py",
     )
     return (
         hashes([*shared_sources, *platform_sources], package)

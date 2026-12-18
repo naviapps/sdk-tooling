@@ -657,8 +657,10 @@ Artifact verification uses the receipt without compiling the helper or
 downloading Rust source.
 
 To verify an existing snapshot without invoking a compiler, use `read_retained_in`
-in the Rust library or `read_provenance` and `verified_notice` from the pinned
-standalone `sdk_tooling/runtime_notices.py` module.
+in the Rust library. `read_bundled_manifest` uses the same catalog to verify a
+consumer-owned provenance file. For framework replay with an independently
+verified helper bundle, the `rust-provenance` role carries the canonical
+release provenance and its library notice digest.
 
 [runtime snapshots]: ../sdk_tooling/rust-notices/
 
