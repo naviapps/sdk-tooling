@@ -20,7 +20,10 @@ mod retained;
 mod snapshot;
 mod workspace;
 
-pub use git_build::{GitBuildRequest, VerifiedGitBuild, verify_git_build_sources};
+pub use git_build::{
+    GitBuildRequest, GitNoticeRequest, VerifiedGitBuild, verify_git_build_sources,
+    verify_git_package_notices,
+};
 #[doc(hidden)]
 pub use graph::select_graphs;
 pub use retained::{
@@ -51,7 +54,7 @@ pub struct PackageRequest<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
-    /// The portable path within the crate archive or Git checkout.
+    /// The portable path relative to the verified archive, checkout or workspace.
     pub path: String,
     pub contents: Vec<u8>,
 }

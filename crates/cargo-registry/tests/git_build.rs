@@ -1,4 +1,7 @@
-use sdk_cargo_registry::{GitBuildRequest, Notice, PackageRequest, verify_git_build_sources};
+use sdk_cargo_registry::{
+    GitBuildRequest, GitNoticeRequest, Notice, PackageRequest, VerifiedPackage,
+    verify_git_build_sources, verify_git_package_notices,
+};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -21,40 +24,42 @@ struct Checkout {
 
 impl Checkout {
     fn new(name: &'static str) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join(name);
+        let manifest = format!("[package]\nname = '{name}'\nversion = '1.0.0'\n");
+        Self::with_files(
+            name,
+            CRATE_PATH,
+            &[
+                ("Cargo.toml", b"[workspace]\nmembers = ['crates/member']\n"),
+                (CONFIG, b"[build]\njobs = 1\n"),
+                (NOTICE, ORIGINAL),
+                (MEMBER_INPUT, b"Embedded input"),
+                (".gitignore", b"**/extra-input\n.cargo/config\n"),
+                ("crates/member/Cargo.toml", manifest.as_bytes()),
+            ],
+        )
+    }
+
+    fn with_files(name: &'static str, directory: &str, files: &[(&str, &[u8])]) -> Self {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = tempdir.path().join(name);
         fs::create_dir(&root).unwrap();
         git(&root, &["init", "--object-format=sha1"]);
         // Use Git's ordinary absolute path even when the system temp path is aliased.
         let root = PathBuf::from(git(&root, &["rev-parse", "--show-toplevel"]));
-        let manifest = root.join(CRATE_PATH).join("Cargo.toml");
-        for (path, bytes) in [
-            (
-                "Cargo.toml",
-                b"[workspace]\nmembers = ['crates/member']\n".as_slice(),
-            ),
-            (CONFIG, b"[build]\njobs = 1\n"),
-            (NOTICE, ORIGINAL),
-            (MEMBER_INPUT, b"Embedded input"),
-            (".gitignore", b"**/extra-input\n.cargo/config\n"),
-        ] {
+        for (path, bytes) in files {
             write(&root.join(path), bytes);
         }
-        write(
-            &manifest,
-            format!("[package]\nname = '{name}'\nversion = '1.0.0'\n").as_bytes(),
-        );
         git(&root, &["add", "."]);
         git(&root, &["commit", "-m", "Fixture"]);
         let revision = git(&root, &["rev-parse", "HEAD"]);
         let source = format!("git+https://example.invalid/{name}.git?rev={revision}#{revision}");
         write(&root.join(".cargo-ok"), b"untracked Cargo marker");
         Self {
-            _directory: directory,
+            _directory: tempdir,
+            manifest: root.join(directory).join("Cargo.toml"),
             root,
             name,
             source,
-            manifest,
         }
     }
 
@@ -64,14 +69,25 @@ impl Checkout {
         required_files: &'a [String],
     ) -> GitBuildRequest<'a> {
         GitBuildRequest {
-            package: PackageRequest {
-                name: self.name,
-                version: "1.0.0",
-                source: &self.source,
-                manifest_path: &self.manifest,
-            },
+            package: self.package(),
             optional_files,
             required_files,
+        }
+    }
+
+    fn package(&self) -> PackageRequest<'_> {
+        PackageRequest {
+            name: self.name,
+            version: "1.0.0",
+            source: &self.source,
+            manifest_path: &self.manifest,
+        }
+    }
+
+    fn notice_request<'a>(&'a self, license_file: Option<&'a str>) -> GitNoticeRequest<'a> {
+        GitNoticeRequest {
+            package: self.package(),
+            license_file,
         }
     }
 
@@ -241,4 +257,252 @@ fn checks_the_full_crate_and_the_exact_lock_identity() {
             .to_string()
             .contains("bytes differ")
     );
+}
+
+const MEMBER: &str = "outer/nested/crates/member";
+const SIBLING: &str = "outer/nested/crates/sibling/Cargo.toml";
+const RELATIVE_LICENSE: &str = "../../legal/terms.txt";
+const DECLARED: &[u8] = b"Declared original\r\n\xff";
+
+fn notice_checkout() -> Checkout {
+    Checkout::with_files(
+        "member",
+        MEMBER,
+        &[
+            ("Cargo.toml", b"[workspace]\n"),
+            ("LICENSE", b"Outer workspace notice"),
+            ("outer/nested/Cargo.toml", b"[workspace]\n"),
+            ("outer/nested/License.Apache", ORIGINAL),
+            ("outer/nested/Notice-empty", b""),
+            ("outer/nested/LiCeNcE", b"Different prefix"),
+            ("outer/nested/NOTICE-DIRECTORY/README", b"Not a file"),
+            ("outer/nested/legal/terms.txt", DECLARED),
+            ("outer/nested/legal/COPYING", b"Not at workspace root"),
+            (
+                "outer/nested/crates/member/Cargo.toml",
+                b"[package]\nname = 'member'\nversion = '1.0.0'\n[workspace]\n",
+            ),
+            (
+                "outer/nested/crates/member/vendor/Copyright.txt",
+                b"Member notice",
+            ),
+            (
+                "outer/nested/crates/member/vendor/licence.txt",
+                b"Different prefix",
+            ),
+            (
+                "outer/nested/crates/member/NOTICE-DIRECTORY/README",
+                b"Basename does not match",
+            ),
+            (SIBLING, b"[package]\nname = 'sibling'\nversion = '1.0.0'\n"),
+            (
+                "outer/nested/crates/sibling/vendor/CoPYiNG",
+                b"Sibling notice",
+            ),
+            (
+                ".gitignore",
+                b"/outer/nested/crates/Cargo.toml\n/outer/nested/legal/local.txt\n",
+            ),
+        ],
+    )
+}
+
+fn originals(package: &VerifiedPackage) -> Vec<(&str, &[u8])> {
+    package
+        .notices
+        .iter()
+        .map(|notice| (notice.path.as_str(), notice.contents.as_slice()))
+        .collect()
+}
+
+#[test]
+fn captures_git_notices_in_workspace_paths_and_request_order() {
+    let shared = notice_checkout();
+    let standalone = Checkout::with_files(
+        "standalone",
+        "crates/standalone",
+        &[
+            (
+                "Cargo.toml",
+                b"[package]\nname = 'outside'\nversion = '1.0.0'\n",
+            ),
+            ("LICENSE", b"Outside the standalone crate"),
+            (
+                "crates/standalone/Cargo.toml",
+                b"[package]\nname = 'standalone'\nversion = '1.0.0'\n[workspace]\n",
+            ),
+            ("crates/standalone/nested/NOTICE", b"Standalone notice"),
+        ],
+    );
+    let lock = shared.lock_entry()
+        + &standalone.lock_entry()
+        + &format!(
+            "[[package]]\nname = 'sibling'\nversion = '1.0.0'\nsource = '{}'\n",
+            shared.source
+        );
+    let sibling_manifest = shared.root.join(SIBLING);
+    let absolute_license = shared.root.join("outer/nested/legal/terms.txt");
+    let captures = verify_git_package_notices(
+        lock.as_bytes(),
+        &[
+            GitNoticeRequest {
+                package: PackageRequest {
+                    name: "sibling",
+                    version: "1.0.0",
+                    source: &shared.source,
+                    manifest_path: &sibling_manifest,
+                },
+                license_file: Some(absolute_license.to_str().unwrap()),
+            },
+            standalone.notice_request(Some("")),
+            shared.notice_request(Some(RELATIVE_LICENSE)),
+            shared.notice_request(None),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        captures
+            .iter()
+            .map(|package| (package.name.as_str(), package.version.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("sibling", "1.0.0"),
+            ("standalone", "1.0.0"),
+            ("member", "1.0.0"),
+            ("member", "1.0.0"),
+        ]
+    );
+    assert_eq!(
+        originals(&captures[0]),
+        [
+            ("License.Apache", ORIGINAL),
+            ("Notice-empty", b""),
+            ("crates/sibling/vendor/CoPYiNG", b"Sibling notice"),
+            ("legal/terms.txt", DECLARED),
+        ]
+    );
+    assert_eq!(
+        originals(&captures[1]),
+        [("nested/NOTICE", b"Standalone notice".as_slice())]
+    );
+    assert_eq!(
+        originals(&captures[2]),
+        [
+            ("License.Apache", ORIGINAL),
+            ("Notice-empty", b""),
+            ("crates/member/vendor/Copyright.txt", b"Member notice"),
+            ("legal/terms.txt", DECLARED),
+        ]
+    );
+    assert_eq!(
+        originals(&captures[3]),
+        [
+            ("License.Apache", ORIGINAL),
+            ("Notice-empty", b""),
+            ("crates/member/vendor/Copyright.txt", b"Member notice"),
+        ]
+    );
+}
+
+#[test]
+fn binds_ancestor_manifests_and_selected_notice_bytes_to_git() {
+    let checkout = notice_checkout();
+    let lock = checkout.lock_entry();
+    let verify = || verify_git_package_notices(lock.as_bytes(), &[checkout.notice_request(None)]);
+    assert!(verify().is_ok());
+    for (path, replacement) in [
+        ("Cargo.toml", b"[package]\n".as_slice()),
+        ("outer/nested/Cargo.toml", b"[package]\n"),
+        ("outer/nested/License.Apache", b"Different notice"),
+    ] {
+        let original = fs::read(checkout.root.join(path)).unwrap();
+        checkout.change_without_dirty_status(path, replacement);
+        assert!(verify().is_err(), "accepted changed {path}");
+        write(&checkout.root.join(path), &original);
+    }
+    assert!(verify().is_ok());
+    let ignored_manifest = checkout.root.join("outer/nested/crates/Cargo.toml");
+    write(&ignored_manifest, b"[workspace]\n");
+    assert_eq!(
+        git(&checkout.root, &["status", "--porcelain"]),
+        "?? .cargo-ok"
+    );
+    assert!(verify().is_err(), "accepted an untracked ancestor manifest");
+    fs::remove_file(ignored_manifest).unwrap();
+    fs::remove_file(checkout.root.join("outer/nested/Cargo.toml")).unwrap();
+    assert_eq!(
+        git(&checkout.root, &["status", "--porcelain"]),
+        "?? .cargo-ok"
+    );
+    assert!(
+        verify().is_err(),
+        "accepted a missing tracked ancestor manifest"
+    );
+}
+
+#[test]
+fn requires_declared_git_license_to_be_tracked_within_workspace() {
+    let checkout = notice_checkout();
+    let lock = checkout.lock_entry();
+    write(
+        &checkout.root.join("outer/nested/legal/local.txt"),
+        b"Ignored file",
+    );
+    let outside = checkout.root.join("LICENSE");
+    for path in [
+        "../../legal/missing.txt",
+        "../../legal/local.txt",
+        "../../../../LICENSE",
+        outside.to_str().unwrap(),
+    ] {
+        assert!(
+            verify_git_package_notices(lock.as_bytes(), &[checkout.notice_request(Some(path))])
+                .is_err(),
+            "accepted {path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_links_in_declared_git_license_paths() {
+    use std::os::unix::fs::symlink;
+
+    let checkout = notice_checkout();
+    let legal = checkout.root.join("outer/nested/legal");
+    fs::create_dir(legal.join("ordinary")).unwrap();
+    symlink("terms.txt", legal.join("alias.txt")).unwrap();
+    symlink("ordinary", legal.join("alias-dir")).unwrap();
+    git(
+        &checkout.root,
+        &[
+            "add",
+            "outer/nested/legal/alias.txt",
+            "outer/nested/legal/alias-dir",
+        ],
+    );
+    git(&checkout.root, &["commit", "-m", "Link fixtures"]);
+    let revision = git(&checkout.root, &["rev-parse", "HEAD"]);
+    let checkout = Checkout {
+        source: format!("git+https://example.invalid/member.git?rev={revision}#{revision}"),
+        ..checkout
+    };
+    let lock = checkout.lock_entry();
+    assert!(
+        verify_git_package_notices(
+            lock.as_bytes(),
+            &[checkout.notice_request(Some("../../legal/ordinary/../terms.txt"))]
+        )
+        .is_ok()
+    );
+    for path in [
+        "../../legal/alias.txt",
+        "../../legal/alias-dir/../terms.txt",
+    ] {
+        assert!(
+            verify_git_package_notices(lock.as_bytes(), &[checkout.notice_request(Some(path))])
+                .is_err(),
+            "accepted {path}"
+        );
+    }
 }

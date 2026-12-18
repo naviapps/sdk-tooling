@@ -190,24 +190,30 @@ pub(crate) fn build_path(root: &Path, directory: &Path, path: &Path) -> Result<P
             component => normalized.push(component),
         }
     }
-    if let Ok(relative) = normalized.strip_prefix(root) {
-        return Ok(relative.to_owned());
+    strip_source_root(root, &normalized)
+        .map(Path::to_owned)
+        .ok_or_else(|| "Build input escapes its selected source root".into())
+}
+
+pub(super) fn strip_source_root<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative);
     }
     #[cfg(windows)]
     {
         // As in Windows pathlib, drive and directory casing does not change the
         // workspace boundary. Files are always read below the original root.
-        let mut relative = normalized.components();
+        let mut relative = path.components();
         if root.components().all(|base| {
             relative.next().is_some_and(|component| {
                 base.as_os_str().to_string_lossy().to_lowercase()
                     == component.as_os_str().to_string_lossy().to_lowercase()
             })
         }) {
-            return Ok(relative.as_path().to_owned());
+            return Some(relative.as_path());
         }
     }
-    Err("Build input escapes its selected source root".into())
+    None
 }
 
 pub(crate) fn read_input(root: &Path, path: &Path) -> Result<Option<Input>> {

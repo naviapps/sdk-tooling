@@ -121,6 +121,14 @@ pub(super) fn tree(root: &Path, revision: &str, paths: &[&str]) -> Result<Vec<u8
     inspect(root, "Git source tree", &arguments)
 }
 
+pub(super) fn top_level_tree(root: &Path, tree: &str) -> Result<Vec<u8>> {
+    inspect(
+        root,
+        "Git workspace notices",
+        &["ls-tree", "-z", "--full-tree", tree],
+    )
+}
+
 fn inspect(root: &Path, operation: &str, arguments: &[&str]) -> Result<Vec<u8>> {
     let failed =
         |reason| format!("Offline Cargo dependency inspection failed ({operation}): {reason}");

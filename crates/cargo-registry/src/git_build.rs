@@ -1,13 +1,15 @@
 use crate::{
-    Lock, LockIndex, Notice, PackageRequest, Result, git_checkout, is_link, sha256_hex,
-    workspace::{build_path, fallback_build_script, input_file, read_input},
+    Lock, LockIndex, Notice, PackageRequest, Result, VerifiedPackage, git_checkout, is_link,
+    sha256_hex,
+    workspace::{build_path, fallback_build_script, input_file, read_input, strip_source_root},
 };
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fs,
-    path::{Path, PathBuf},
+    fs, io,
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Deserialize, Serialize)]
@@ -44,6 +46,12 @@ pub struct VerifiedGitBuild {
     pub notices: Vec<Notice>,
 }
 
+/// A locked Git package and Cargo metadata's optional upstream license-file.
+pub struct GitNoticeRequest<'a> {
+    pub package: PackageRequest<'a>,
+    pub license_file: Option<&'a str>,
+}
+
 /// Verify Git build sources and capture required original notices in request order.
 ///
 /// The entire selected crate, apart from Git metadata and the untracked root
@@ -56,24 +64,7 @@ pub fn verify_git_build_sources(
     let lock = Lock::parse(lock_bytes)?;
     let selected = requests
         .iter()
-        .map(|request| {
-            let package = &request.package;
-            let manifest_path = package
-                .manifest_path
-                .to_str()
-                .ok_or("Git source names must be UTF-8")?
-                .to_owned();
-            Ok(Selection {
-                package: GitPackage {
-                    name: package.name.to_owned(),
-                    version: package.version.to_owned(),
-                    source: package.source.to_owned(),
-                    manifest_path,
-                    build_scripts: Vec::new(),
-                },
-                build: Some(request),
-            })
-        })
+        .map(|request| Selection::request(&request.package, SelectionMode::Build(request)))
         .collect::<Result<Vec<_>>>()?;
     let mut captured = capture(&lock.index(), selected, &[".git"])?;
     captured.sort_unstable_by_key(|source| source.position);
@@ -86,9 +77,66 @@ pub fn verify_git_build_sources(
         .collect())
 }
 
+/// Verify locked Git checkouts and capture each package's original notices in request order.
+///
+/// Notices include matching files recursively within the crate, top-level files in
+/// the nearest ancestor workspace, and the declared license-file. Paths are
+/// relative to that workspace, or to the crate when there is no ancestor workspace.
+/// The caller can enforce its own policy for packages without notices.
+pub fn verify_git_package_notices(
+    lock_bytes: &[u8],
+    requests: &[GitNoticeRequest<'_>],
+) -> Result<Vec<VerifiedPackage>> {
+    let lock = Lock::parse(lock_bytes)?;
+    let selected = requests
+        .iter()
+        .map(|request| {
+            Selection::request(
+                &request.package,
+                SelectionMode::Notices(request.license_file),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut captured = capture(&lock.index(), selected, &[".git"])?;
+    captured.sort_unstable_by_key(|source| source.position);
+    Ok(captured
+        .into_iter()
+        .map(|source| VerifiedPackage {
+            name: source.package.name,
+            version: source.package.version,
+            notices: source.notices,
+        })
+        .collect())
+}
+
 struct Selection<'a> {
     package: GitPackage,
-    build: Option<&'a GitBuildRequest<'a>>,
+    mode: SelectionMode<'a>,
+}
+
+enum SelectionMode<'a> {
+    Snapshot,
+    Build(&'a GitBuildRequest<'a>),
+    Notices(Option<&'a str>),
+}
+
+impl<'a> Selection<'a> {
+    fn request(package: &PackageRequest<'_>, mode: SelectionMode<'a>) -> Result<Self> {
+        Ok(Self {
+            package: GitPackage {
+                name: package.name.to_owned(),
+                version: package.version.to_owned(),
+                source: package.source.to_owned(),
+                manifest_path: package
+                    .manifest_path
+                    .to_str()
+                    .ok_or("Git source names must be UTF-8")?
+                    .to_owned(),
+                build_scripts: Vec::new(),
+            },
+            mode,
+        })
+    }
 }
 
 struct PackageScope {
@@ -97,7 +145,25 @@ struct PackageScope {
     required: BTreeSet<String>,
     manifest: Option<(String, Vec<u8>)>,
     original_paths: BTreeSet<String>,
+    notice_scope: Option<GitNoticeScope>,
     captured: CapturedSource,
+}
+
+struct GitNoticeScope {
+    workspace: PathBuf,
+    top_level: BTreeSet<String>,
+    explicit: Option<String>,
+}
+
+#[derive(Default)]
+struct NoticeInputs {
+    manifests: BTreeMap<String, Option<WorkspaceManifest>>,
+    workspace_notices: BTreeMap<PathBuf, BTreeSet<String>>,
+}
+
+struct WorkspaceManifest {
+    bytes: Vec<u8>,
+    declares_workspace: bool,
 }
 
 struct CapturedSource {
@@ -120,8 +186,14 @@ const SNAPSHOT_EXCLUDED: &[&str] = &[
 ];
 
 impl PackageScope {
-    fn new(checkout: &Path, position: usize, selection: Selection<'_>) -> Result<Self> {
-        let Selection { package, build } = selection;
+    fn new(
+        checkout: &Path,
+        revision: &str,
+        position: usize,
+        selection: Selection<'_>,
+        notice_inputs: &mut NoticeInputs,
+    ) -> Result<Self> {
+        let Selection { package, mode } = selection;
         let manifest = Path::new(&package.manifest_path).strip_prefix(checkout)?;
         let directory = manifest
             .parent()
@@ -133,6 +205,7 @@ impl PackageScope {
             required: BTreeSet::from([tree_name(manifest)?]),
             manifest: None,
             original_paths: BTreeSet::new(),
+            notice_scope: None,
             captured: CapturedSource {
                 position,
                 package,
@@ -141,12 +214,16 @@ impl PackageScope {
                 notices: Vec::new(),
             },
         };
-        if let Some(request) = build {
-            scope.original_paths = explicit_paths(request.required_files)?;
-            scope.required.extend(scope.original_paths.iter().cloned());
-            scope.extras = explicit_paths(request.optional_files)?;
-        } else {
-            scope.configure_snapshot()?;
+        match mode {
+            SelectionMode::Snapshot => scope.configure_snapshot()?,
+            SelectionMode::Build(request) => {
+                scope.original_paths = explicit_paths(request.required_files)?;
+                scope.required.extend(scope.original_paths.iter().cloned());
+                scope.extras = explicit_paths(request.optional_files)?;
+            }
+            SelectionMode::Notices(license_file) => {
+                scope.configure_notices(revision, license_file, notice_inputs)?;
+            }
         }
         scope.extras.extend(scope.required.iter().cloned());
         Ok(scope)
@@ -178,6 +255,43 @@ impl PackageScope {
         Ok(())
     }
 
+    fn configure_notices(
+        &mut self,
+        revision: &str,
+        license_file: Option<&str>,
+        inputs: &mut NoticeInputs,
+    ) -> Result<()> {
+        let checkout = &self.captured.checkout;
+        let mut workspace = self.directory.clone();
+        for ancestor in self.directory.ancestors().skip(1) {
+            let manifest = ancestor.join("Cargo.toml");
+            let name = tree_name(&manifest)?;
+            self.extras.insert(name.clone());
+            if workspace == self.directory && inputs.is_workspace(checkout, &manifest, name)? {
+                workspace = ancestor.to_owned();
+            }
+        }
+        let top_level = if workspace == self.directory {
+            BTreeSet::new()
+        } else {
+            inputs
+                .top_level_notices(checkout, revision, &workspace)?
+                .clone()
+        };
+        let explicit = license_file
+            .filter(|name| !name.is_empty())
+            .map(|name| notice_file(checkout, &self.directory, &workspace, Path::new(name)))
+            .transpose()?;
+        self.extras.extend(top_level.iter().cloned());
+        self.extras.extend(explicit.iter().cloned());
+        self.notice_scope = Some(GitNoticeScope {
+            workspace,
+            top_level,
+            explicit,
+        });
+        Ok(())
+    }
+
     fn selects(&self, path: &Path, name: &str, excluded: &[&str]) -> bool {
         self.extras.contains(name)
             || path.strip_prefix(&self.directory).is_ok_and(|suffix| {
@@ -185,6 +299,84 @@ impl PackageScope {
                     .iter()
                     .any(|part| excluded.iter().any(|name| part == *name))
             })
+    }
+
+    fn notice_path(&mut self, path: &Path, name: &str) -> Result<Option<String>> {
+        if self.original_paths.remove(name) {
+            return Ok(Some(name.to_owned()));
+        }
+        let Some(scope) = &mut self.notice_scope else {
+            return Ok(None);
+        };
+        let explicit = scope.explicit.as_deref() == Some(name);
+        if explicit {
+            scope.explicit = None;
+        }
+        if explicit
+            || scope.top_level.contains(name)
+            || (path.starts_with(&self.directory) && is_git_notice_name(name))
+        {
+            return Ok(Some(tree_name(path.strip_prefix(&scope.workspace)?)?));
+        }
+        Ok(None)
+    }
+}
+
+impl NoticeInputs {
+    fn is_workspace(&mut self, checkout: &Path, manifest: &Path, name: String) -> Result<bool> {
+        let manifest = match self.manifests.entry(name) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let observed = if let Some(file) = input_file(checkout, manifest, true)? {
+                    let bytes = fs::read(file)?;
+                    let document: toml::Table = std::str::from_utf8(&bytes)
+                        .ok()
+                        .and_then(|text| toml::from_str(text).ok())
+                        .ok_or("Git workspace discovery requires a valid Cargo.toml")?;
+                    Some(WorkspaceManifest {
+                        bytes,
+                        declares_workspace: document.contains_key("workspace"),
+                    })
+                } else {
+                    None
+                };
+                entry.insert(observed)
+            }
+        };
+        Ok(manifest
+            .as_ref()
+            .is_some_and(|manifest| manifest.declares_workspace))
+    }
+
+    fn top_level_notices(
+        &mut self,
+        checkout: &Path,
+        revision: &str,
+        workspace: &Path,
+    ) -> Result<&BTreeSet<String>> {
+        Ok(match self.workspace_notices.entry(workspace.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let tree = if workspace.as_os_str().is_empty() {
+                    revision.to_owned()
+                } else {
+                    format!("{revision}:{}", tree_name(workspace)?)
+                };
+                let listing = git_checkout::top_level_tree(checkout, &tree)?;
+                let mut notices = BTreeSet::new();
+                for entry in tree_records(&listing) {
+                    let (metadata, name) = entry?;
+                    if metadata.split(' ').nth(1) != Some("blob") || !is_git_notice_name(name) {
+                        continue;
+                    }
+                    if tree_name(Path::new(name))? != name {
+                        return Err("Unsafe relative Git source path".into());
+                    }
+                    notices.insert(tree_name(&workspace.join(name))?);
+                }
+                entry.insert(notices)
+            }
+        })
     }
 }
 
@@ -196,7 +388,7 @@ pub(crate) fn capture_git(
         .into_iter()
         .map(|package| Selection {
             package,
-            build: None,
+            mode: SelectionMode::Snapshot,
         })
         .collect();
     Ok(capture(index, selected, SNAPSHOT_EXCLUDED)?
@@ -220,12 +412,14 @@ fn capture(
     let mut roots = BTreeMap::new();
     for (position, selection) in selected.into_iter().enumerate() {
         let package = &selection.package;
-        if !identities.insert((
-            package.name.clone(),
-            package.version.clone(),
-            package.source.clone(),
-            package.manifest_path.clone(),
-        )) {
+        if !matches!(selection.mode, SelectionMode::Notices(_))
+            && !identities.insert((
+                package.name.clone(),
+                package.version.clone(),
+                package.source.clone(),
+                package.manifest_path.clone(),
+            ))
+        {
             return Err("Cargo Git snapshot contains duplicate package requests".into());
         }
         index.package((&package.name, &package.version, Some(&package.source)))?;
@@ -256,11 +450,20 @@ fn capture(
     let mut captured = Vec::new();
     for ((root, revision), packages) in groups {
         git_checkout::check_clean(&root)?;
+        let mut notice_inputs = NoticeInputs::default();
         let scopes = packages
             .into_iter()
-            .map(|(position, selection)| PackageScope::new(&root, position, selection))
+            .map(|(position, selection)| {
+                PackageScope::new(&root, &revision, position, selection, &mut notice_inputs)
+            })
             .collect::<Result<Vec<_>>>()?;
-        captured.extend(capture_checkout(&root, &revision, scopes, excluded)?);
+        captured.extend(capture_checkout(
+            &root,
+            &revision,
+            scopes,
+            excluded,
+            &notice_inputs.manifests,
+        )?);
     }
     Ok(captured)
 }
@@ -270,6 +473,7 @@ fn capture_checkout(
     revision: &str,
     mut scopes: Vec<PackageScope>,
     excluded: &[&str],
+    notice_manifests: &BTreeMap<String, Option<WorkspaceManifest>>,
 ) -> Result<Vec<CapturedSource>> {
     let mut worktree = BTreeSet::new();
     let mut searched = BTreeSet::new();
@@ -289,14 +493,8 @@ fn capture_checkout(
         query.iter().map(String::as_str).collect()
     };
     let tree = git_checkout::tree(root, revision, &paths)?;
-    for entry in tree
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
-    {
-        let record = std::str::from_utf8(entry).map_err(|_| "Git source names must be UTF-8")?;
-        let (metadata, name) = record
-            .split_once('\t')
-            .ok_or("Invalid pinned Git tree record")?;
+    for entry in tree_records(&tree) {
+        let (metadata, name) = entry?;
         let path = Path::new(name);
         if tree_name(path)? != name {
             return Err("Unsafe relative Git source path".into());
@@ -314,9 +512,21 @@ fn capture_checkout(
         else {
             return Err("Selected Git source contains unsupported links or submodules".into());
         };
-        let file =
-            input_file(root, path, true)?.ok_or("Selected Git source must be a regular file")?;
-        let bytes = fs::read(file)?;
+        // The bytes that chose the ancestor workspace must themselves match
+        // this pinned tree. Reuse those reads across overlapping package scopes.
+        let bytes = match notice_manifests.get(name) {
+            Some(Some(manifest)) => Cow::Borrowed(manifest.bytes.as_slice()),
+            Some(None) => {
+                return Err(
+                    "Git source bytes differ from the manifest used to select notices".into(),
+                );
+            }
+            None => {
+                let file = input_file(root, path, true)?
+                    .ok_or("Selected Git source must be a regular file")?;
+                Cow::Owned(fs::read(file)?)
+            }
+        };
         let mut blob = Sha1::new();
         blob.update(format!("blob {}\0", bytes.len()));
         blob.update(&bytes);
@@ -329,7 +539,7 @@ fn capture_checkout(
             scope.extras.remove(name);
             scope.required.remove(name);
             if let Some((manifest, manifest_bytes)) = &scope.manifest {
-                if name == manifest && &bytes != manifest_bytes {
+                if name == manifest && bytes.as_ref() != manifest_bytes {
                     return Err(
                         "Git source bytes differ from the manifest used to select build inputs"
                             .into(),
@@ -339,10 +549,10 @@ fn capture_checkout(
                     name.to_owned(),
                     digest.get_or_insert_with(|| sha256_hex(&bytes)).clone(),
                 );
-            } else if scope.original_paths.remove(name) {
+            } else if let Some(path) = scope.notice_path(path, name)? {
                 scope.captured.notices.push(Notice {
-                    path: name.to_owned(),
-                    contents: bytes.clone(),
+                    path,
+                    contents: bytes.to_vec(),
                 });
             }
         }
@@ -355,12 +565,21 @@ fn capture_checkout(
         if !scope.original_paths.is_empty() {
             return Err("Git dependency is missing required original notices".into());
         }
+        if scope
+            .notice_scope
+            .as_ref()
+            .is_some_and(|scope| scope.explicit.is_some())
+        {
+            return Err("Upstream license-file is missing from its verified Git source".into());
+        }
         if !scope.required.is_empty() {
             return Err("Build input must be a regular file in the pinned Git tree".into());
         }
         let require_parent_directories = scope.manifest.is_none();
         for path in scope.extras {
-            if input_file(root, Path::new(&path), require_parent_directories)?.is_some() {
+            if notice_manifests.get(&path).is_some_and(Option::is_some)
+                || input_file(root, Path::new(&path), require_parent_directories)?.is_some()
+            {
                 return Err("Git source includes uncommitted build inputs".into());
             }
         }
@@ -371,6 +590,61 @@ fn capture_checkout(
         captured.push(scope.captured);
     }
     Ok(captured)
+}
+
+fn tree_records(listing: &[u8]) -> impl Iterator<Item = Result<(&str, &str)>> {
+    listing
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let record =
+                std::str::from_utf8(entry).map_err(|_| "Git source names must be UTF-8")?;
+            record
+                .split_once('\t')
+                .ok_or_else(|| "Invalid pinned Git tree record".into())
+        })
+}
+
+fn is_git_notice_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    ["license", "copying", "notice", "copyright"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn notice_file(root: &Path, directory: &Path, workspace: &Path, path: &Path) -> Result<String> {
+    let unsafe_notice = "Unsafe upstream notice";
+    let (mut normalized, relative) = if path.is_absolute() {
+        (
+            PathBuf::new(),
+            strip_source_root(root, path).ok_or(unsafe_notice)?,
+        )
+    } else {
+        (directory.to_owned(), path)
+    };
+    for component in relative.components() {
+        match component {
+            Component::ParentDir => {
+                // Check directories that disappear during normalization as the
+                // pinned input check only sees the resulting file path.
+                match fs::symlink_metadata(root.join(&normalized)) {
+                    Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    _ => return Err(unsafe_notice.into()),
+                }
+                if !normalized.pop() {
+                    return Err(unsafe_notice.into());
+                }
+            }
+            Component::Normal(name) => normalized.push(name),
+            Component::CurDir => (),
+            _ => return Err(unsafe_notice.into()),
+        }
+    }
+    if !normalized.starts_with(workspace) {
+        return Err(unsafe_notice.into());
+    }
+    tree_name(&normalized)
 }
 
 fn tree_name(path: &Path) -> Result<String> {
