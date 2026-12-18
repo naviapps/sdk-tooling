@@ -1,9 +1,10 @@
-use crate::Result;
+use crate::{Result, inspection::capture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -90,8 +91,52 @@ pub(super) struct Selection {
 
 #[derive(Deserialize)]
 pub(super) struct Request {
-    metadata: BTreeMap<String, String>,
+    metadata: Option<BTreeMap<String, String>>,
+    cargo_metadata: Option<CargoMetadata>,
     selections: Vec<Selection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CargoMetadata {
+    cargo: PathBuf,
+    set: BTreeMap<String, String>,
+    remove: Vec<String>,
+}
+
+impl CargoMetadata {
+    fn read(
+        self,
+        root: &Path,
+        cwd: &Path,
+        selections: &[Selection],
+    ) -> Result<BTreeMap<String, Metadata>> {
+        if !self.cargo.is_absolute() {
+            return Err("Cargo metadata requires an absolute executable path".into());
+        }
+        let mut metadata = BTreeMap::new();
+        for target in selections.iter().flat_map(|selection| &selection.targets) {
+            if let Entry::Vacant(entry) = metadata.entry(target.clone()) {
+                let mut command = Command::new(&self.cargo);
+                command.current_dir(cwd).stderr(Stdio::piped());
+                for name in &self.remove {
+                    command.env_remove(name);
+                }
+                command.envs(&self.set).args([
+                    "metadata",
+                    "--locked",
+                    "--offline",
+                    "--format-version",
+                    "1",
+                    "--filter-platform",
+                    target,
+                ]);
+                let output = capture(command, "Cargo metadata", None)?;
+                entry.insert(parse_metadata(root, &output)?);
+            }
+        }
+        Ok(metadata)
+    }
 }
 
 pub(super) type Features = BTreeMap<String, Vec<String>>;
@@ -171,25 +216,26 @@ impl Graph {
 pub fn select_graphs(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
     let request =
         serde_json::from_slice(input).map_err(|_| "Invalid Cargo graph selection request")?;
-    Ok(serde_json::to_vec(&select(root, request)?)?)
+    Ok(serde_json::to_vec(&select(root, root, request)?)?)
 }
 
 pub(super) fn select(
     root: &Path,
+    cwd: &Path,
     Request {
         metadata,
+        cargo_metadata,
         selections,
     }: Request,
 ) -> Result<Vec<Graph>> {
-    let metadata: BTreeMap<_, _> = metadata
-        .into_iter()
-        .map(|(name, document)| {
-            let metadata: Metadata =
-                serde_json::from_str(&document).map_err(|_| "Invalid Cargo metadata")?;
-            require_workspace(root, &metadata.workspace_root)?;
-            Ok((name, metadata))
-        })
-        .collect::<std::result::Result<_, &str>>()?;
+    let metadata = match (metadata, cargo_metadata) {
+        (Some(documents), None) => documents
+            .into_iter()
+            .map(|(name, document)| Ok((name, parse_metadata(root, document.as_bytes())?)))
+            .collect::<std::result::Result<_, &str>>()?,
+        (None, Some(cargo)) => cargo.read(root, cwd, &selections)?,
+        _ => return Err("Select exactly one source of Cargo metadata".into()),
+    };
     let targets: BTreeMap<_, _> = metadata
         .iter()
         .map(|(name, metadata)| (name.as_str(), Target::from(metadata)))
@@ -218,6 +264,13 @@ pub(super) fn select(
         graphs.push(graph);
     }
     Ok(graphs)
+}
+
+fn parse_metadata(root: &Path, document: &[u8]) -> std::result::Result<Metadata, &'static str> {
+    let metadata: Metadata =
+        serde_json::from_slice(document).map_err(|_| "Invalid Cargo metadata")?;
+    require_workspace(root, &metadata.workspace_root)?;
+    Ok(metadata)
 }
 
 pub(super) fn require_workspace(

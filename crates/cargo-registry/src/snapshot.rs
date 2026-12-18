@@ -2,6 +2,7 @@ use crate::{
     CapturedNotices, Lock, LockIndex, NoticeScope, PackageRequest, Result,
     git_build::{GitPackage, GitSource, capture_git},
     graph::{self, Features, Graph, Package},
+    read_workspace_lock,
     remote::require_remote_source,
     retained::{Index, load_retained, render_notices},
     sha256_hex, verify_package, verify_retained,
@@ -193,11 +194,31 @@ pub fn verify_selected_notices(
     input: &[u8],
     workspace_root: &Path,
 ) -> Result<()> {
+    verify_notices(input, workspace_root, workspace_root, || Ok(lock_bytes))
+}
+
+pub fn verify_selected_notices_from_workspace(
+    input: &[u8],
+    workspace_root: &Path,
+    cwd: &Path,
+) -> Result<()> {
+    verify_notices(input, workspace_root, cwd, || {
+        read_workspace_lock(workspace_root)
+    })
+}
+
+fn verify_notices<L: AsRef<[u8]>>(
+    input: &[u8],
+    workspace_root: &Path,
+    cwd: &Path,
+    read_lock: impl FnOnce() -> Result<L>,
+) -> Result<()> {
     let request =
         serde_json::from_slice(input).map_err(|_| "Invalid Cargo notice selection request")?;
-    let [graph]: [Graph; 1] = graph::select(workspace_root, request)?
+    let [graph]: [Graph; 1] = graph::select(workspace_root, cwd, request)?
         .try_into()
         .map_err(|_| "Select one Cargo graph for notice verification")?;
+    let lock_bytes = read_lock()?;
     let packages = RegistryKey::select(&graph)?;
     let mut requests = Vec::with_capacity(packages.len());
     for package in &packages {
@@ -209,7 +230,7 @@ pub fn verify_selected_notices(
             manifest_path: Path::new(&package.manifest_path),
         });
     }
-    verify_retained(lock_bytes, &requests, workspace_root)
+    verify_retained(lock_bytes.as_ref(), &requests, workspace_root)
 }
 
 /// Select native build and optional notice graphs from one batch of Cargo metadata.
@@ -220,11 +241,35 @@ pub fn prepare_native(
     cwd: &Path,
     notice_directory: Option<&str>,
 ) -> Result<impl Serialize> {
+    prepare(input, workspace_root, cwd, notice_directory, || {
+        Ok(lock_bytes)
+    })
+}
+
+pub fn prepare_native_from_workspace(
+    input: &[u8],
+    workspace_root: &Path,
+    cwd: &Path,
+    notice_directory: Option<&str>,
+) -> Result<impl Serialize> {
+    prepare(input, workspace_root, cwd, notice_directory, || {
+        read_workspace_lock(workspace_root)
+    })
+}
+
+fn prepare<L: AsRef<[u8]>>(
+    input: &[u8],
+    workspace_root: &Path,
+    cwd: &Path,
+    notice_directory: Option<&str>,
+    read_lock: impl FnOnce() -> Result<L>,
+) -> Result<NativePreparation> {
     let NativeRequest {
         graphs,
         script_roots,
     } = serde_json::from_slice(input).map_err(|_| "Invalid native Cargo preparation request")?;
-    let mut graphs = graph::select(workspace_root, graphs)?.into_iter();
+    let mut graphs = graph::select(workspace_root, cwd, graphs)?.into_iter();
+    let lock_bytes = read_lock()?;
     let graph = graphs
         .next()
         .ok_or("Missing native Cargo build selection")?;
@@ -237,7 +282,7 @@ pub fn prepare_native(
         return Err("Native Cargo preparation accepts only build and notice selections".into());
     }
     let snapshot = capture_selected(
-        lock_bytes,
+        lock_bytes.as_ref(),
         &graph,
         notices,
         cwd,

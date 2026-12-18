@@ -2,6 +2,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,28 +38,47 @@ def add_command(commands):
 
 
 def _verify(args, *, root):
-    from .cargo import _graph_request, _graph_selection, _notice_environment
+    from .cargo import _graph_selection, _notice_environment, _offline_environment
 
     root = Path(root).resolve()
     selection = _graph_selection(args.package, args.target)
-    request = _graph_request(root, os.environ, [selection])
-    return cargo_tools.run(
+    return run_graph(
         root,
-        "cargo-registry",
         ["verify-selected-notices"],
+        {"selections": [selection]},
         env=_notice_environment(os.environ, offline=False),
-        input=json.dumps(request).encode(),
+        metadata_env=_offline_environment(os.environ),
     ).returncode
 
 
-def run_capture(root, arguments, request, *, env):
-    result = cargo_tools.run(
-        root,
-        "cargo-registry",
-        arguments,
+def run_graph(root, arguments, request, *, env, metadata_env, capture_output=False):
+    search_path = os.pathsep.join(str(root / path) for path in os.get_exec_path(metadata_env))
+    cargo = shutil.which("cargo", path=search_path)
+    if cargo is None:
+        raise RuntimeError(
+            "Offline Cargo dependency inspection failed (Cargo metadata): "
+            "could not start or communicate with the subprocess"
+        )
+    executable = cargo_tools.build_executable(root, "cargo-registry", "sdk-cargo-registry", env=env)
+    # Cargo resolves the SDK's graph in its own build environment. The helper can
+    # use different Rust flags and linking tools, such as native MSVC on ARM64.
+    metadata = {
+        "cargo": str(Path(cargo).absolute()),
+        "set": {key: value for key, value in metadata_env.items() if env.get(key) != value},
+        "remove": sorted(env.keys() - metadata_env.keys()),
+    }
+    return subprocess.run(
+        [executable, *arguments],
+        cwd=root,
         env=env,
-        input=json.dumps(request).encode(),
-        capture_output=True,
+        input=json.dumps(request | {"cargo_metadata": metadata}).encode(),
+        capture_output=capture_output,
+    )
+
+
+def run_capture(root, arguments, request, *, env, metadata_env):
+    result = run_graph(
+        root, arguments, request, env=env, metadata_env=metadata_env, capture_output=True
     )
     if result.returncode:
         message = result.stderr.decode(errors="replace").strip()

@@ -146,6 +146,14 @@ class CargoTests(unittest.TestCase):
         self.addCleanup(self.command_patch.stop)
         self.registry_run = Mock(side_effect=self.run_registry_helper)
         self.enterContext(patch.object(registry_notices.cargo_tools, "run", self.registry_run))
+        self.registry_build = self.enterContext(
+            patch.object(
+                registry_notices.cargo_tools, "build_executable", return_value=self.registry_helper
+            )
+        )
+        self.enterContext(
+            patch.object(registry_notices, "subprocess", Mock(run=self.run_graph_helper))
+        )
 
     def workspace(self, name, directory):
         path = self.root / "crates" / directory
@@ -208,11 +216,35 @@ class CargoTests(unittest.TestCase):
         )
         return package
 
+    def run_graph_helper(self, command, *, cwd, env, input, capture_output=False):
+        executable, *arguments = command
+        self.assertEqual(executable, self.registry_helper)
+        return self.registry_run(
+            cwd, "cargo-registry", arguments, env=env, input=input, capture_output=capture_output
+        )
+
     def run_registry_helper(self, root, crate, arguments, *, env, input, capture_output=False, **_):
         self.assertEqual((root, crate), (self.root, "cargo-registry"))
         self.assertNotIn("GH_TOKEN", env)
         if arguments != ["verify-selected-notices"]:
             self.assertTrue(capture_output)
+        if arguments[0] in ("verify-selected-notices", "prepare-native"):
+            # Most graph fixtures use synthetic archives and Cargo descriptors.
+            # Exercise production request construction, then inject fixture metadata into Rust.
+            request = json.loads(input)
+            self.assertNotIn("metadata", request)
+            cargo_metadata = request.pop("cargo_metadata")
+            self.assertTrue(Path(cargo_metadata["cargo"]).is_absolute())
+            metadata_env = env | cargo_metadata["set"]
+            for name in cargo_metadata["remove"]:
+                metadata_env.pop(name, None)
+            self.assertNotIn("GH_TOKEN", metadata_env)
+            self.assertEqual(metadata_env["CARGO_NET_OFFLINE"], "true")
+            targets = dict.fromkeys(
+                target for selection in request["selections"] for target in selection["targets"]
+            )
+            request["metadata"] = {target: self.metadata(target).decode() for target in targets}
+            input = json.dumps(request).encode()
         self.registry_result = subprocess.run(
             [self.registry_helper, *arguments], cwd=root, env=env, input=input, capture_output=True
         )
@@ -268,27 +300,29 @@ class CargoTests(unittest.TestCase):
                 arguments[1:7],
                 ["metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform"],
             )
-            target = arguments[-1]
-            nodes = [
-                {
-                    "id": package["id"],
-                    "features": ["selected"],
-                    "deps": [
-                        {"pkg": identity, "dep_kinds": [{"kind": kind, "target": None}]}
-                        for identity, kind in self.edges[target].get(package["id"], [])
-                    ],
-                }
-                for package in self.descriptors.values()
-            ]
-            return json.dumps(
-                {
-                    "workspace_root": str(self.root),
-                    "workspace_members": self.members,
-                    "packages": list(self.descriptors.values()),
-                    "resolve": {"nodes": nodes},
-                }
-            ).encode()
+            return self.metadata(arguments[-1])
         self.fail("Unexpected native command in fixture: " + repr(arguments))
+
+    def metadata(self, target):
+        nodes = [
+            {
+                "id": package["id"],
+                "features": ["selected"],
+                "deps": [
+                    {"pkg": identity, "dep_kinds": [{"kind": kind, "target": None}]}
+                    for identity, kind in self.edges[target].get(package["id"], [])
+                ],
+            }
+            for package in self.descriptors.values()
+        ]
+        return json.dumps(
+            {
+                "workspace_root": str(self.root),
+                "workspace_members": self.members,
+                "packages": list(self.descriptors.values()),
+                "resolve": {"nodes": nodes},
+            }
+        ).encode()
 
     def write_lock(self):
         sections = []
@@ -327,7 +361,6 @@ class CargoTests(unittest.TestCase):
             [p["name"] for p in dependencies.packages],
             ["build-helper", "public-dep", "sample-core", "sample-ffi", "windows-dep"],
         )
-        self.assertEqual(len(self.calls), 3)
         records = dependencies.provenance()["packages"]
         self.assertEqual(
             next(p for p in records if p["name"] == "windows-dep")["features"],
@@ -335,13 +368,14 @@ class CargoTests(unittest.TestCase):
         )
 
     def test_native_graph_rejects_metadata_from_another_workspace(self):
-        def command(arguments, **options):
-            metadata = json.loads(self.command(arguments, **options))
+        def unrelated_workspace(target):
+            metadata = json.loads(original(target))
             metadata["workspace_root"] = str(self.base)
             return json.dumps(metadata).encode()
 
+        original = self.metadata
         with (
-            patch.object(subprocess, "check_output", side_effect=command),
+            patch.object(self, "metadata", side_effect=unrelated_workspace),
             self.assertRaisesRegex(RuntimeError, "different workspace root"),
         ):
             self.dependencies(targets=TARGETS[:1])
@@ -357,19 +391,19 @@ class CargoTests(unittest.TestCase):
         )
         self.assertEqual(dependencies.roots, ["sample-core", "sample-ffi"])
         self.assertEqual(dependencies.targets, sorted(TARGETS[:2]))
-        self.assertEqual([args[-1] for args, _ in self.calls], sorted(TARGETS[:2]))
 
     def test_selected_graph_rejects_changed_cargo_descriptors_across_targets(self):
-        def command(arguments, **options):
-            metadata = json.loads(self.command(arguments, **options))
-            if arguments[-1] == TARGETS[1]:
+        def changed_descriptor(target):
+            metadata = json.loads(original(target))
+            if target == TARGETS[1]:
                 for package in metadata["packages"]:
                     if package["id"] == self.registry["id"]:
                         package["metadata"] = {"description": "Changed on the second target"}
             return json.dumps(metadata).encode()
 
+        original = self.metadata
         with (
-            patch.object(subprocess, "check_output", side_effect=command),
+            patch.object(self, "metadata", side_effect=changed_descriptor),
             self.assertRaisesRegex(
                 RuntimeError, "Cargo package descriptor changed between targets"
             ),
@@ -411,7 +445,7 @@ class CargoTests(unittest.TestCase):
                 self.registry_run.call_args.args,
                 (self.root, "cargo-registry", ["verify-selected-notices"]),
             )
-            self.assertEqual([args[-1] for args, _ in self.calls], sorted(TARGETS[:2]))
+            self.assertEqual(self.calls, [])
 
             selected_license = Path(self.registry["manifest_path"]).with_name("LICENSE-MIT")
             selected_license.write_bytes(b"changed selected license")
@@ -447,14 +481,14 @@ class CargoTests(unittest.TestCase):
         dependencies, snapshot = product.prepare_dependencies(
             self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
         )
-        self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
+        self.assertEqual(self.calls, [])
         self.registry_run.assert_called_once()
+        self.registry_build.assert_called_once()
         command = self.registry_run.call_args
         self.assertEqual(
             command.args, (self.root, "cargo-registry", ["prepare-native", "ThirdParty"])
         )
         request = json.loads(command.kwargs["input"])
-        self.assertCountEqual(request["metadata"], TARGETS)
         self.assertEqual(
             request["selections"],
             [
@@ -491,7 +525,6 @@ class CargoTests(unittest.TestCase):
 
         self.select(other, target=TARGETS[0])
         original_env = self.env.copy()
-        prepublication_calls = len(self.calls)
         current = product.dependency_provenance(self.env, targets=TARGETS[:2])
         self.assertIn("other-ffi", {package["name"] for package in current["packages"]})
         standalone = self.registry_run.call_args
@@ -501,9 +534,7 @@ class CargoTests(unittest.TestCase):
             json.loads(standalone.kwargs["input"])["selections"],
             [{"roots": ["sample-ffi"], "targets": sorted(TARGETS[:2])}],
         )
-        self.assertEqual(
-            [args[-1] for args, _ in self.calls[prepublication_calls:]], sorted(TARGETS[:2])
-        )
+        self.assertEqual(self.calls, [])
         self.assertEqual(self.env, original_env)
 
     def test_native_preparation_rejects_remote_credentials_before_using_source_paths(self):
@@ -1166,8 +1197,16 @@ class CargoTests(unittest.TestCase):
 
         self.write_lock()
         environment = self.env | {
-            "RUSTC": "selected compiler",
+            "PATH": str(self.base / "host-tool-bin"),
+            "CARGO_HOME": str(self.base / "host-cargo"),
+            "RUSTC": "helper compiler",
             "CARGO_ENCODED_RUSTFLAGS": "product flags",
+            "CARGO_REGISTRIES_CRATES_IO_TOKEN": "fixture credential",
+            "HOST_TOOL_SETTING": "host-only",
+        }
+        product_env = self.env | {
+            "RUSTC": "product compiler",
+            "CARGO_ENCODED_RUSTFLAGS": "flags",
             "CARGO_REGISTRIES_CRATES_IO_TOKEN": "fixture credential",
         }
         self.registry_run.side_effect = replace_after_verification
@@ -1175,7 +1214,7 @@ class CargoTests(unittest.TestCase):
             for name, data in retained.items():
                 (product.notice_root / name).write_bytes(data)
             _, snapshot = product.prepare_dependencies(
-                self.env,
+                product_env,
                 targets=TARGETS,
                 windows_target=TARGETS[2],
                 notice_env=environment,
@@ -1188,7 +1227,7 @@ class CargoTests(unittest.TestCase):
             )
 
         online, offline = self.registry_run.call_args_list
-        for call in (online, offline):
+        for call, build in zip((online, offline), self.registry_build.call_args_list, strict=True):
             self.assertEqual(
                 call.args, (self.root, "cargo-registry", ["prepare-native", "legal/Scoped"])
             )
@@ -1197,10 +1236,21 @@ class CargoTests(unittest.TestCase):
             self.assertEqual(request["selections"], [selection, selection])
             self.assertTrue(call.kwargs["capture_output"])
             helper_env = call.kwargs["env"]
-            self.assertEqual(helper_env["RUSTC"], "selected compiler")
+            self.assertEqual(build.kwargs["env"], helper_env)
+            self.assertEqual(helper_env["PATH"], environment["PATH"])
+            self.assertEqual(helper_env["CARGO_HOME"], environment["CARGO_HOME"])
+            self.assertEqual(helper_env["RUSTC"], "helper compiler")
             self.assertEqual(helper_env["RUSTUP_AUTO_INSTALL"], "0")
             self.assertEqual(helper_env["CARGO_ENCODED_RUSTFLAGS"], "")
             self.assertNotIn("CARGO_REGISTRIES_CRATES_IO_TOKEN", helper_env)
+            cargo_metadata = request["cargo_metadata"]
+            self.assertEqual(cargo_metadata["set"]["PATH"], product_env["PATH"])
+            self.assertEqual(cargo_metadata["set"]["CARGO_HOME"], product_env["CARGO_HOME"])
+            self.assertEqual(cargo_metadata["set"]["RUSTC"], "product compiler")
+            self.assertEqual(cargo_metadata["set"]["CARGO_ENCODED_RUSTFLAGS"], "flags")
+            self.assertNotIn("CARGO_REGISTRIES_CRATES_IO_TOKEN", cargo_metadata["set"])
+            self.assertIn("HOST_TOOL_SETTING", cargo_metadata["remove"])
+            self.assertIn("RUSTUP_AUTO_INSTALL", cargo_metadata["remove"])
         self.assertNotIn("CARGO_NET_OFFLINE", online.kwargs["env"])
         self.assertEqual(offline.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
         self.assertFalse((product.notice_root / REGISTRY_NOTICE_INDEX).exists())
@@ -1240,7 +1290,7 @@ class CargoTests(unittest.TestCase):
                 redirect_stderr(stderr),
                 self.assertRaises(RuntimeError) as error,
             ):
-                self.dependencies()
+                cargo_module.locked_git_metadata(self.root, TARGETS[0], self.env)
             self.assertEqual(
                 str(error.exception),
                 "Offline Cargo dependency inspection failed (Cargo metadata): " + classification,

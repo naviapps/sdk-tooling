@@ -1,7 +1,8 @@
 use sdk_cargo_registry::{
     PackageRequest, Result, capture_notices, capture_snapshot, native_output_inventory,
-    prepare_native, read_workspace_lock, require_remote_source, resolve_git_checkouts,
-    run_windows_rust_admission, verify_inherited_notice, verify_retained, verify_selected_notices,
+    prepare_native_from_workspace, read_workspace_lock, require_remote_source,
+    resolve_git_checkouts, run_windows_rust_admission, verify_inherited_notice, verify_retained,
+    verify_selected_notices_from_workspace,
 };
 use serde::Deserialize;
 use std::{
@@ -101,22 +102,22 @@ fn run() -> Result<()> {
         writeln!(stdout)?;
         return Ok(());
     }
-    let lock = read_workspace_lock(&root)?;
     if let Mode::PrepareNative(directory) = mode {
-        let preparation = prepare_native(&lock, &input, &root, &cwd, directory)?;
+        let preparation = prepare_native_from_workspace(&input, &root, &cwd, directory)?;
         serde_json::to_writer(&mut stdout, &preparation)?;
         writeln!(stdout)?;
         return Ok(());
     }
-    if let Mode::Snapshot(directory) = mode {
-        let snapshot = capture_snapshot(&lock, &input, &root, directory)?;
-        serde_json::to_writer(&mut stdout, &snapshot)?;
-        writeln!(stdout)?;
-        return Ok(());
-    }
     if matches!(mode, Mode::VerifySelectedNotices) {
-        verify_selected_notices(&lock, &input, &root)?;
+        verify_selected_notices_from_workspace(&input, &root, &cwd)?;
     } else {
+        let lock = read_workspace_lock(&root)?;
+        if let Mode::Snapshot(directory) = mode {
+            let snapshot = capture_snapshot(&lock, &input, &root, directory)?;
+            serde_json::to_writer(&mut stdout, &snapshot)?;
+            writeln!(stdout)?;
+            return Ok(());
+        }
         let packages: Vec<Package> = serde_json::from_slice(&input)?;
         let requests = packages
             .iter()

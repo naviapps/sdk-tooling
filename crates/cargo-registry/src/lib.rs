@@ -17,6 +17,7 @@ mod git_build;
 mod git_checkout;
 mod git_consumer;
 mod graph;
+mod inspection;
 mod native_outputs;
 mod remote;
 mod retained;
@@ -41,7 +42,10 @@ pub use retained::{
     verify_with_retained_notices,
 };
 #[doc(hidden)]
-pub use snapshot::{capture_snapshot, prepare_native, verify_selected_notices};
+pub use snapshot::{
+    capture_snapshot, prepare_native, prepare_native_from_workspace, verify_selected_notices,
+    verify_selected_notices_from_workspace,
+};
 #[doc(hidden)]
 pub use windows_acceptance::run_windows_rust_admission;
 

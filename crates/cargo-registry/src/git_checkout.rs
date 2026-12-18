@@ -1,19 +1,14 @@
-use crate::{Result, is_link};
+use crate::{Result, inspection::capture, is_link};
 use std::{
     env,
-    io::{Read as _, Write as _},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
 };
 
 #[cfg(windows)]
 const NULL_DEVICE: &str = "nul";
 #[cfg(not(windows))]
 const NULL_DEVICE: &str = "/dev/null";
-const TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) fn is_commit_id(revision: &str) -> bool {
     revision.len() == 40
@@ -169,9 +164,6 @@ fn inspect_with_input(
     input: Option<Vec<u8>>,
     git: &Path,
 ) -> Result<Vec<u8>> {
-    let failed =
-        |reason| format!("Offline Cargo dependency inspection failed ({operation}): {reason}");
-    let communication = "could not start or communicate with the subprocess";
     let mut command = Command::new(git);
     command
         .current_dir(root)
@@ -179,12 +171,6 @@ fn inspect_with_input(
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .args(["-c", "core.fsmonitor=false", "-c", "core.longpaths=true"])
         .args(arguments)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     for (name, _) in env::vars_os() {
         if name
@@ -204,56 +190,5 @@ fn inspect_with_input(
         ("GIT_OPTIONAL_LOCKS", "0"),
         ("GIT_TERMINAL_PROMPT", "0"),
     ]);
-    let mut child = command.spawn().map_err(|_| failed(communication))?;
-    let mut stdout = child.stdout.take().expect("Git stdout is piped");
-    let writer = input.map(|input| {
-        let mut stdin = child.stdin.take().expect("Git stdin is piped");
-        thread::spawn(move || stdin.write_all(&input))
-    });
-    // Drain output while Git reads any input and the caller waits for it to exit.
-    let (send, receive) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let output = stdout.read_to_end(&mut bytes).and_then(|_| {
-            if let Some(writer) = writer {
-                writer
-                    .join()
-                    .map_err(|_| std::io::Error::other("Git input writer panicked"))??;
-            }
-            Ok(bytes)
-        });
-        let _ = send.send(output);
-    });
-    let deadline = Instant::now() + TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            outcome => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let reason = if outcome.is_err() {
-                    communication
-                } else {
-                    "timed out"
-                };
-                return Err(failed(reason).into());
-            }
-        }
-    };
-    if !status.success() {
-        if let Some(code) = status.code() {
-            return Err(failed(&format!("exited with status {code}")).into());
-        }
-        return Err(failed("subprocess failed").into());
-    }
-    receive
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|error| {
-            failed(match error {
-                mpsc::RecvTimeoutError::Timeout => "timed out",
-                mpsc::RecvTimeoutError::Disconnected => communication,
-            })
-        })?
-        .map_err(|_| failed(communication).into())
+    capture(command, operation, input)
 }

@@ -93,7 +93,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn registry_command(root: &Path, args: &[&str], packages: &[Value]) -> Output {
+fn registry_command(
+    root: &Path,
+    args: &[&str],
+    request: &(impl serde::Serialize + ?Sized),
+) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sdk-cargo-registry"))
         .current_dir(root)
         .args(args)
@@ -102,8 +106,48 @@ fn registry_command(root: &Path, args: &[&str], packages: &[Value]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    serde_json::to_writer(child.stdin.take().unwrap(), packages).unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), request).unwrap();
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn selects_native_and_notice_graphs_from_locked_local_cargo_metadata() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'fixture-sdk'\nversion = '0.1.0'\nedition = '2024'\n",
+    )
+    .unwrap();
+    let lock = "version = 4\n\n[[package]]\nname = 'fixture-sdk'\nversion = '0.1.0'\n";
+    fs::write(root.join("Cargo.lock"), lock).unwrap();
+    let cargo = Path::new(env!("CARGO"));
+    let request = json!({
+        "cargo_metadata": {
+            "cargo": cargo,
+            "set": {
+                "CARGO_HOME": root.join("cargo-home"),
+                "RUSTC": cargo.with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX)),
+            },
+            "remove": ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"],
+        },
+        "selections": [{"roots": ["fixture-sdk"], "targets": ["host-tuple"]}],
+    });
+    let result = json_output(registry_command(root, &["prepare-native"], &request));
+    assert_eq!(result["graph"]["packages"][0]["name"], "fixture-sdk");
+    assert_eq!(
+        result["snapshot"]["lock_digest"],
+        sha256_hex(lock.as_bytes())
+    );
+    let result = registry_command(root, &["verify-selected-notices"], &request);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!root.join("target").exists());
 }
 
 fn json_output(output: Output) -> Value {
@@ -915,7 +959,7 @@ fn registry_snapshot_distinguishes_source_only_verification_from_an_empty_notice
         b"Verified registry dependency notices against the locked Cargo archives.\n"
     );
 
-    let notice_failure = registry_command(root, &["snapshot", "ThirdParty"], &[]);
+    let notice_failure = registry_command(root, &["snapshot", "ThirdParty"], &[] as &[Value]);
     assert!(!notice_failure.status.success());
     assert!(String::from_utf8_lossy(&notice_failure.stderr).contains("outside the selected graph"));
     let file = retained.notice();
@@ -928,7 +972,11 @@ fn registry_snapshot_distinguishes_source_only_verification_from_an_empty_notice
     assert_eq!(source_only["files"], json!({}));
     assert_eq!(source_only["retained"], json!({}));
     assert!(source_only["packages"][0]["inputs"]["Cargo.toml"].is_string());
-    let empty = json_output(registry_command(root, &["snapshot", "Other"], &[]));
+    let empty = json_output(registry_command(
+        root,
+        &["snapshot", "Other"],
+        &[] as &[Value],
+    ));
     assert_eq!(empty["packages"], json!([]));
     assert_eq!(
         empty["files"],

@@ -164,18 +164,6 @@ def _graph_selection(packages, targets):
     return {"roots": list(packages), "targets": sorted(set(targets))}
 
 
-def _graph_request(root, env, selections):
-    offline_env = _offline_environment(env)
-    targets = dict.fromkeys(target for selection in selections for target in selection["targets"])
-    return {
-        "metadata": {
-            target: locked_metadata_output(root, target, offline_env).decode("utf-8")
-            for target in targets
-        },
-        "selections": selections,
-    }
-
-
 class CargoDependencies:
     """Resolve and verify the selected targets' normal and build dependencies."""
 
@@ -200,12 +188,12 @@ class CargoDependencies:
             notice_packages, notice_targets, notice_directory = notices
             selections.append(_graph_selection(notice_packages, notice_targets))
             arguments.append(notice_directory)
-        request = _graph_request(root, env, selections) | {"script_roots": script_roots}
         result = registry_notices.run_capture(
             root,
             arguments,
-            request,
+            {"selections": selections, "script_roots": script_roots},
             env=_notice_environment(env if helper_env is None else helper_env, offline=offline),
+            metadata_env=_offline_environment(env),
         )
         graph = cls(root, result["graph"], result["snapshot"])
         return graph, graph._snapshot
