@@ -465,8 +465,9 @@ Different feature sets for the same package stay separate. Paths and Cargo's
 cache freshness flag are omitted so the record describes the same build on
 another checkout. The selected linked library must appear in the build output.
 The `dependencies` section separately records the locked dependency graph and
-source bytes. Verification checks each recorded package and feature against that
-graph. It does not rerun the compilation to reproduce the recorded feature sets.
+source bytes. Both producers check each recorded package and feature against
+that graph before the staged ABI probe. Prepared artifact verification uses
+the same receipt check against the recorded dependency graph.
 
 Each public ABI getter has a version macro in its C header. The producer links
 a small C caller to the selected library and checks the returned version against

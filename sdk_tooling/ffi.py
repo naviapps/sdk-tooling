@@ -279,7 +279,7 @@ class FfiProduct:
         files = {name: bytes.fromhex(data) for name, data in captured["files"].items()}
         return files, RustCompiler(**compiler)
 
-    def capture_registry(self, graph, notice_graph=None, *, env, offline=False):
+    def capture_registry(self, graph, notice_graph=None, *, env, offline=False, script_roots=False):
         """Verify registry sources and any selected notices in one Rust invocation."""
         directory = (
             self.notice_root.relative_to(self.root).as_posix() if notice_graph is not None else None
@@ -289,6 +289,7 @@ class FfiProduct:
             env=_notice_environment(env, offline=offline),
             notice_graph=notice_graph,
             notice_directory=directory,
+            script_roots=script_roots,
         )
 
     def capture_notices(self, registry_snapshot, runtime_files):

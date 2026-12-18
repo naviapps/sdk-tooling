@@ -30,14 +30,6 @@ REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
 REGISTRY_UPSTREAM_DIRECTORY = "RegistryUpstream"
 
 
-def build_script_targets(package):
-    return [
-        Path(target["src_path"])
-        for target in package.get("targets", [])
-        if "custom-build" in target.get("kind", [])
-    ]
-
-
 def _hash(data):
     return hashlib.sha256(data).hexdigest()
 

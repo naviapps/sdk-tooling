@@ -767,11 +767,13 @@ class WindowsPublicationTests(unittest.TestCase):
             events[0][0].write_bytes(b"replaced helper")
             return {}
 
-        inspect = Mock(
-            return_value=windows.PEContract(
-                {"exports": ["fixture_abi_version"]}, FIXTURE_ABI_VERSIONS
+        def inspect_staged(_path):
+            self.assertEqual(
+                [operation for _, operation in events], ["compile", "record", "verify"]
             )
-        )
+            return windows.PEContract({"exports": ["fixture_abi_version"]}, FIXTURE_ABI_VERSIONS)
+
+        inspect = Mock(side_effect=inspect_staged)
 
         def accept(**options):
             return windows_delivery.accept_x64(
@@ -1346,13 +1348,15 @@ class WindowsPublicationTests(unittest.TestCase):
                         [command[1:] for command in commands],
                         [["--print", "target-libdir", "--target", x64]],
                     )
-                    produced.verify.assert_called_once_with(
+                    produced.verify.assert_called_with(
                         {x64: [FIXTURE_UNIT]},
                         fixture_dependencies(x64),
                         [x64],
                         "fixture-ffi",
                         "fixture",
                     )
+                    first_verify, installed_verify = produced.verify.call_args_list
+                    self.assertEqual(first_verify, installed_verify)
                     _, receipt = verify_artifact(
                         builder, "x64", environment=env, inspect=fixture_contract
                     )

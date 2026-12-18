@@ -120,7 +120,7 @@ pub(crate) fn capture_workspace(
     Ok(WorkspaceSnapshot { inputs, packages })
 }
 
-fn portable(path: &Path) -> Result<String> {
+pub(super) fn portable(path: &Path) -> Result<String> {
     let components: Vec<_> = path
         .components()
         .map(|component| match component {

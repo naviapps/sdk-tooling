@@ -3,12 +3,12 @@ use crate::{
     git_build::{GitPackage, GitSource, capture_git},
     retained::{Index, load_retained, render_notices},
     sha256_hex, verify_package,
-    workspace::{WorkspacePackage, WorkspaceSnapshot, build_path, capture_workspace},
+    workspace::{self, WorkspacePackage, WorkspaceSnapshot, build_path, capture_workspace},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Deserialize)]
@@ -62,6 +62,8 @@ enum RequestedPackage {
 struct GraphRequest {
     graph: BuildGraph,
     notices: Option<Vec<RegistryKey>>,
+    #[serde(default)]
+    script_roots: bool,
 }
 
 type Features = BTreeMap<String, Vec<String>>;
@@ -130,6 +132,7 @@ struct GraphSnapshot {
     provenance: BuildProvenance,
     remaps: BTreeSet<(PathBuf, String)>,
     cache_ids: Vec<CacheIdentity>,
+    script_roots: BTreeSet<String>,
     #[serde(flatten)]
     notices: CapturedNotices,
 }
@@ -177,13 +180,18 @@ pub fn capture_graph_snapshot(
     workspace_root: &Path,
     notice_directory: Option<&str>,
 ) -> Result<impl Serialize> {
-    let GraphRequest { mut graph, notices } = serde_json::from_slice(input)?;
+    let GraphRequest {
+        mut graph,
+        notices,
+        script_roots: capture_script_roots,
+    } = serde_json::from_slice(input)?;
     if notices.is_some() != notice_directory.is_some() {
         return Err("Select both a registry notice graph and its notice directory".into());
     }
     let lock = Lock::parse(lock_bytes)?;
     let index = lock.index();
     let mut workspace = Vec::new();
+    let mut script_roots = BTreeSet::new();
     let mut git = Vec::new();
     let mut registry = BTreeMap::new();
     let mut selected = Vec::with_capacity(graph.packages.len());
@@ -217,12 +225,39 @@ pub fn capture_graph_snapshot(
         let inputs = if is_workspace {
             index.package((&record.name, &record.version, None))?;
             record.source = "workspace".into();
+            let package_directory = build_path(workspace_root, Path::new(""), directory)?;
+            let build_scripts = scripts
+                .map(|path| {
+                    if capture_script_roots {
+                        let within_package = path.strip_prefix(directory).is_ok_and(|relative| {
+                            path.is_absolute()
+                                && !relative
+                                    .components()
+                                    .any(|part| part == Component::ParentDir)
+                        });
+                        if !within_package {
+                            return Err(
+                                "Local build script must stay inside its package input root".into(),
+                            );
+                        }
+                    }
+                    build_path(workspace_root, Path::new(""), &path)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if capture_script_roots && !build_scripts.is_empty() {
+                let relative = workspace::strip_source_root(workspace_root, directory)
+                    .ok_or("Local build-script package escapes the repository")?;
+                let relative = if relative.as_os_str().is_empty() {
+                    ".".into()
+                } else {
+                    workspace::portable(relative)?
+                };
+                script_roots.insert(relative);
+            }
             workspace.push(WorkspacePackage {
                 id: package.id.clone(),
-                directory: build_path(workspace_root, Path::new(""), directory)?,
-                build_scripts: scripts
-                    .map(|path| build_path(workspace_root, Path::new(""), &path))
-                    .collect::<Result<_>>()?,
+                directory: package_directory,
+                build_scripts,
             });
             BuildInputs::Workspace(package.id)
         } else {
@@ -284,6 +319,7 @@ pub fn capture_graph_snapshot(
         snapshot,
         workspace,
         git,
+        script_roots,
     )
 }
 
@@ -294,6 +330,7 @@ fn build_snapshot(
     snapshot: Snapshot,
     mut workspace: WorkspaceSnapshot,
     git: Vec<GitSource>,
+    script_roots: BTreeSet<String>,
 ) -> Result<GraphSnapshot> {
     let mut registry = BTreeMap::new();
     let mut git_sources = BTreeMap::new();
@@ -385,6 +422,7 @@ fn build_snapshot(
         remaps,
         cache_ids,
         notices: snapshot.notices,
+        script_roots,
     })
 }
 

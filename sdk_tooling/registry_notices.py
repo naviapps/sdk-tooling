@@ -19,6 +19,7 @@ class RegistrySnapshot:
     files: dict[str, bytes]
     retained: dict[str, bytes]
     cache_ids: dict[PackageKey, str]
+    script_roots: tuple[str, ...] = ()
 
 
 def package_key(package) -> PackageKey:
@@ -47,7 +48,7 @@ def _verify(args, *, root):
     ).returncode
 
 
-def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
+def snapshot(graph, *, env, notice_graph=None, notice_directory=None, script_roots=False):
     """Verify each selected cache entry once and return the requested inputs."""
     if (notice_graph is None) != (notice_directory is None):
         raise ValueError("Select both a registry notice graph and its notice directory")
@@ -66,7 +67,9 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         "cargo-registry",
         arguments,
         env=env,
-        input=json.dumps({"graph": selection, "notices": notices}).encode(),
+        input=json.dumps(
+            {"graph": selection, "notices": notices, "script_roots": script_roots}
+        ).encode(),
         capture_output=True,
     )
     if result.returncode:
@@ -81,4 +84,5 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         files={name: bytes.fromhex(data) for name, data in captured["files"].items()},
         retained={name: bytes.fromhex(data) for name, data in captured["retained"].items()},
         cache_ids={package_key(row["package"]): row["cache_id"] for row in captured["cache_ids"]},
+        script_roots=tuple(captured["script_roots"]),
     )

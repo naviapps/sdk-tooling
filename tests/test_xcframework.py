@@ -160,16 +160,6 @@ class NativeInputsTests(unittest.TestCase):
         path.write_text(value, newline="\n")
         return path
 
-    def package(self, relative, script=None):
-        return {
-            "manifest_path": str(self.root / relative / "Cargo.toml"),
-            "targets": (
-                [{"kind": ["custom-build"], "src_path": str(self.root / relative / script)}]
-                if script is not None
-                else []
-            ),
-        }
-
     def framework_inspection(self):
         inspector = Mock()
         inspector.inspect_c_header.return_value = 1
@@ -1026,8 +1016,7 @@ class NativeInputsTests(unittest.TestCase):
     def test_local_build_script_keeps_directory_inputs_conservative(self):
         self.write("crates/core/build.rs", "fn main() {}")
         extra = self.write("crates/core/data/input.txt", "build-time input")
-        roots = self.builder._build_script_roots([self.package("crates/core", "build.rs")])
-        selected = self.builder.inputs(self.production, build_script_roots=roots)
+        selected = self.builder.inputs(self.production, build_script_roots=["crates/core"])
         self.assertIn(extra.relative_to(self.root).as_posix(), selected)
 
     def test_added_build_script_input_invalidates_accepted_sources(self):
@@ -1043,10 +1032,7 @@ class NativeInputsTests(unittest.TestCase):
         self.write("crates/windows/Cargo.toml", '[package]\nname="unrelated"\n')
         self.write("crates/windows/build.rs", "fn main() {}")
         self.write("crates/windows/src/ui.rs", "fn old_ui() {}")
-        roots = self.builder._build_script_roots(
-            [self.package("crates/core", "build.rs"), self.package("crates/ffi")]
-        )
-        self.accept(roots)
+        self.accept(["crates/core"])
         before = self.builder.build_sources()
         self.write("crates/windows/src/ui.rs", "fn changed_ui() {}")
         self.verify_without_tools()
@@ -1095,10 +1081,7 @@ class NativeInputsTests(unittest.TestCase):
     def test_nested_custom_script_keeps_the_package_data_in_its_inventory(self):
         self.write("crates/core/scripts/generate.rs", "fn main() {}")
         self.write("crates/core/data/input.txt", "package input outside scripts")
-        roots = self.builder._build_script_roots(
-            [self.package("crates/core", "scripts/generate.rs")]
-        )
-        self.accept(roots)
+        self.accept(["crates/core"])
         self.assertIn("crates/core/data/input.txt", self.builder.inputs())
         self.write("crates/core/data/added.txt", "new package input")
         with self.assertRaisesRegex(ValueError, "Production source"):
@@ -1106,19 +1089,14 @@ class NativeInputsTests(unittest.TestCase):
 
     def test_disabled_script_has_no_selected_tree(self):
         self.write("crates/core/build.rs", "disabled by the package manifest")
-        roots = self.builder._build_script_roots([self.package("crates/core")])
-        self.accept(roots)
+        self.accept([])
         self.write("crates/core/data/unrelated.txt", "not used by a script")
         self.verify_without_tools()
-        self.assertEqual(roots, [])
 
     def test_preexisting_dep_info_keeps_the_selected_script_inventory(self):
         self.write("crates/core/build.rs", "fn main() {}")
-        descriptors = [self.package("crates/core", "build.rs")]
-        roots = self.builder._build_script_roots(descriptors)
-        self.accept(roots)
+        self.accept(["crates/core"])
         reused = XcframeworkBuilder(self.root, symbol_prefix="fixture_", minimum_macos="26.0")
-        self.assertEqual(reused._build_script_roots(descriptors), roots)
         self.verify_without_tools(reused)
         self.write("crates/core/new-input.txt", "new input after a cached build")
         with self.assertRaisesRegex(ValueError, "Production source"):
@@ -1144,7 +1122,9 @@ class NativeInputsTests(unittest.TestCase):
         ):
             graph = Mock()
             dependencies.return_value = graph, Mock()
-            graph.workspace_packages = [self.package("crates/core", "build.rs")]
+            self.capture_registry.return_value = replace(
+                self.registry, script_roots=("crates/core",)
+            )
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "directories changed during build"):
                 self.builder.build(self.build_environment, inspector=self.framework_inspection())
@@ -1173,12 +1153,30 @@ class NativeInputsTests(unittest.TestCase):
         ):
             graph = Mock()
             dependencies.return_value = graph, Mock()
-            graph.workspace_packages = []
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "tooling changed during build"):
                 self.builder.build(self.build_environment)
         publish.assert_not_called()
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
+
+    def test_cargo_units_must_be_verified_before_creating_the_framework(self):
+        graph = Mock()
+        graph.configure_remaps.side_effect = self.fixture_remaps
+        units = dict.fromkeys(self.builder.targets, [FIXTURE_UNIT])
+        self.receipt_tool.verify.side_effect = ValueError("unexpected Cargo artifact")
+        with (
+            patch.object(xcframework.sys, "platform", "darwin"),
+            patch.object(self.builder, "prepare_dependencies", return_value=(graph, Mock())),
+            patch.object(self.builder, "_production_sources", return_value=self.production),
+            patch.object(xcframework, "compile_darwin_slices", return_value=([], units)),
+            patch.object(macos_framework, "create_xcframework") as create,
+            self.assertRaisesRegex(ValueError, "unexpected Cargo artifact"),
+        ):
+            self.builder.build(self.build_environment)
+        self.receipt_tool.verify.assert_called_once_with(
+            units, {}, self.builder.targets, self.builder.package, self.builder.library
+        )
+        create.assert_not_called()
 
     def test_staged_framework_requires_fresh_and_unchanged_registry_and_dependency_inputs(self):
         original = b"Original archive license\r\n"
@@ -1193,8 +1191,8 @@ class NativeInputsTests(unittest.TestCase):
         changed_notices = replace(registry, files={name: b"Different"})
         changed_cache = replace(registry, cache_ids={cache_key: "after"})
         notice_graph, final_notice_graph = Mock(), Mock()
-        graph = Mock(workspace_packages=[])
-        final_graph = Mock(workspace_packages=[])
+        graph = Mock()
+        final_graph = Mock()
         graph.configure_remaps.side_effect = self.fixture_remaps
         accepted = hashes(files(self.root / "Artifacts"), self.root)
         libraries = [self.root / "compiled-arm64.dylib", self.root / "compiled-x86_64.dylib"]
@@ -1223,7 +1221,8 @@ class NativeInputsTests(unittest.TestCase):
             final_graph.provenance.reset_mock()
             final_graph.provenance.return_value = provenance
 
-            def capture(_graph, _notice_graph, *, env, offline=False):
+            def capture(_graph, _notice_graph, *, env, offline=False, script_roots):
+                self.assertTrue(script_roots)
                 if offline:
                     verify.assert_called_once()
                     return snapshot
@@ -1263,10 +1262,16 @@ class NativeInputsTests(unittest.TestCase):
             env = compile_slices.call_args.kwargs["env"]
             self.assertEqual(prepare.call_count, 2)
             first, final = self.capture_registry.call_args_list
-            self.assertEqual((first.args, first.kwargs), ((graph, notice_graph), {"env": env}))
+            self.assertEqual(
+                (first.args, first.kwargs),
+                ((graph, notice_graph), {"env": env, "script_roots": True}),
+            )
             self.assertEqual(
                 (final.args, final.kwargs),
-                ((final_graph, final_notice_graph), {"env": env, "offline": True}),
+                (
+                    (final_graph, final_notice_graph),
+                    {"env": env, "offline": True, "script_roots": True},
+                ),
             )
             self.assertIs(graph.configure_remaps.call_args.kwargs["registry_snapshot"], registry)
             if snapshot == registry:
@@ -1276,7 +1281,7 @@ class NativeInputsTests(unittest.TestCase):
         selection = str(self.compiler_launcher.relative_to(self.root))
         environment = {"CARGO_BUILD_RUSTC": selection}
         accepted = hashes(files(self.root / "Artifacts"), self.root)
-        graph = Mock(workspace_packages=[])
+        graph = Mock()
         graph.configure_remaps.side_effect = self.fixture_remaps
         notices = Mock()
 
@@ -1326,7 +1331,7 @@ class NativeInputsTests(unittest.TestCase):
         framework_path = "macos-arm64_x86_64/CFixture.framework"
         baseline = self.accept([])
         provenance = baseline["dependencies"]
-        graph = Mock(workspace_packages=[])
+        graph = Mock()
         graph.configure_remaps.return_value = provenance
         graph.provenance.return_value = provenance
         notices = Mock()
@@ -1417,12 +1422,13 @@ class NativeInputsTests(unittest.TestCase):
             self.assertIs(compile_slices.call_args.kwargs["receipt_tool"], self.receipt_tool)
             if failure == "symbols":
                 publish.assert_not_called()
-                self.receipt_tool.verify.assert_not_called()
+                self.receipt_tool.verify.assert_called_once()
             else:
                 signature.assert_called_once()
                 probe.assert_called_once()
                 publish.assert_called_once()
-                self.receipt_tool.verify.assert_called_once()
+                first, installed = self.receipt_tool.verify.call_args_list
+                self.assertEqual(first, installed)
             if failure:
                 self.assertEqual(
                     baseline["outputs"], hashes(files(self.builder.artifact), self.root)
@@ -1459,15 +1465,6 @@ class NativeInputsTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "overlaps"):
             builder.inputs(self.production, build_script_roots=["crates/core"])
-
-    def test_custom_script_cannot_escape_its_package_input_root(self):
-        self.write("crates/shared/build.rs", "fn main() {}")
-        for script in ("../shared/build.rs", str(self.root / "crates/shared/build.rs")):
-            with (
-                self.subTest(script=script),
-                self.assertRaisesRegex(ValueError, "package input root"),
-            ):
-                self.builder._build_script_roots([self.package("crates/core", script)])
 
     def test_case_aliases_of_existing_output_and_metadata_roots_are_rejected(self):
         target = self.root / "target"

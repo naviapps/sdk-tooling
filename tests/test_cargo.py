@@ -519,6 +519,72 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Cargo dependency selection changed"):
             changed.provenance(registry_snapshot=initial)
 
+    def test_macos_script_roots_come_from_selected_declared_targets(self):
+        core = next(
+            package for package in self.descriptors.values() if package["name"] == "sample-core"
+        )
+        script = self.root / "crates/core/scripts/generate.rs"
+        script.parent.mkdir()
+        script.write_text("fn main() {}")
+        core["targets"] = [{"kind": ["custom-build"], "src_path": str(script)}]
+        fallback = self.root / "crates/ffi/build.rs"
+        fallback.write_text("fn main() {}")
+        unrelated = self.workspace("unrelated-script", "unrelated")
+        unrelated["targets"] = [
+            {"kind": ["custom-build"], "src_path": str(self.root / "crates/unrelated/build.rs")}
+        ]
+        dependencies = self.dependencies(targets=TARGETS[:2])
+        product = FfiProduct(self.root, symbol_prefix="sample_")
+        snapshot = product.capture_registry(dependencies, env=self.env, script_roots=True)
+        self.assertEqual(snapshot.script_roots, ("crates/core",))
+        self.assertIn(
+            "crates/ffi/build.rs",
+            next(
+                package
+                for package in snapshot.provenance["packages"]
+                if package["name"] == "sample-ffi"
+            )["inputs"],
+        )
+
+    def test_declared_macos_script_cannot_escape_its_package_input_root(self):
+        core = next(
+            package for package in self.descriptors.values() if package["name"] == "sample-core"
+        )
+        shared = self.root / "crates/shared/build.rs"
+        shared.parent.mkdir()
+        shared.write_text("fn main() {}")
+        product = FfiProduct(self.root, symbol_prefix="sample_")
+
+        for script in (self.root / "crates/core/../shared/build.rs", shared):
+            core["targets"] = [{"kind": ["custom-build"], "src_path": str(script)}]
+            dependencies = self.dependencies(targets=TARGETS[:2])
+            with (
+                self.subTest(script=script),
+                self.assertRaisesRegex(RuntimeError, "package input root"),
+            ):
+                product.capture_registry(dependencies, env=self.env, script_roots=True)
+            snapshot = product.capture_registry(dependencies, env=self.env)
+            self.assertEqual(snapshot.script_roots, ())
+            record = next(
+                package
+                for package in snapshot.provenance["packages"]
+                if package["name"] == "sample-core"
+            )
+            self.assertIn("crates/shared/build.rs", record["inputs"])
+
+    def test_macos_script_root_rejects_a_package_directory_with_parent_traversal(self):
+        core = next(
+            package for package in self.descriptors.values() if package["name"] == "sample-core"
+        )
+        (self.root / "crates/core/build.rs").write_text("fn main() {}")
+        directory = self.root / "crates/core/../core"
+        core["manifest_path"] = str(directory / "Cargo.toml")
+        core["targets"] = [{"kind": ["custom-build"], "src_path": str(directory / "build.rs")}]
+        dependencies = self.dependencies(targets=TARGETS[:2])
+        product = FfiProduct(self.root, symbol_prefix="sample_")
+        with self.assertRaisesRegex(RuntimeError, "escapes its selected source root"):
+            product.capture_registry(dependencies, env=self.env, script_roots=True)
+
     def test_provenance_contains_workspace_build_inputs_without_local_absolute_paths(self):
         (self.root / "crates/core/build.rs").write_text("fn main() {}\n")
         (self.root / ".cargo").mkdir()

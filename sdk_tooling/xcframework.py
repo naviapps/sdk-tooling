@@ -20,7 +20,6 @@ from .artifacts import (
     publish_framework,
     write_json,
 )
-from .cargo import build_script_targets
 from .cargo_build import compile_darwin_slices, verify_units
 from .ffi import (
     CARGO_BUILD_RECEIPT,
@@ -171,33 +170,6 @@ class XcframeworkBuilder(FfiProduct):
             expected_sha256=expected_sha256,
             expected_header_sha256=expected_header_sha256,
         )
-
-    def _build_script_roots(self, packages):
-        roots = []
-        for package in packages:
-            scripts = build_script_targets(package)
-            if not scripts:
-                continue
-            root = Path(package["manifest_path"]).parent
-            if not root.is_absolute() or not root.is_relative_to(self.root):
-                raise ValueError("Local build-script package escapes the repository")
-            relative = root.relative_to(self.root).as_posix()
-            for script in scripts:
-                if (
-                    not script.is_absolute()
-                    or not script.is_relative_to(root)
-                    or ".." in script.relative_to(root).parts
-                ):
-                    raise ValueError("Local build script must stay inside its package input root")
-                path = root
-                for part in script.relative_to(root).parts:
-                    path /= part
-                    if path.is_symlink():
-                        raise ValueError("Local build script contains a symlink")
-                if not script.is_file():
-                    raise ValueError("Local build script must be an existing ordinary file")
-            roots.append(relative)
-        return sorted(set(roots))
 
     def _build_script_inventory(self, roots, *, inspector=None, tool_inputs=None):
         if not isinstance(roots, list):
@@ -484,12 +456,12 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("Preinstall the SDK's pinned Rust compiler and Darwin targets")
         before = self.build_sources(windows=False)
         graph, notice_graph = self.prepare_dependencies(env, targets=self.targets)
-        registry = self.capture_registry(graph, notice_graph, env=env)
+        registry = self.capture_registry(graph, notice_graph, env=env, script_roots=True)
         notice_files = self.capture_notices(registry, runtime_files)
         dependencies = graph.configure_remaps(
             env, sysroot=compiler.sysroot, registry_snapshot=registry
         )
-        script_roots = self._build_script_roots(graph.workspace_packages)
+        script_roots = list(registry.script_roots)
         script_inputs = {"inspector": inspector, "tool_inputs": tool_inputs}
         _, before_directories = self._build_script_inventory(script_roots, **script_inputs)
         previous_outputs = self._installed_product()
@@ -518,6 +490,14 @@ class XcframeworkBuilder(FfiProduct):
             raise ValueError("Build-script input directories changed during build")
         if self.tool_inputs() != tool_inputs:
             raise ValueError("Native build tooling changed during build")
+        verify_units(
+            cargo_build,
+            dependencies,
+            self.targets,
+            self.package,
+            self.library,
+            receipt_tool=receipt_tool,
+        )
         directory = self.root / ".native-build"
         directory.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=directory) as temporary:
@@ -580,7 +560,7 @@ class XcframeworkBuilder(FfiProduct):
                 env, targets=self.targets, notice_env=dict(env, CARGO_NET_OFFLINE="true")
             )
             final_registry = self.capture_registry(
-                final_graph, final_notice_graph, env=env, offline=True
+                final_graph, final_notice_graph, env=env, offline=True, script_roots=True
             )
             if self.capture_notices(final_registry, final_runtime_files) != notice_files:
                 raise ValueError(
@@ -592,7 +572,6 @@ class XcframeworkBuilder(FfiProduct):
                 )
             if (
                 final_graph.provenance(registry_snapshot=final_registry) != dependencies
-                or self._build_script_roots(final_graph.workspace_packages) != script_roots
                 or self.build_sources(windows=False) != before
                 or self.tool_inputs() != tool_inputs
                 or self._installed_product() != previous_outputs

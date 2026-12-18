@@ -645,6 +645,14 @@ def _built_artifact(
                 )
             ):
                 raise ValueError("Native sources or dependencies changed during the Windows build")
+            verify_units(
+                {target: units},
+                dependencies,
+                [target],
+                builder.package,
+                builder.library,
+                receipt_tool=receipt_tool,
+            )
             parent.mkdir(parents=True, exist_ok=True)
             if destination.exists():
                 previous = json.loads((destination / "native-build.json").read_text())
