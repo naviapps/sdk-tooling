@@ -1,10 +1,10 @@
 use crate::{
     Notice, NoticeScope, PackageRequest, Result, VerifiedArchive, VerifiedPackage,
-    check_relative_path, open_file, sha256_hex,
+    check_relative_path, is_link, open_file, sha256_hex,
 };
 use caseless::default_case_fold_str;
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{MapAccess, Visitor},
 };
 use std::{
@@ -23,11 +23,21 @@ const MISMATCH: &str = "Registry upstream notices differ from their owned paths 
 type NoticeFiles = BTreeMap<String, Vec<u8>>;
 
 /// Snapshot of the notice files to ship with a verified registry dependency graph.
+#[derive(Serialize)]
 pub struct CapturedNotices {
     /// Generated archive originals and their checksum index.
+    #[serde(serialize_with = "serialize_files")]
     pub files: NoticeFiles,
     /// Verified workspace-owned upstream originals and their original manifest.
+    #[serde(serialize_with = "serialize_files")]
     pub retained: NoticeFiles,
+}
+
+fn serialize_files<S: Serializer>(
+    files: &NoticeFiles,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_map(files.iter().map(|(path, bytes)| (path, hex::encode(bytes))))
 }
 
 /// A retained notice inventory captured from an independently verified source.
@@ -155,9 +165,21 @@ pub fn capture_notices(
 ) -> Result<CapturedNotices> {
     let (archives, retained) =
         verify_selected(lock_bytes, requests, workspace_root, notice_directory)?;
+    render_notices(
+        archives
+            .into_iter()
+            .zip(requests.iter().map(|request| request.source)),
+        retained,
+    )
+}
+
+pub(super) fn render_notices<'a>(
+    archives: impl Iterator<Item = (VerifiedArchive, &'a str)>,
+    retained: NoticeFiles,
+) -> Result<CapturedNotices> {
     let mut files = BTreeMap::new();
     let mut records = Vec::new();
-    for (archive, request) in archives.into_iter().zip(requests) {
+    for (archive, source) in archives {
         let package = archive.package;
         if package.notices.is_empty() {
             continue;
@@ -172,7 +194,7 @@ pub fn capture_notices(
             checksum: archive.checksum,
             directory,
             files: digests,
-            source: request.source,
+            source,
         });
     }
     records.sort_unstable_by(|a, b| a.directory.cmp(&b.directory));
@@ -208,6 +230,15 @@ fn verify_selected(
     workspace_root: &Path,
     notice_directory: &str,
 ) -> Result<(Vec<VerifiedArchive>, NoticeFiles)> {
+    let (mut retained, files) = load_retained(workspace_root, notice_directory)?;
+    let archives = retained.verify_archives(lock_bytes, requests)?;
+    Ok((archives, files))
+}
+
+pub(super) fn load_retained(
+    workspace_root: &Path,
+    notice_directory: &str,
+) -> Result<(Index, NoticeFiles)> {
     check_relative_path(notice_directory)?;
     let mut directory = workspace_root.canonicalize()?;
     for component in notice_directory.split('/') {
@@ -216,9 +247,7 @@ fn verify_selected(
             verify_directory(&directory, &metadata)?;
         }
     }
-    let (mut retained, files) = Index::load(&directory)?;
-    let archives = retained.verify_archives(lock_bytes, requests)?;
-    Ok((archives, files))
+    Index::load(&directory)
 }
 
 impl Index {
@@ -304,18 +333,34 @@ impl Index {
         lock_bytes: &[u8],
         requests: &[PackageRequest<'_>],
     ) -> Result<Vec<VerifiedArchive>> {
+        Self::check_selection(
+            requests
+                .iter()
+                .map(|request| (request.name, request.version)),
+        )?;
+        let archives =
+            crate::verify_packages(lock_bytes, requests, NoticeScope::TopLevel, Some(self))?;
+        self.require_consumed()?;
+        Ok(archives)
+    }
+
+    pub(super) fn check_selection<'a>(
+        packages: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
         let mut selected = BTreeSet::new();
-        for request in requests {
-            if !selected.insert(format!("{}-{}", request.name, request.version)) {
+        for (name, version) in packages {
+            if !selected.insert(format!("{name}-{version}")) {
                 return Err("Registry notice directory has conflicting package identities".into());
             }
         }
-        let archives =
-            crate::verify_packages(lock_bytes, requests, NoticeScope::TopLevel, Some(self))?;
+        Ok(())
+    }
+
+    pub(super) fn require_consumed(&self) -> Result<()> {
         if !self.0.is_empty() {
             return Err("Registry upstream notices name crates outside the selected graph".into());
         }
-        Ok(archives)
+        Ok(())
     }
 
     pub(super) fn verify_package(
@@ -363,7 +408,7 @@ fn optional_metadata(path: &Path) -> io::Result<Option<Metadata>> {
 }
 
 fn verify_directory(path: &Path, metadata: &Metadata) -> Result<()> {
-    if !metadata.is_dir() || path.canonicalize()? != path {
+    if !metadata.is_dir() || is_link(metadata) || path.canonicalize()? != path {
         return Err("Registry upstream notice directory must be an ordinary directory".into());
     }
     Ok(())

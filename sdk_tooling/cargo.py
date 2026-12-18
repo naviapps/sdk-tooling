@@ -18,12 +18,11 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from . import runtime_notices
+from . import registry_notices, runtime_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .git_sources import pinned_checkout_root, verify_checkout
 from .registry_sources import (
-    RegistryInputs,
     cached_metadata,
     inspection_runner,
     lock_index,
@@ -199,6 +198,13 @@ def _offline_environment(environment):
     return dict(source_environment(environment), CARGO_NET_OFFLINE="true")
 
 
+def _notice_environment(env, *, offline):
+    helper_env = dict(source_environment(env), RUSTUP_AUTO_INSTALL="0", CARGO_ENCODED_RUSTFLAGS="")
+    if offline:
+        helper_env["CARGO_NET_OFFLINE"] = "true"
+    return helper_env
+
+
 def git_package_identity(url, revision):
     return f"git+{url}?rev={revision}#{revision}"
 
@@ -261,21 +267,18 @@ def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment
 class CargoDependencies:
     """Resolve the union of explicit targets' selected normal/build closures.
 
-    No Cargo build, fetch, Git network command or credential helper is invoked.
-    Resolution is fixed at construction. Reads verify source bytes unless the
-    caller supplies inspected registry inputs to reverify before publication.
+    Resolution is fixed at construction and uses only cached metadata. Source
+    reads verify the selected bytes or accept a verified registry snapshot.
     """
 
     @classmethod
-    def resolver(cls, root, env, *, archive_index=None):
+    def resolver(cls, root, env):
         """Share Cargo metadata across selections in one preparation phase."""
         root, env = Path(root).resolve(), dict(env)
         metadata = cached_metadata(root, _offline_environment(env))
 
         def select(packages, targets):
-            return cls(
-                root, packages, targets, env, archive_index=archive_index, _metadata=metadata
-            )
+            return cls(root, packages, targets, env, _metadata=metadata)
 
         return select
 
@@ -286,7 +289,6 @@ class CargoDependencies:
         targets: Sequence[str],
         env: dict,
         *,
-        archive_index=None,
         _metadata=None,
     ):
         self.root = Path(root).resolve()
@@ -294,7 +296,6 @@ class CargoDependencies:
             raise ValueError("Select package names and at least one target")
         self.roots, self.targets = sorted(set(packages)), sorted(set(targets))
         self.env = _offline_environment(env)
-        self._archive_index = archive_index
         metadata = cached_metadata(self.root, self.env) if _metadata is None else _metadata
 
         try:
@@ -309,12 +310,6 @@ class CargoDependencies:
 
     def packages_for_target(self, target):
         return (package for package in self.packages if target in self._features[package["id"]])
-
-    def _registry(self, inputs, package, record):
-        try:
-            return inputs.inspect(package, record)
-        except ValueError as error:
-            raise RuntimeError(str(error)) from error
 
     def _git(self, package):
         source = _source(package["source"])
@@ -355,17 +350,21 @@ class CargoDependencies:
             )
         return repository, verified
 
-    def provenance(self, *, registry_inputs=None):
+    def provenance(self, *, registry_snapshot=None):
         """Return {roots, targets, workspaceInputs, packages}; no local absolute paths."""
-        if registry_inputs is None:
-            registry_inputs = RegistryInputs(self._archive_index)
-        return self._dependency_inputs(registry_inputs)[0]
+        return self._dependency_inputs(registry_snapshot)[0]
 
-    def _dependency_inputs(self, registry_inputs):
+    def _dependency_inputs(self, registry_snapshot):
+        if registry_snapshot is None:
+            registry_snapshot = registry_notices.snapshot(
+                self, env=_notice_environment(self.env, offline=True)
+            )
         workspace = {
             "Cargo.toml": _read(self.root / "Cargo.toml"),
             "Cargo.lock": _read(self.root / "Cargo.lock"),
         }
+        if _hash(workspace["Cargo.lock"]) != registry_snapshot.lock_digest:
+            raise RuntimeError("Cargo.lock changed after registry verification")
         locked_packages = lock_index(workspace["Cargo.lock"])
         for name in (
             "rust-toolchain.toml",
@@ -401,9 +400,11 @@ class CargoDependencies:
             elif source and source.startswith(("registry+", "sparse+")):
                 _source(source)
                 locked = locked_package(locked_packages, package)
-                registry, _ = self._registry(registry_inputs, package, locked)
+                registry = registry_snapshot.sources.get(registry_notices.package_key(package))
+                if registry is None or registry.checksum != locked.get("checksum"):
+                    raise RuntimeError("Registry snapshot lacks the exact locked source inputs")
                 record.update(
-                    source=source, checksum=locked["checksum"], inputs=registry.files.copy()
+                    source=source, checksum=registry.checksum, inputs=registry.inputs.copy()
                 )
                 remaps.add(
                     (
@@ -429,15 +430,13 @@ class CargoDependencies:
             remaps,
         )
 
-    def configure_remaps(self, env, *, sysroot, registry_inputs=None):
+    def configure_remaps(self, env, *, sysroot, registry_snapshot=None):
         """Set stable remaps from the same verified inputs returned as provenance."""
-        if registry_inputs is None:
-            registry_inputs = RegistryInputs(self._archive_index)
         flags = rustflags(env)
         sysroot = Path(sysroot)
         if not sysroot.is_absolute() or not sysroot.is_dir():
             raise RuntimeError("Compiler did not report an installed absolute sysroot")
-        provenance, remaps = self._dependency_inputs(registry_inputs)
+        provenance, remaps = self._dependency_inputs(registry_snapshot)
         remaps.update(((self.root, "/workspace"), (sysroot, "/rust-toolchain")))
         for path, label in sorted(
             remaps, key=lambda item: (len(str(item[0])), str(item[0]), item[1])
@@ -448,9 +447,9 @@ class CargoDependencies:
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
         return provenance
 
-    def registry_packages(self, *, registry_inputs=None):
-        """Return the registry identities for notice capture and track them until publication."""
-        packages = [
+    def registry_packages(self):
+        """Return the selected registry descriptors for verification."""
+        return [
             {
                 "name": package["name"],
                 "version": package["version"],
@@ -460,11 +459,6 @@ class CargoDependencies:
             for package in self.packages
             if (source := package.get("source")) and source.startswith(("registry+", "sparse+"))
         ]
-        if registry_inputs is not None and packages:
-            locked = lock_index(_read(self.root / "Cargo.lock"))
-            for package in packages:
-                self._registry(registry_inputs, package, locked_package(locked, package))
-        return packages
 
 
 def _runtime_destination(root, notice_directory):

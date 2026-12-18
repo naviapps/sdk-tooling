@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -16,6 +17,7 @@ from sdk_tooling.__main__ import main
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.consumers import c_framework
 from sdk_tooling.ffi import RustCompiler
+from sdk_tooling.registry_notices import RegistrySnapshot
 from sdk_tooling.rust_tools import C_HEADER_SOURCE
 from sdk_tooling.xcframework import MACHO_INSPECTOR, XcframeworkBuilder
 from tests.cargo_build_fixtures import FIXTURE_UNIT, fixture_dependencies
@@ -107,13 +109,6 @@ class NativeInputsTests(unittest.TestCase):
                 return_value=(self.runtime_files, self.compiler),
             )
         )
-        self.registry_notices = self.enterContext(
-            patch.object(
-                ffi.registry_notices,
-                "capture",
-                return_value=({"registry-notices.json": b"[]\n"}, {}),
-            )
-        )
         sources = {
             "Cargo.toml": '[workspace]\nmembers=["crates/core","crates/ffi"]\n',
             "Cargo.lock": "version = 4\n",
@@ -131,6 +126,16 @@ class NativeInputsTests(unittest.TestCase):
         }
         for path, content in sources.items():
             self.write(path, content)
+        self.registry = RegistrySnapshot(
+            hashlib.sha256((self.root / "Cargo.lock").read_bytes()).hexdigest(),
+            {},
+            {"registry-notices.json": b"[]\n"},
+            {},
+            {},
+        )
+        self.capture_registry = self.enterContext(
+            patch.object(ffi.FfiProduct, "capture_registry", return_value=self.registry)
+        )
         self.builder = XcframeworkBuilder(self.root, symbol_prefix="fixture_", minimum_macos="26.0")
         self.production = [
             self.root / name for name in ("crates/ffi/src/lib.rs", "crates/core/src/lib.rs")
@@ -175,7 +180,7 @@ class NativeInputsTests(unittest.TestCase):
         return inspector
 
     @staticmethod
-    def fixture_remaps(env, *, sysroot, registry_inputs):
+    def fixture_remaps(env, *, sysroot, registry_snapshot):
         env["CARGO_ENCODED_RUSTFLAGS"] = ""
         return {}
 
@@ -440,6 +445,7 @@ class NativeInputsTests(unittest.TestCase):
         inspect.inspect_c_header.assert_called_once()
         cargo.assert_not_called()
         self.runtime_notices.assert_not_called()
+        self.capture_registry.assert_not_called()
         inspector.assert_not_called()
 
     def test_test_only_rust_edit_does_not_invalidate_production(self):
@@ -808,12 +814,9 @@ class NativeInputsTests(unittest.TestCase):
         self.assertIn("ThirdParty/Core/LICENSE", before)
         self.assertIn("tools/core-native.py", before)
         self.assertNotIn("ThirdParty/Product/LICENSE", before)
-        graph = Mock()
         self.assertNotIn(
             b"product-only notice",
-            builder.notices(
-                builder.capture_notices(graph, self.runtime_files, env=self.build_environment)
-            ),
+            builder.notices(builder.capture_notices(self.registry, self.runtime_files)),
         )
         self.write("ThirdParty/Product/LICENSE", "changed product notice")
         self.assertEqual(builder.inputs(self.production, build_script_roots=[]), before)
@@ -845,13 +848,10 @@ class NativeInputsTests(unittest.TestCase):
             self.root, symbol_prefix="fixture_", notice_directory="ThirdParty/Core"
         )
 
-        graph = Mock()
         self.runtime_files.update(
             {"provenance.json": b'{"version": "1.99.1"}\n', "LICENSE-MIT": license_bytes}
         )
-        notices = product.notices(
-            product.capture_notices(graph, self.runtime_files, env=self.build_environment)
-        )
+        notices = product.notices(product.capture_notices(self.registry, self.runtime_files))
         self.assertNotIn(provenance.encode(), notices)
         self.assertIn(license_bytes, notices)
         self.assertIn(
@@ -1318,40 +1318,97 @@ class NativeInputsTests(unittest.TestCase):
         publish.assert_not_called()
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
 
-    def test_changed_registry_notices_prevent_publishing_the_captured_framework(self):
+    def test_staged_framework_requires_fresh_and_unchanged_registry_and_dependency_inputs(self):
         original = b"Original archive license\r\n"
         name = "fixture-registry-1.0.0/LICENSE"
-        self.registry_notices.side_effect = [({name: original}, {}), ({name: b"Different"}, {})]
-        notices = Mock()
+        cache_key = (
+            "fixture-registry",
+            "1.0.0",
+            "registry+https://github.com/rust-lang/crates.io-index",
+            str(self.root / "registry/src/index/fixture-registry-1.0.0/Cargo.toml"),
+        )
+        registry = replace(self.registry, files={name: original}, cache_ids={cache_key: "before"})
+        changed_notices = replace(registry, files={name: b"Different"})
+        changed_cache = replace(registry, cache_ids={cache_key: "after"})
+        notice_graph, final_notice_graph = Mock(), Mock()
         graph = Mock(workspace_packages=[])
+        final_graph = Mock(workspace_packages=[])
         graph.configure_remaps.side_effect = self.fixture_remaps
         accepted = hashes(files(self.root / "Artifacts"), self.root)
         libraries = [self.root / "compiled-arm64.dylib", self.root / "compiled-x86_64.dylib"]
         units = dict.fromkeys(self.builder.targets, [FIXTURE_UNIT])
-        with (
-            patch("sdk_tooling.xcframework.sys.platform", "darwin"),
-            patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
-            patch.object(self.builder, "dependency_provenance", return_value={}),
-            patch.object(self.builder, "_production_sources", return_value=self.production),
-            patch.object(
-                self.builder, "_verify_framework", return_value=(["_fixture_abi_version"], 1)
-            ),
-            patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=(libraries, units)),
-            patch("sdk_tooling.xcframework.abi_probe_architecture", return_value="arm64"),
-            patch("sdk_tooling.macos_framework.create_xcframework") as assemble,
-            patch("sdk_tooling.xcframework.publish_framework") as publish,
-            self.assertRaisesRegex(ValueError, "Third-party notices changed"),
+
+        def assemble(output, *args, **kwargs):
+            output.mkdir()
+            (output / "Info.plist").write_bytes(b"packaged metadata")
+
+        def verify_staged(framework, *_args, **_kwargs):
+            if mutate_stage:
+                path = framework.parents[1] / "Info.plist"
+                replacement = path.with_suffix(".new")
+                replacement.write_bytes(path.read_bytes())
+                replacement.replace(path)
+            return ["_fixture_abi_version"], 1
+
+        for snapshot, provenance, mutate_stage, error in (
+            (changed_notices, {}, False, "Third-party notices changed"),
+            (changed_cache, {}, False, "Cargo registry inputs changed"),
+            (registry, {"changed": True}, False, "SDK source or artifact changed"),
+            (registry, {}, True, "Staged framework changed"),
         ):
-            assemble.side_effect = lambda output, *args, **kwargs: output.mkdir()
-            self.builder.build(self.build_environment)
-        self.assertIn(
-            b"ThirdParty/fixture-registry-1.0.0/LICENSE =====\n" + original,
-            assemble.call_args.kwargs["notices"],
-        )
-        self.assertEqual(assemble.call_args.kwargs["libraries"], libraries)
-        self.assertFalse((self.root / "ThirdParty/fixture-registry-1.0.0").exists())
-        publish.assert_not_called()
-        self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
+            self.capture_registry.reset_mock()
+            graph.configure_remaps.reset_mock()
+            final_graph.provenance.reset_mock()
+            final_graph.provenance.return_value = provenance
+
+            def capture(_graph, _notice_graph, *, env, offline=False):
+                if offline:
+                    verify.assert_called_once()
+                    return snapshot
+                verify.assert_not_called()
+                return registry
+
+            self.capture_registry.side_effect = capture
+            with (
+                self.subTest(error=error),
+                patch.object(xcframework.sys, "platform", "darwin"),
+                patch.object(
+                    self.builder,
+                    "prepare_dependencies",
+                    side_effect=[(graph, notice_graph), (final_graph, final_notice_graph)],
+                ) as prepare,
+                patch.object(self.builder, "_production_sources", return_value=self.production),
+                patch.object(
+                    self.builder, "_verify_framework", side_effect=verify_staged
+                ) as verify,
+                patch.object(
+                    xcframework, "compile_darwin_slices", return_value=(libraries, units)
+                ) as compile_slices,
+                patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
+                patch.object(macos_framework, "create_xcframework", side_effect=assemble) as create,
+                patch.object(xcframework, "publish_framework") as publish,
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                self.builder.build(self.build_environment)
+            self.assertIn(
+                b"ThirdParty/fixture-registry-1.0.0/LICENSE =====\n" + original,
+                create.call_args.kwargs["notices"],
+            )
+            self.assertEqual(create.call_args.kwargs["libraries"], libraries)
+            self.assertFalse((self.root / "ThirdParty/fixture-registry-1.0.0").exists())
+            publish.assert_not_called()
+            self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
+            env = compile_slices.call_args.kwargs["env"]
+            self.assertEqual(prepare.call_count, 2)
+            first, final = self.capture_registry.call_args_list
+            self.assertEqual((first.args, first.kwargs), ((graph, notice_graph), {"env": env}))
+            self.assertEqual(
+                (final.args, final.kwargs),
+                ((final_graph, final_notice_graph), {"env": env, "offline": True}),
+            )
+            self.assertIs(graph.configure_remaps.call_args.kwargs["registry_snapshot"], registry)
+            if snapshot == registry:
+                final_graph.provenance.assert_called_once_with(registry_snapshot=snapshot)
 
     def test_build_rechecks_the_selected_compiler_before_publication(self):
         selection = str(self.compiler_launcher.relative_to(self.root))
@@ -1375,7 +1432,6 @@ class NativeInputsTests(unittest.TestCase):
                 xcframework, "framework_inspector", return_value=nullcontext(Mock())
             ) as inspector,
             patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
-            patch.object(self.builder, "dependency_provenance", return_value={}),
             patch.object(self.builder, "_production_sources", return_value=self.production),
             patch.object(self.builder, "_verify_framework", side_effect=verify_staged_framework),
             patch.object(xcframework, "compile_darwin_slices", return_value=([], {})) as cargo,
@@ -1410,6 +1466,7 @@ class NativeInputsTests(unittest.TestCase):
         provenance = baseline["dependencies"]
         graph = Mock(workspace_packages=[])
         graph.configure_remaps.return_value = provenance
+        graph.provenance.return_value = provenance
         notices = Mock()
         stages = [
             ("symbols", "Native exports differ"),
@@ -1478,7 +1535,6 @@ class NativeInputsTests(unittest.TestCase):
                 self.subTest(failure=failure),
                 patch("sdk_tooling.xcframework.sys.platform", "darwin"),
                 patch.object(self.builder, "prepare_dependencies", return_value=(graph, notices)),
-                patch.object(self.builder, "dependency_provenance", return_value=provenance),
                 patch.object(self.builder, "_production_sources", return_value=self.production),
                 patch.object(
                     xcframework, "compile_darwin_slices", return_value=([], baseline["cargoBuild"])

@@ -11,7 +11,6 @@ from sdk_tooling import c_headers
 from sdk_tooling.__main__ import main
 from sdk_tooling.artifacts import hashes
 from sdk_tooling.native_plan import ffi_product
-from sdk_tooling.registry_sources import RegistryArchiveIndex
 from sdk_tooling.windows_delivery import _stage_c_headers
 from sdk_tooling.xcframework import xcframework
 from tests.filesystem_fixtures import symlink_or_skip
@@ -211,7 +210,7 @@ class CHeaderTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ordinary local paths"):
                 main(command)
 
-    def test_xcframework_builds_share_one_archive_index(self):
+    def test_xcframework_builds_share_inspector_and_receipt_session(self):
         products = {"alpha": Mock(), "beta": Mock()}
         compiler = str(self.root / "toolchain" / "rustc")
         with (
@@ -222,6 +221,7 @@ class CHeaderTests(unittest.TestCase):
             self.assertEqual(main(["xcframework"]), 0)
 
         options = products["alpha"].build.call_args.kwargs
-        self.assertIsInstance(options["archive_index"], RegistryArchiveIndex)
         self.assertEqual(products["alpha"].build.call_args.args, ({"RUSTC": compiler},))
         products["beta"].build.assert_called_once_with({"RUSTC": compiler}, **options)
+        self.assertIsNotNone(options["inspector"])
+        self.assertIsNotNone(options["receipt_session"])

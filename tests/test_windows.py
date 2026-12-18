@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -20,7 +21,7 @@ from sdk_tooling import (
 )
 from sdk_tooling.artifacts import file_sha256, files, hashes, publish, stage_native
 from sdk_tooling.ffi import CARGO_BUILD_RECEIPT, RustCompiler
-from sdk_tooling.registry_sources import RegistryInputs
+from sdk_tooling.registry_notices import RegistrySnapshot
 from sdk_tooling.windows import (
     MSVC_TARGETS,
     build_library,
@@ -35,6 +36,8 @@ from tests.filesystem_fixtures import write_pe
 
 FIXTURE_COMPILER_REVISION = "a" * 40
 FIXTURE_ABI_VERSIONS = {"fixture_abi_version": 1}
+FIXTURE_BUILD_REGISTRY = ("fixture", "1.0.0", "registry+example", "/build/cache/Cargo.toml")
+FIXTURE_NOTICE_REGISTRY = ("notice", "1.0.0", "registry+example", "/notice/cache/Cargo.toml")
 
 
 def fixture_contract(_library):
@@ -471,6 +474,22 @@ class WindowsPublicationTests(unittest.TestCase):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
+        graph, notice_graph, compiled_graph = Mock(), object(), Mock()
+
+        def prepare_dependencies(_env, *, targets, windows_target):
+            self.assertEqual(targets, [windows_target])
+            dependencies = fixture_dependencies(*targets)
+            graph.configure_remaps.return_value = dependencies
+            graph.provenance.return_value = dependencies
+            compiled_graph.provenance.return_value = dependencies
+            return graph, notice_graph
+
+        def capture_registry(_graph, notice_graph=None, *, env, offline=False):
+            cache_ids = {FIXTURE_BUILD_REGISTRY: "initial build cache"}
+            if notice_graph is not None:
+                cache_ids[FIXTURE_NOTICE_REGISTRY] = "initial notice cache"
+            return RegistrySnapshot("lock digest", {}, {}, {}, cache_ids)
+
         builder = SimpleNamespace(
             root=root,
             rustc=rustc,
@@ -482,7 +501,11 @@ class WindowsPublicationTests(unittest.TestCase):
             ffi=root / "crates/ffi",
             notice_root=root / "ThirdParty",
             symbol_prefix="fixture_",
-            prepare_dependencies=Mock(return_value=(Mock(), object())),
+            prepare_dependencies=Mock(side_effect=prepare_dependencies),
+            graph=graph,
+            notice_graph=notice_graph,
+            compiled_graph=compiled_graph,
+            capture_registry=Mock(side_effect=capture_registry),
             capture_notices=Mock(
                 return_value=original
                 | {
@@ -652,12 +675,11 @@ class WindowsPublicationTests(unittest.TestCase):
         builder.runtime_report = compiler_report(target)
         with (
             patch.object(windows, "sys", SimpleNamespace(platform="win32")),
+            patch.object(windows, "CargoDependencies", return_value=builder.compiled_graph),
             patch("sdk_tooling.windows.compile_units", side_effect=self.compile),
             patch("sdk_tooling.windows.cargo_build_receipt", return_value=nullcontext(Mock())),
             patch("sdk_tooling.windows.probe_abi", side_effect=probe),
         ):
-            graph, _ = builder.prepare_dependencies.return_value
-            graph.configure_remaps.return_value = builder.dependency_provenance({}, [target])
             return build_library(
                 builder, {"PATH": str(builder.root)} | (environment or {}), **options
             )
@@ -680,8 +702,6 @@ class WindowsPublicationTests(unittest.TestCase):
         (std / "libstd-fixture.rlib").touch()
         native = MSVC_TARGETS["arm64"]
         target = MSVC_TARGETS["x64"]
-        graph, _ = builder.prepare_dependencies.return_value
-        graph.configure_remaps.return_value = fixture_dependencies(target)
         builder.symbol_prefix = "fixture_"
         events = []
         inspections = []
@@ -752,6 +772,7 @@ class WindowsPublicationTests(unittest.TestCase):
 
         with (
             patch.object(windows, "sys", SimpleNamespace(platform="win32")),
+            patch.object(windows, "CargoDependencies", return_value=builder.compiled_graph),
             patch.object(windows, "host_architecture", return_value="arm64"),
             patch.object(windows, "native_msvc_environment", side_effect=msvc) as select_msvc,
             patch.object(
@@ -1000,45 +1021,28 @@ class WindowsPublicationTests(unittest.TestCase):
     def test_two_products_keep_independent_receipts_and_verify_dependency_drift(self):
         with tempfile.TemporaryDirectory() as temporary:
             builder = self.fixture(Path(temporary).resolve())
+            target = MSVC_TARGETS["arm64"]
             parents = [
                 builder.root / ".native-build/windows" / item for item in ("first", "second")
             ]
-            indices = []
             for parent in parents:
                 builder.dependency_provenance.reset_mock()
                 result = self.build(builder, output_root=parent)
                 self.assertEqual(result, parent / "win-arm64")
-                options = builder.prepare_dependencies.call_args.kwargs
-                self.assertEqual(options["targets"], [MSVC_TARGETS["arm64"]])
-                self.assertEqual(options["windows_target"], MSVC_TARGETS["arm64"])
-                index = options["archive_index"]
-                indices.append(index)
-                built, staged, installed = (
-                    call for call in builder.dependency_provenance.call_args_list if call.kwargs
-                )
-                self.assertIs(built.kwargs["archive_index"], index)
-                self.assertIsNotNone(staged.kwargs["registry_inputs"])
-                self.assertIs(installed.kwargs["registry_inputs"], staged.kwargs["registry_inputs"])
                 self.assertEqual(
                     (result / "ThirdParty/notice.txt").read_bytes(), b"original\r\nnotice"
                 )
+                verify_artifact(builder, output_root=parent, inspect=fixture_contract)
+                builder.dependency_provenance.assert_not_called()
                 _, receipt = verify_artifact(
                     builder, output_root=parent, environment={}, inspect=fixture_contract
                 )
                 self.assertFalse(receipt["windowsRuntimeTested"])
-                self.assertNotIn("archive_index", builder.dependency_provenance.call_args.kwargs)
-                verify_artifact(
-                    builder,
-                    output_root=parent,
-                    environment={},
-                    archive_index=index,
-                    inspect=fixture_contract,
+                builder.dependency_provenance.assert_called_once_with(
+                    {}, targets=[target], notice_env={}
                 )
-                self.assertIs(
-                    builder.dependency_provenance.call_args.kwargs["archive_index"], index
-                )
-            self.assertIsNot(*indices)
-            builder.dependency_provenance = lambda env, targets: {"source": "changed"}
+            builder.dependency_provenance.side_effect = None
+            builder.dependency_provenance.return_value = {"source": "changed"}
             with self.assertRaisesRegex(ValueError, "dependency source"):
                 verify_artifact(
                     builder, output_root=parents[0], environment={}, inspect=fixture_contract
@@ -1047,33 +1051,29 @@ class WindowsPublicationTests(unittest.TestCase):
     def test_windows_artifact_contains_notice_snapshot_without_writing_source(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         builder = self.fixture(root)
-        graph, notice_graph = builder.prepare_dependencies.return_value
+        graph, notice_graph = builder.graph, builder.notice_graph
         sources = hashes([root / "LICENSE", *files(root / "ThirdParty")], root)
+        target = MSVC_TARGETS["arm64"]
+        result = self.build(builder)
 
-        with patch.object(
-            RegistryInputs, "reverify", autospec=True, side_effect=RegistryInputs.reverify
-        ) as reverify:
-            result = self.build(builder)
+        self.assertEqual(builder.prepare_dependencies.call_count, 2)
+        for call in builder.prepare_dependencies.call_args_list:
+            self.assertEqual(call.kwargs, {"targets": [target], "windows_target": target})
+        initial, compiled, installed = builder.capture_registry.call_args_list
+        initial_runtime, installed_runtime = builder.capture_runtime_notices.call_args_list
+        self.assertEqual(initial.args, (graph, notice_graph))
+        self.assertEqual(initial.kwargs, {"env": initial_runtime.args[0]})
+        self.assertEqual(compiled.args, (builder.compiled_graph,))
+        self.assertEqual(compiled.kwargs, {"env": initial_runtime.args[0], "offline": True})
+        self.assertEqual(installed.args, (graph, notice_graph))
+        self.assertEqual(installed.kwargs, {"env": installed_runtime.args[0], "offline": True})
 
         self.assertEqual(builder.capture_notices.call_count, 2)
         initial, recheck = builder.capture_notices.call_args_list
-        registry_inputs = initial.kwargs["registry_inputs"]
-        self.assertIs(registry_inputs, graph.configure_remaps.call_args.kwargs["registry_inputs"])
+        self.assertIs(initial.args[0], graph.configure_remaps.call_args.kwargs["registry_snapshot"])
         self.assertEqual(builder.sysroot, graph.configure_remaps.call_args.kwargs["sysroot"])
-        self.assertIs(registry_inputs, recheck.kwargs["registry_inputs"])
-        self.assertIs(
-            initial.kwargs["env"], builder.capture_runtime_notices.call_args_list[0].args[0]
-        )
-        self.assertIs(
-            recheck.kwargs["env"], builder.capture_runtime_notices.call_args_list[1].args[0]
-        )
-        self.assertNotIn("offline", initial.kwargs)
-        self.assertTrue(recheck.kwargs["offline"])
-        self.assertIs(
-            registry_inputs,
-            builder.dependency_provenance.call_args_list[-2].kwargs["registry_inputs"],
-        )
-        reverify.assert_called_once_with(registry_inputs)
+        self.assertIs(recheck.args[0], graph.provenance.call_args.kwargs["registry_snapshot"])
+        self.assertIsNot(initial.args[0], recheck.args[0])
         self.assertEqual(builder.capture_runtime_notices.call_count, 2)
         for call in builder.capture_runtime_notices.call_args_list:
             self.assertEqual(call.args[0]["CARGO_TARGET_DIR"], str(result.parent / "target"))
@@ -1082,7 +1082,6 @@ class WindowsPublicationTests(unittest.TestCase):
         )
         notices = builder.capture_notices.return_value
         for call in (initial, recheck):
-            self.assertIs(call.args[0], notice_graph)
             self.assertEqual(
                 {f"ThirdParty/Rust/{name}": data for name, data in call.args[1].items()},
                 {
@@ -1111,14 +1110,25 @@ class WindowsPublicationTests(unittest.TestCase):
                 ("fixture.dll", "changed identity"),
                 ("native-build.json", "receipt changed"),
                 ("registry", "Registry source differs"),
+                ("notice cache alias", "changed during Windows staging"),
             ):
 
                 def publish_changed(stage, destination, verify):
                     def verify_changed():
-                        if changed == "registry":
-                            with patch.object(
-                                RegistryInputs, "reverify", side_effect=ValueError(diagnostic)
-                            ):
+                        if changed in {"registry", "notice cache alias"}:
+                            capture_registry = builder.capture_registry
+
+                            def capture(*args, **kwargs):
+                                if changed == "registry":
+                                    raise ValueError(diagnostic)
+                                snapshot = capture_registry(*args, **kwargs)
+                                return replace(
+                                    snapshot,
+                                    cache_ids=snapshot.cache_ids
+                                    | {FIXTURE_NOTICE_REGISTRY: "different canonical cache"},
+                                )
+
+                            with patch.object(builder, "capture_registry", side_effect=capture):
                                 verify()
                             return
                         path = destination / changed
@@ -1145,8 +1155,35 @@ class WindowsPublicationTests(unittest.TestCase):
                 self.build(builder)
             self.assertTrue((result / "not-owned.txt").exists())
 
+    def test_changed_registry_before_staging_prevents_loading_the_candidate(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        builder = self.fixture(root)
+        result = self.build(builder)
+        original = hashes(files(result), result)
+        capture_registry = builder.capture_registry.side_effect
+
+        def capture(graph, notice_graph=None, **kwargs):
+            snapshot = capture_registry(graph, notice_graph, **kwargs)
+            if notice_graph is None:
+                snapshot = replace(
+                    snapshot, cache_ids={FIXTURE_BUILD_REGISTRY: "different canonical cache"}
+                )
+            return snapshot
+
+        builder.capture_registry.side_effect = capture
+        probe = Mock()
+        with self.assertRaisesRegex(ValueError, "dependencies changed during the Windows build"):
+            self.build(builder, probe=probe)
+        probe.assert_not_called()
+        self.assertEqual(hashes(files(result), result), original)
+
     def test_staging_input_change_cannot_replace_candidate(self):
-        for what in ("source", "dependency", "compiler", "notice"):
+        for what, diagnostic in (
+            ("source", "sources changed during Windows staging"),
+            ("dependency", "dependency source differs from its receipt"),
+            ("compiler", "changed during Windows staging"),
+            ("notice", "changed during Windows staging"),
+        ):
             with self.subTest(what=what), tempfile.TemporaryDirectory() as temporary:
                 builder = self.fixture(Path(temporary).resolve())
                 result = self.build(builder)
@@ -1158,9 +1195,7 @@ class WindowsPublicationTests(unittest.TestCase):
                     if what == "source":
                         builder.build_sources = lambda: {"runtime.rs": "changed"}
                     elif what == "dependency":
-                        builder.dependency_provenance = lambda env, targets, **_: {
-                            "source": "changed"
-                        }
+                        builder.graph.provenance.side_effect = lambda **_: {"source": "changed"}
                     elif what == "compiler":
                         replacement = builder.sysroot.with_name("replacement-sysroot")
                         shutil.copytree(builder.sysroot, replacement)
@@ -1170,7 +1205,7 @@ class WindowsPublicationTests(unittest.TestCase):
                             "ThirdParty/fixture-1.0.0/original/LICENSE": b"changed notice"
                         }
 
-                with self.assertRaisesRegex(ValueError, "changed during Windows staging"):
+                with self.assertRaisesRegex(ValueError, diagnostic):
                     self.build(builder, stage_extra=stage)
                 self.assertEqual(hashes(files(result), result), original)
 
@@ -1238,6 +1273,7 @@ class WindowsPublicationTests(unittest.TestCase):
             with (
                 self.subTest(failure=failure),
                 patch.object(windows, "sys", SimpleNamespace(platform="win32")),
+                patch.object(windows, "CargoDependencies", return_value=builder.compiled_graph),
                 patch("sdk_tooling.windows.host_architecture", return_value=host),
                 patch(
                     "sdk_tooling.windows.subprocess.check_output",
@@ -1258,9 +1294,8 @@ class WindowsPublicationTests(unittest.TestCase):
             ):
                 builder.prepare_dependencies.reset_mock()
                 builder.capture_runtime_notices.reset_mock()
+                builder.capture_registry.reset_mock()
                 builder.capture_notices.reset_mock()
-                graph, _ = builder.prepare_dependencies.return_value
-                graph.configure_remaps.return_value = fixture_dependencies(x64)
 
                 def build():
                     return build_library(
@@ -1315,12 +1350,17 @@ class WindowsPublicationTests(unittest.TestCase):
                     for call in builder.capture_runtime_notices.call_args_list:
                         self.assertEqual(call.args[0]["LIB"], "native ARM64 libs")
                         self.assertEqual(Path(call.args[0]["RUSTC"]), rustc)
-                    initial, recheck = builder.capture_notices.call_args_list
-                    for call in (initial, recheck):
+                    initial, compiled, recheck = builder.capture_registry.call_args_list
+                    for call in (initial, compiled, recheck):
                         self.assertEqual(call.kwargs["env"]["LIB"], "native ARM64 libs")
                         self.assertEqual(Path(call.kwargs["env"]["RUSTC"]), rustc)
                     self.assertNotIn("offline", initial.kwargs)
+                    self.assertTrue(compiled.kwargs["offline"])
                     self.assertTrue(recheck.kwargs["offline"])
+                    self.assertEqual(
+                        builder.dependency_provenance.call_args.kwargs["notice_env"]["LIB"],
+                        "native ARM64 libs",
+                    )
                     for call in evidence.call_args_list:
                         self.assertEqual(call.kwargs["cwd"], root)
                         self.assertEqual(call.kwargs["target"], arm64)

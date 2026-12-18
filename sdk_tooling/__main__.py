@@ -11,7 +11,6 @@ from pathlib import Path
 
 def _xcframework(args, *, root):
     from .c_headers import prepare_generated
-    from .registry_sources import RegistryArchiveIndex
     from .rust_tools import select_build_rustc
     from .xcframework import (
         framework_inspector,
@@ -29,7 +28,6 @@ def _xcframework(args, *, root):
     root = args.root or root
     prepare_generated(root, product=args.product, verify=args.verify)
     products = [xcframework(root, args.product)] if args.product else xcframeworks(root).values()
-    archive_index = RegistryArchiveIndex()
     env = None
     if not args.verify:
         env = os.environ.copy()
@@ -69,7 +67,6 @@ def _xcframework(args, *, root):
             receipts[product.receipt.name] = product.build(
                 env,
                 inspector=inspector,
-                archive_index=archive_index,
                 receipt_session=receipt_session,
             )
     if report is not None:

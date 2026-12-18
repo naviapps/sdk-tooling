@@ -8,10 +8,9 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, DEFAULT, call, patch, sentinel
+from unittest.mock import ANY, DEFAULT, Mock, call, patch, sentinel
 
 from sdk_tooling import artifacts, windows, windows_delivery
-from sdk_tooling.registry_sources import RegistryArchiveIndex
 from tests.filesystem_fixtures import symlink_or_skip
 
 
@@ -241,6 +240,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             "GITHUB_RUN_ID": "42",
             "GITHUB_RUN_ATTEMPT": "3",
         }
+        self.registry_env = self.env | {"LIB": "ARM64 host libraries"}
         self.c_fixture = self.root / "abi.c"
         self.c_fixture.write_bytes(b"fixture source")
         self.built = self.output / "windows" / windows_delivery.RID
@@ -304,7 +304,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
             root=self.root,
             abi_headers=lambda *, windows: [self.public_header],
             build_sources=lambda: self.native_receipt["inputs"],
-            dependency_provenance=lambda *_args, **_options: {},
+            dependency_provenance=Mock(return_value={}),
         )
         self.product = stack.enter_context(
             patch.object(windows_delivery, "ffi_product", return_value=self.native)
@@ -327,6 +327,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 artifacts.file_sha256(receipt),
                 receipt_tool,
                 contract,
+                self.registry_env,
             )
         )
 
@@ -377,7 +378,6 @@ class WindowsAcceptanceTests(unittest.TestCase):
             source_inputs=None,
             inspect=None,
             stage_extra=None,
-            archive_index=ANY,
         )
         self.assertEqual(self.command.call_args_list[2].kwargs["env"], self.env)
         candidate = self.compile_c.call_args.kwargs["cwd"]
@@ -512,10 +512,10 @@ class WindowsAcceptanceTests(unittest.TestCase):
         def stage_extra(stage, _notices):
             (stage / "include").mkdir()
 
-        indices = []
         for product in ("recognition", "rendering"):
             with self.subTest(product=product):
                 self.verify_receipt.reset_mock()
+                self.native.dependency_provenance.reset_mock()
                 output_root = self.output / "windows" / product
                 built = output_root / windows_delivery.RID
                 shutil.copytree(self.built, built)
@@ -533,13 +533,9 @@ class WindowsAcceptanceTests(unittest.TestCase):
 
                 self.assertEqual(self.product.call_args, call(self.root, product))
                 self.assertEqual(self.headers.call_args, call(self.root, env=self.env))
-                index = self.windows["_built_artifact"].call_args.kwargs["archive_index"]
-                self.assertIsInstance(index, RegistryArchiveIndex)
-                indices.append(index)
                 options = {
                     "output_root": output_root,
                     "source_inputs": source_inputs,
-                    "archive_index": index,
                 }
                 self.assertEqual(
                     self.windows["_built_artifact"].call_args,
@@ -561,9 +557,8 @@ class WindowsAcceptanceTests(unittest.TestCase):
                     self.native_receipt,
                 )
                 verification_options = {
-                    "environment": self.env,
                     "source_inputs": source_inputs,
-                    "archive_index": index,
+                    "dependency_proof": ANY,
                     "receipt_tool": sentinel.receipt_tool,
                     "expected_receipt_sha256": artifacts.file_sha256(self.native_record),
                     "verified_contract": self.native_contract,
@@ -581,10 +576,20 @@ class WindowsAcceptanceTests(unittest.TestCase):
                         call(*verification_args, **verification_options),
                     ],
                 )
+                self.assertEqual(
+                    self.native.dependency_provenance.call_args_list,
+                    [
+                        call(
+                            self.env,
+                            targets=[windows_delivery.TARGET],
+                            notice_env=self.registry_env,
+                        )
+                    ]
+                    * 2,
+                )
                 exported = self.evidence / "sdk-windows" / product / windows_delivery.RID
                 self.assertEqual((exported / self.dll.name).read_bytes(), self.dll.read_bytes())
                 self.assertTrue((self.evidence / receipt_name).is_file())
-        self.assertIsNot(*indices)
 
     def batch_fixture(self):
         stack = self.enterContext(ExitStack())
@@ -719,7 +724,6 @@ class WindowsAcceptanceTests(unittest.TestCase):
         build_calls = self.windows["_built_artifact"].call_args_list
         first, second = [call.kwargs for call in build_calls]
         self.assertIs(first["receipt_tool"], second["receipt_tool"])
-        self.assertIs(first["archive_index"], second["archive_index"])
         for kind, product in products.items():
             evidence = json.loads((self.evidence / f"{kind}.json").read_text())
             export = self.evidence / "sdk-windows" / kind / windows_delivery.RID

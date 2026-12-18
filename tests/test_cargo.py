@@ -96,6 +96,7 @@ class CargoTests(unittest.TestCase):
         }
         self.descriptors = {}
         self.locked = []
+        self.registry_records = {}
         self.members = []
         self.edges = {target: {} for target in TARGETS}
         self.ffi = self.workspace("sample-ffi", "ffi")
@@ -116,6 +117,9 @@ class CargoTests(unittest.TestCase):
         self.command_patch = patch.object(subprocess, "check_output", side_effect=self.command)
         self.command_patch.start()
         self.addCleanup(self.command_patch.stop)
+        self.registry_run = self.enterContext(
+            patch.object(registry_notices.cargo_tools, "run", side_effect=self.registry_response)
+        )
 
     def workspace(self, name, directory):
         path = self.root / "crates" / directory
@@ -135,47 +139,72 @@ class CargoTests(unittest.TestCase):
         self.locked.append({"name": name, "version": "0.1.0"})
         return package
 
-    def registry_package(self, name, files=None, extra_member=None):
+    def registry_package(self, name, *, source=SOURCE, index="index-id"):
         directory = name + "-1.2.3"
-        source = self.cache / "src/index-id" / directory
-        archive = self.cache / "cache/index-id" / (directory + ".crate")
-        source.mkdir(parents=True)
+        crate = self.cache / "src" / index / directory
+        archive = self.cache / "cache" / index / (directory + ".crate")
+        crate.mkdir(parents=True)
         archive.parent.mkdir(parents=True, exist_ok=True)
-        files = files or {
+        files = {
             "Cargo.toml": f'[package]\nname = "{name}"\nversion = "1.2.3"\n'.encode(),
             "src/lib.rs": b"pub fn upstream() {}\n",
-            "LICENSE-MIT": b"Exact upstream license\n",
+            "LICENSE-MIT": f"Exact upstream license from {source}\n".encode(),
         }
         with tarfile.open(archive, "w:gz") as packed:
             for relative, data in sorted(files.items()):
                 member = tarfile.TarInfo(directory + "/" + relative)
                 member.size = len(data)
                 packed.addfile(member, io.BytesIO(data))
-                path = source / relative
+                path = crate / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
-            if extra_member is not None:
-                packed.addfile(extra_member)
-        (source / ".cargo-checksum.json").write_text('{"files":{},"package":"editable"}')
-        (source / ".cargo-ok").write_text("ok")
         package = {
-            "id": SOURCE + "#" + name + "@1.2.3",
+            "id": source + "#" + name + "@1.2.3",
             "name": name,
             "version": "1.2.3",
-            "manifest_path": str(source / "Cargo.toml"),
-            "source": SOURCE,
+            "manifest_path": str(crate / "Cargo.toml"),
+            "source": source,
             "targets": [],
+        }
+        checksum = sha(archive.read_bytes())
+        self.registry_records[name, "1.2.3", source] = {
+            "checksum": checksum,
+            "inputs": {name: sha(data) for name, data in files.items()},
         }
         self.descriptors[package["id"]] = package
         self.locked.append(
             {
                 "name": name,
                 "version": "1.2.3",
-                "source": SOURCE,
-                "checksum": sha(archive.read_bytes()),
+                "source": source,
+                "checksum": checksum,
             }
         )
         return package
+
+    def registry_response(self, root, crate, arguments, *, env, input, capture_output):
+        self.assertEqual((root, crate, arguments[0]), (self.root, "cargo-registry", "snapshot"))
+        self.assertTrue(capture_output)
+        self.assertNotIn("GH_TOKEN", env)
+        packages = []
+        for request in json.loads(input):
+            identity = (request["name"], request["version"], request["source"])
+            record = self.registry_records[identity]
+            manifest = Path(request["manifest_path"])
+            packages.append(
+                {
+                    "cache_id": sha(os.fsencode(manifest.resolve(strict=True))),
+                    "checksum": record["checksum"],
+                    "inputs": record["inputs"] if request["sources"] else None,
+                }
+            )
+        response = {
+            "lock_digest": sha((root / "Cargo.lock").read_bytes()),
+            "packages": packages,
+            "files": {},
+            "retained": {},
+        }
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps(response).encode(), stderr=b"")
 
     def add_git(self, *, root_crate=False):
         self.git_root = self.base / "private checkout"
@@ -278,11 +307,9 @@ class CargoTests(unittest.TestCase):
             )
         (self.root / "Cargo.lock").write_text("version = 4\n\n" + "\n\n".join(sections))
 
-    def dependencies(self, targets=TARGETS, *, archive_index=None):
+    def dependencies(self, targets=TARGETS):
         self.write_lock()
-        return CargoDependencies(
-            self.root, ["sample-ffi"], targets, self.env, archive_index=archive_index
-        )
+        return CargoDependencies(self.root, ["sample-ffi"], targets, self.env)
 
     def select(self, package, target=None, kind=None):
         for triple in (target,) if target else TARGETS:
@@ -331,79 +358,131 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "different workspace root"):
             registry_sources.locked_metadata(self.root, TARGETS[0], self.env, read=read)
 
-    def test_build_preparation_shares_metadata_without_merging_notice_and_compile_graphs(self):
+    def test_build_preparation_shares_metadata_and_verifies_each_exact_registry_request_once(self):
         other = self.workspace("other-ffi", "other")
-        extra = self.registry_package("other-only")
-        self.edges[TARGETS[2]][other["id"]] = [(extra["id"], None)]
+        notice_only = self.registry_package("notice-only")
+        mirror = self.registry_package(
+            "public-dep", source="sparse+https://example.com/index/", index="mirror-index"
+        )
+        manifest = Path(self.registry["manifest_path"])
+        second_crate = self.cache / "src/other-index" / manifest.parent.name
+        shutil.copytree(manifest.parent, second_crate)
+        original_archive = self.cache / "cache/index-id" / f"{second_crate.name}.crate"
+        cloned_archive = self.cache / "cache/other-index" / original_archive.name
+        cloned_archive.parent.mkdir()
+        shutil.copyfile(original_archive, cloned_archive)
+        other_path = self.registry | {
+            "id": "public-dep-other-path",
+            "manifest_path": str(second_crate / manifest.name),
+        }
+        self.descriptors[other_path["id"]] = other_path
+        self.select(other_path, target=TARGETS[0])
+        self.select(mirror, target=TARGETS[0])
+        self.edges[TARGETS[2]][other["id"]] = [
+            (package["id"], None) for package in (self.registry, notice_only)
+        ]
         self.write_lock()
-        product = FfiProduct(
-            self.root, symbol_prefix="sample_", notice_packages=("sample-ffi", "other-ffi")
-        )
-        archive_index = registry_sources.RegistryArchiveIndex()
-        archive_reads = self.enterContext(
-            patch.object(
-                registry_sources,
-                "_index_verified_archive",
-                wraps=registry_sources._index_verified_archive,
-            )
-        )
-        tree_reads = self.enterContext(
-            patch.object(registry_sources, "_tree_hashes", wraps=registry_sources._tree_hashes)
-        )
+        product = FfiProduct(self.root, symbol_prefix="sample_", notice_packages=("other-ffi",))
         dependencies, notices = product.prepare_dependencies(
-            self.env, targets=TARGETS[:2], windows_target=TARGETS[2], archive_index=archive_index
+            self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
         )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
-        registry_inputs = registry_sources.RegistryInputs(archive_index)
-        snapshot = notices.registry_packages(registry_inputs=registry_inputs)
-        self.assertEqual({package["name"] for package in snapshot}, {"public-dep", "other-only"})
-        self.assertFalse((self.root / "ThirdParty").exists())
+        snapshot = product.capture_registry(dependencies, notices, env=self.env)
         receipt = dependencies.configure_remaps(
-            self.env.copy(), sysroot=self.sysroot, registry_inputs=registry_inputs
+            self.env.copy(), sysroot=self.sysroot, registry_snapshot=snapshot
         )
-        self.assertCountEqual(
-            [call.args[0].name for call in tree_reads.call_args_list],
-            ["public-dep-1.2.3", "other-only-1.2.3"],
+        self.registry_run.assert_called_once()
+        rows = json.loads(self.registry_run.call_args.kwargs["input"])
+        self.assertEqual(len(rows), 4)
+
+        def key(package):
+            return tuple(package[name] for name in ("name", "version", "source", "manifest_path"))
+
+        self.assertEqual(
+            {key(row): (row["sources"], row["notices"]) for row in rows},
+            {
+                key(self.registry): (True, True),
+                key(other_path): (True, False),
+                key(mirror): (True, False),
+                key(notice_only): (False, True),
+            },
         )
+        self.assertEqual(set(snapshot.cache_ids), {key(row) for row in rows})
+        self.assertEqual(set(snapshot.sources), {key(self.registry), key(other_path), key(mirror)})
+        self.assertFalse((self.root / "ThirdParty").exists())
         self.assertEqual(receipt["roots"], ["sample-ffi"])
         self.assertEqual(receipt["targets"], sorted(TARGETS[:2]))
-        self.assertEqual(
-            {p["name"] for p in receipt["packages"]}, {"sample-core", "sample-ffi", "public-dep"}
+        self.assertCountEqual(
+            [package["name"] for package in receipt["packages"]],
+            ["sample-core", "sample-ffi", "public-dep", "public-dep", "public-dep"],
         )
+        for package in receipt["packages"]:
+            if package["name"] == "public-dep":
+                identity = (package["name"], package["version"], package["source"])
+                self.assertEqual(package["inputs"], self.registry_records[identity]["inputs"])
 
         self.select(other, target=TARGETS[0])
         original_env = self.env.copy()
         prepublication_calls = len(self.calls)
-        tree_reads.reset_mock()
-        current = product.dependency_provenance(
-            self.env, targets=TARGETS[:2], registry_inputs=registry_inputs
+        current = product.dependency_provenance(self.env, targets=TARGETS[:2])
+        self.assertIn("other-ffi", {package["name"] for package in current["packages"]})
+        standalone = self.registry_run.call_args
+        self.assertEqual(standalone.args, (self.root, "cargo-registry", ["snapshot"]))
+        self.assertEqual(standalone.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+        self.assertTrue(
+            all(
+                row["sources"] and not row["notices"]
+                for row in json.loads(standalone.kwargs["input"])
+            )
         )
-        self.assertEqual(notices.registry_packages(registry_inputs=registry_inputs), snapshot)
-        tree_reads.assert_not_called()
-        registry_inputs.reverify()
-        self.assertCountEqual(
-            [call.args[0].name for call in tree_reads.call_args_list],
-            ["public-dep-1.2.3", "other-only-1.2.3"],
-        )
-        self.assertIn("other-ffi", {p["name"] for p in current["packages"]})
         self.assertEqual(
             [args[-1] for args, _ in self.calls[prepublication_calls:]], sorted(TARGETS[:2])
         )
         self.assertEqual(self.env, original_env)
-        self.assertCountEqual(
-            [call.args[1] for call in archive_reads.call_args_list],
-            ["public-dep-1.2.3", "other-only-1.2.3"],
+
+    def test_registry_snapshot_requires_the_exact_lock_bytes_used_in_the_receipt(self):
+        dependencies = self.dependencies()
+        product = FfiProduct(self.root, symbol_prefix="sample_")
+        snapshot = product.capture_registry(dependencies, env=self.env)
+        lock = self.root / "Cargo.lock"
+        original = lock.read_bytes()
+        self.assertEqual(
+            dependencies.provenance(registry_snapshot=snapshot)["workspaceInputs"]["Cargo.lock"],
+            sha(original),
         )
-        source = Path(self.registry["manifest_path"]).parent / "src/lib.rs"
-        source.write_bytes(source.read_bytes() + b"changed")
-        with self.assertRaisesRegex(ValueError, "verified locked archive"):
-            registry_inputs.reverify()
-        for check in (
-            dependencies.provenance,
-            lambda: notices.registry_packages(registry_inputs=registry_sources.RegistryInputs()),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
-                check()
+        lock.write_bytes(original + b"\n# edited after registry verification\n")
+        with self.assertRaisesRegex(RuntimeError, "Cargo.lock"):
+            dependencies.provenance(registry_snapshot=snapshot)
+        self.registry_run.assert_called_once()
+
+    def test_registry_snapshot_detects_a_cache_alias_retargeted_to_identical_bytes(self):
+        cargo_home = self.cache.parent
+        alias = self.base / "alias"
+        symlink_or_skip(self, alias, cargo_home, target_is_directory=True)
+        manifest = Path(self.registry["manifest_path"]).relative_to(cargo_home)
+        self.registry["manifest_path"] = str(alias / manifest)
+        dependencies = self.dependencies()
+        product = FfiProduct(self.root, symbol_prefix="sample_")
+        initial = product.capture_registry(dependencies, env=self.env)
+
+        replacement = self.base / "replacement"
+        shutil.copytree(cargo_home, replacement)
+        alias.unlink()
+        symlink_or_skip(self, alias, replacement, target_is_directory=True)
+        current = product.capture_registry(dependencies, env=self.env, offline=True)
+        self.assertEqual(initial.sources, current.sources)
+        self.assertEqual(
+            dependencies.provenance(registry_snapshot=initial),
+            dependencies.provenance(registry_snapshot=current),
+        )
+        self.assertEqual(initial.cache_ids.keys(), current.cache_ids.keys())
+        self.assertNotEqual(initial.cache_ids, current.cache_ids)
+        self.assertNotEqual(initial, current)
+
+        self.registry["manifest_path"] = str(replacement / manifest)
+        changed = self.dependencies()
+        with self.assertRaisesRegex(RuntimeError, "exact locked source inputs"):
+            changed.provenance(registry_snapshot=initial)
 
     def test_provenance_contains_workspace_build_inputs_without_local_absolute_paths(self):
         (self.root / "crates/core/build.rs").write_text("fn main() {}\n")
@@ -469,165 +548,6 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "contains a link"):
             self.dependencies().provenance()
 
-    def test_archive_checksum_is_authoritative_over_editable_cache_manifest(self):
-        dependencies = self.dependencies()
-        archive = self.cache / "cache/index-id/public-dep-1.2.3.crate"
-        archive.write_bytes(archive.read_bytes() + b"changed")
-        with self.assertRaisesRegex(RuntimeError, "locked checksum"):
-            dependencies.provenance()
-
-    def test_registry_reverification_checks_original_archive_and_expanded_tree(self):
-        crate = Path(self.registry["manifest_path"]).parent
-        archive = self.cache / "cache/index-id/public-dep-1.2.3.crate"
-        contents = archive.read_bytes()
-        registry, manifest = registry_sources.inspect_registry_source(
-            crate, "public-dep", "1.2.3", sha(contents)
-        )
-        self.assertEqual(manifest["name"], "public-dep")
-        self.assertEqual(registry.archive, archive)
-        registry.reverify()
-
-        source = crate / "src/lib.rs"
-        source_contents = source.read_bytes()
-        source.write_bytes(source_contents + b"changed")
-        with self.assertRaisesRegex(ValueError, "verified locked archive"):
-            registry.reverify()
-        source.write_bytes(source_contents)
-
-        archive.write_bytes(contents + b"changed")
-        with self.assertRaisesRegex(ValueError, "locked checksum"):
-            registry.reverify()
-
-    def test_cached_archive_index_rereads_archive_and_tree_and_does_not_expose_cached_data(self):
-        crate = Path(self.registry["manifest_path"]).parent
-        archive = self.cache / "cache/index-id/public-dep-1.2.3.crate"
-        contents = archive.read_bytes()
-        checksum = sha(contents)
-        archive_index = registry_sources.RegistryArchiveIndex()
-
-        def inspect():
-            inputs = registry_sources.RegistryInputs(archive_index)
-            return inputs.inspect(self.registry, {"checksum": checksum})
-
-        with patch.object(registry_sources.tarfile, "open", wraps=tarfile.open) as unpack:
-            registry, manifest = inspect()
-            expected = registry.files.copy()
-            registry.files.clear()
-            manifest.clear()
-            registry, manifest = inspect()
-            self.assertEqual(registry.files, expected)
-            self.assertEqual(manifest["name"], "public-dep")
-            unpack.assert_called_once()
-
-        archive.write_bytes(contents + b"changed")
-        with self.assertRaisesRegex(ValueError, "locked checksum"):
-            inspect()
-        archive.write_bytes(contents)
-
-        source = crate / "src/lib.rs"
-        source.write_bytes(source.read_bytes() + b"changed")
-        with self.assertRaisesRegex(ValueError, "verified locked archive"):
-            inspect()
-
-    def test_held_registry_inputs_reuse_inspection_and_recheck_changed_bytes(self):
-        inputs = registry_sources.RegistryInputs()
-        lock = self.locked[-1]
-        with patch.object(
-            registry_sources,
-            "inspect_registry_source",
-            wraps=registry_sources.inspect_registry_source,
-        ) as inspect:
-            registry, _ = inputs.inspect(self.registry, lock)
-            self.assertIs(inputs.inspect(self.registry, lock)[0], registry)
-            inspect.assert_called_once()
-        inputs.reverify()
-        (registry.crate / "src/lib.rs").write_bytes(b"changed source\n")
-        with self.assertRaisesRegex(ValueError, "verified locked archive"):
-            inputs.reverify()
-
-    def test_held_registry_inputs_reject_alias_retargeted_to_identical_cache(self):
-        cargo_home = self.cache.parent
-        alias = self.base / "alias"
-        symlink_or_skip(self, alias, cargo_home, target_is_directory=True)
-        manifest = Path(self.registry["manifest_path"]).relative_to(cargo_home)
-        aliased_package = self.registry | {"manifest_path": str(alias / manifest)}
-        inputs = registry_sources.RegistryInputs()
-        inputs.inspect(aliased_package, self.locked[-1])
-        inputs.reverify()
-
-        replacement = self.base / "replacement"
-        shutil.copytree(cargo_home, replacement)
-        alias.unlink()
-        symlink_or_skip(self, alias, replacement, target_is_directory=True)
-        self.assertEqual((alias / manifest).resolve(strict=True), replacement / manifest)
-        with self.assertRaisesRegex(ValueError, "source path changed"):
-            inputs.inspect(aliased_package, self.locked[-1])
-        with self.assertRaisesRegex(ValueError, "source path changed"):
-            inputs.reverify()
-
-    def test_registry_cache_accepts_cargo_home_alias_but_rejects_source_and_archive_links(self):
-        crate = Path(self.registry["manifest_path"]).parent
-        archive = self.cache / "cache/index-id/public-dep-1.2.3.crate"
-        cache_alias = self.base / "alias"
-        symlink_or_skip(self, cache_alias, self.cache.parent, target_is_directory=True)
-        aliased_crate = cache_alias / crate.relative_to(self.cache.parent)
-        checksum = sha(archive.read_bytes())
-        registry, _ = registry_sources.inspect_registry_source(
-            aliased_crate, "public-dep", "1.2.3", checksum
-        )
-        self.assertEqual((registry.crate, registry.archive), (crate, archive))
-
-        outside = self.base / "source"
-        crate.rename(outside)
-        symlink_or_skip(self, crate, outside, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "directory must not be a link"):
-            registry.reverify()
-        crate.unlink()
-        outside.rename(crate)
-
-        outside = self.base / "archive"
-        archive.rename(outside)
-        symlink_or_skip(self, archive, outside)
-        with self.assertRaisesRegex(ValueError, "regular file without links"):
-            registry.reverify()
-
-    def test_changed_cached_source_bytes_are_rejected(self):
-        dependencies = self.dependencies()
-        (Path(self.registry["manifest_path"]).parent / "src/lib.rs").write_text("changed")
-        with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
-            dependencies.provenance()
-
-    def test_missing_archive_source_file_is_rejected(self):
-        dependencies = self.dependencies()
-        (Path(self.registry["manifest_path"]).parent / "LICENSE-MIT").unlink()
-        with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
-            dependencies.provenance()
-
-    def test_extra_cached_build_source_is_rejected(self):
-        dependencies = self.dependencies()
-        (Path(self.registry["manifest_path"]).parent / "build.rs").write_text("fn main() {}")
-        with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
-            dependencies.provenance()
-
-    def test_dependency_provenance_rejects_archive_traversal(self):
-        for index, suffix in enumerate(("../../escape", "./alias", "nested//alias")):
-            with self.subTest(suffix=suffix):
-                name = f"unsafe-dep-{index}"
-                member = tarfile.TarInfo(f"{name}-1.2.3/{suffix}")
-                malicious = self.registry_package(name, extra_member=member)
-                self.select(malicious)
-                with self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
-                    self.dependencies().provenance()
-        self.assertFalse((self.root / "ThirdParty").exists())
-
-    def test_archive_links_are_rejected(self):
-        member = tarfile.TarInfo("linked-dep-1.2.3/alias")
-        member.type, member.linkname = tarfile.SYMTYPE, "LICENSE-MIT"
-        malicious = self.registry_package("linked-dep", extra_member=member)
-        self.select(malicious)
-        with self.assertRaisesRegex(RuntimeError, "link or unsupported"):
-            self.dependencies().provenance()
-
     def test_locked_git_checkout_rejects_wrong_metadata_source_or_lock_version(self):
         package = self.add_git()
         url = "https://github.com/naviapps/LicenseKit.git"
@@ -690,7 +610,7 @@ class CargoTests(unittest.TestCase):
 
     def test_git_requires_exact_lock_identity_clean_head_and_source_bytes(self):
         self.add_git()
-        dependencies = self.dependencies(archive_index=registry_sources.RegistryArchiveIndex())
+        dependencies = self.dependencies()
         provenance = dependencies.provenance()
         private = next(p for p in provenance["packages"] if p["name"] == "private-dep")
         self.assertIn("Cargo.toml", private["inputs"])
@@ -945,40 +865,41 @@ class CargoTests(unittest.TestCase):
             "public-dep-1.2.3/LICENSE-MIT": b"Archive license\r\n",
             REGISTRY_NOTICE_INDEX: b"generated ownership index\n",
         }
-        response = json.dumps(
-            {
+
+        def replace_after_verification(*args, **kwargs):
+            result = self.registry_response(*args, **kwargs)
+            response = json.loads(result.stdout) | {
                 "files": {name: data.hex() for name, data in generated.items()},
                 "retained": {name: data.hex() for name, data in retained.items()},
             }
-        ).encode()
-
-        def replace_after_verification(*args, **kwargs):
             notice.write_bytes(b"unverified replacement")
             index.write_bytes(b"unverified replacement")
-            return subprocess.CompletedProcess([], 0, stdout=response, stderr=b"")
+            return subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(response).encode(), stderr=b""
+            )
 
         dependencies = self.dependencies()
-        inputs = registry_sources.RegistryInputs()
         environment = self.env | {
             "RUSTC": "selected compiler",
             "CARGO_ENCODED_RUSTFLAGS": "product flags",
             "CARGO_REGISTRIES_CRATES_IO_TOKEN": "fixture credential",
         }
-        with patch.object(
-            registry_notices.cargo_tools, "run", side_effect=replace_after_verification
-        ) as cargo:
-            for offline in (False, True):
-                captured = product.capture_notices(
-                    dependencies, {}, env=environment, registry_inputs=inputs, offline=offline
-                )
-                self.assertEqual(
-                    captured,
-                    {f"legal/Scoped/{name}": data for name, data in (generated | retained).items()},
-                )
+        self.registry_run.side_effect = replace_after_verification
+        for offline in (False, True):
+            for name, data in retained.items():
+                (product.notice_root / name).write_bytes(data)
+            snapshot = product.capture_registry(
+                dependencies, dependencies, env=environment, offline=offline
+            )
+            captured = product.capture_notices(snapshot, {})
+            self.assertEqual(
+                captured,
+                {f"legal/Scoped/{name}": data for name, data in (generated | retained).items()},
+            )
 
-        online, offline = cargo.call_args_list
+        online, offline = self.registry_run.call_args_list
         for call in (online, offline):
-            self.assertEqual(call.args, (self.root, "cargo-registry", ["capture", "legal/Scoped"]))
+            self.assertEqual(call.args, (self.root, "cargo-registry", ["snapshot", "legal/Scoped"]))
             self.assertEqual(
                 json.loads(call.kwargs["input"]),
                 [
@@ -987,6 +908,8 @@ class CargoTests(unittest.TestCase):
                         "version": "1.2.3",
                         "source": SOURCE,
                         "manifest_path": self.registry["manifest_path"],
+                        "sources": True,
+                        "notices": True,
                     }
                 ],
             )
@@ -1006,14 +929,14 @@ class CargoTests(unittest.TestCase):
 
     def test_native_registry_capture_rejects_failed_verification(self):
         dependencies = self.dependencies()
-        result = subprocess.CompletedProcess(
+        self.registry_run.side_effect = None
+        self.registry_run.return_value = subprocess.CompletedProcess(
             [], 1, stdout=b"partial output", stderr=b"Registry notices: missing license\n"
         )
-        with (
-            patch.object(registry_notices.cargo_tools, "run", return_value=result),
-            self.assertRaisesRegex(RuntimeError, "Registry notices: missing license"),
-        ):
-            registry_notices.capture(dependencies, "ThirdParty", env={}, registry_inputs=None)
+        with self.assertRaisesRegex(RuntimeError, "Registry notices: missing license"):
+            registry_notices.snapshot(
+                dependencies, env={}, notice_graph=dependencies, notice_directory="ThirdParty"
+            )
 
     def test_command_failures_report_only_the_operation_and_safe_classification(self):
         private_argv = ["cargo", "fixture-private-argument"]

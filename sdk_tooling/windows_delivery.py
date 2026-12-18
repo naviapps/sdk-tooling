@@ -16,7 +16,6 @@ from .distribution import ordinary_file
 from .ffi import CARGO_BUILD_RECEIPT, NOTICE_TARGETS
 from .manifest import read_section
 from .native_plan import ffi_product, sdk_relative_path
-from .registry_sources import RegistryArchiveIndex
 from .windows_acceptance import RID as RID
 from .windows_acceptance import TARGET as TARGET
 from .windows_acceptance import acceptance_source as acceptance_source
@@ -284,7 +283,6 @@ class _AcceptanceSession:
         self._require_fingerprint = require_fingerprint
         self.source = None if build_only else self.source_identity()
         self.support = support_inputs(self.root)
-        self.archive_index = RegistryArchiveIndex()
 
     def run(self, *command, cwd=None, timeout=None):
         subprocess.run(command, cwd=cwd or self.root, env=self.env, check=True, timeout=timeout)
@@ -450,7 +448,6 @@ def _accept_product(
         source_inputs=acceptance.source_inputs,
         inspect=inspect,
         stage_extra=acceptance.stage_extra,
-        archive_index=session.archive_index,
         **(helper_options or {}),
     ) as build:
         if build_only:
@@ -465,6 +462,11 @@ def _accept_product(
 
         built, native_receipt = build.path, build.receipt
 
+        def verify_dependencies():
+            return native.dependency_provenance(
+                env, targets=[TARGET], notice_env=build.registry_env
+            )
+
         def verify_build(**options):
             destination, _ = windows._output(native, "x64", output_root)
             if destination != built:
@@ -475,9 +477,8 @@ def _accept_product(
                 destination,
                 "x64",
                 native_receipt,
-                environment=env,
                 source_inputs=acceptance.source_inputs,
-                archive_index=session.archive_index,
+                dependency_proof=verify_dependencies,
                 receipt_tool=build.receipt_tool,
                 expected_receipt_sha256=build.receipt_sha256,
                 verified_contract=build.contract,

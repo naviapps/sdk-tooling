@@ -1,9 +1,10 @@
-use sdk_cargo_registry::{PackageRequest, Result, capture_notices, verify_retained};
+use sdk_cargo_registry::{
+    PackageRequest, Result, capture_notices, capture_snapshot, read_workspace_lock, verify_retained,
+};
 use serde::Deserialize;
-use serde_json::json;
 use std::{
-    collections::BTreeMap,
-    env, fs,
+    env,
+    ffi::OsStr,
     io::{self, Read, Write},
     path::PathBuf,
     process::ExitCode,
@@ -17,23 +18,45 @@ struct Package {
     manifest_path: PathBuf,
 }
 
+enum Mode<'a> {
+    Verify,
+    Capture(&'a str),
+    Snapshot(Option<&'a str>),
+}
+
+fn notice_directory(directory: &OsStr) -> Result<&str> {
+    directory
+        .to_str()
+        .ok_or_else(|| "Expected a UTF-8 notice directory".into())
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let notice_directory = match args.as_slice() {
-        [] => None,
-        [command, directory] if command == "capture" => Some(
-            directory
-                .to_str()
-                .ok_or("Expected a UTF-8 notice directory")?,
-        ),
+    let mode = match args.as_slice() {
+        [] => Mode::Verify,
+        [command, directory] if command == "capture" => Mode::Capture(notice_directory(directory)?),
+        [command] if command == "snapshot" => Mode::Snapshot(None),
+        [command, directory] if command == "snapshot" => {
+            Mode::Snapshot(Some(notice_directory(directory)?))
+        }
         _ => {
             return Err(
-                "Usage: sdk-cargo-registry [capture notice-directory] < packages.json".into(),
+                "Usage: sdk-cargo-registry [capture notice-directory | snapshot [notice-directory]] < packages.json"
+                    .into(),
             );
         }
     };
     let mut input = Vec::new();
     io::stdin().lock().read_to_end(&mut input)?;
+    let root = env::current_dir()?.canonicalize()?;
+    let lock = read_workspace_lock(&root)?;
+    let mut stdout = io::stdout().lock();
+    if let Mode::Snapshot(directory) = mode {
+        let snapshot = capture_snapshot(&lock, &input, &root, directory)?;
+        serde_json::to_writer(&mut stdout, &snapshot)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
     let packages: Vec<Package> = serde_json::from_slice(&input)?;
     let requests = packages
         .iter()
@@ -44,25 +67,9 @@ fn run() -> Result<()> {
             manifest_path: &package.manifest_path,
         })
         .collect::<Vec<_>>();
-    let root = env::current_dir()?.canonicalize()?;
-    let lockfile = root.join("Cargo.lock");
-    if !lockfile.symlink_metadata()?.is_file() || lockfile.canonicalize()? != lockfile {
-        return Err("Cargo.lock must be a regular file without links".into());
-    }
-    let lock = fs::read(lockfile)?;
-    let mut stdout = io::stdout().lock();
-    if let Some(directory) = notice_directory {
+    if let Mode::Capture(directory) = mode {
         let notices = capture_notices(&lock, &requests, &root, directory)?;
-        let encode = |files: BTreeMap<String, Vec<u8>>| {
-            files
-                .into_iter()
-                .map(|(path, bytes)| (path, hex::encode(bytes)))
-                .collect::<BTreeMap<_, _>>()
-        };
-        serde_json::to_writer(
-            &mut stdout,
-            &json!({"files": encode(notices.files), "retained": encode(notices.retained)}),
-        )?;
+        serde_json::to_writer(&mut stdout, &notices)?;
         writeln!(stdout)?;
     } else {
         verify_retained(&lock, &requests, &root)?;

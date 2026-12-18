@@ -23,9 +23,9 @@ from .artifacts import (
     stage_native,
     write_json,
 )
+from .cargo import CargoDependencies
 from .cargo_build import CargoBuildReceipt, compile_units, rustflags, verify_units
 from .ffi import CARGO_BUILD_RECEIPT, cargo_build_receipt, tool_input_hashes
-from .registry_sources import RegistryArchiveIndex, RegistryInputs
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
 
 PE_INSPECTOR = Path("crates/windows-pe/src/lib.rs")
@@ -42,6 +42,7 @@ class _PublishedBuild(NamedTuple):
     receipt_sha256: str
     receipt_tool: CargoBuildReceipt
     contract: PEContract
+    registry_env: dict
 
 
 class _PEInspector:
@@ -280,13 +281,12 @@ def verify_artifact(
     source_inputs=None,
     inspect=None,
     environment=None,
-    archive_index=None,
     receipt_tool=None,
 ):
     """Verify retained bytes, source/tool policy and optional PE/dependency contracts.
 
     SDKs may select one output root per library and provide stricter inspection.
-    Reusing an archive index still verifies the current registry and source bytes.
+    Supplying an environment also verifies the current locked dependency sources.
     This never executes a DLL or claims runtime acceptance.
     """
     destination, _ = _output(builder, architecture, output_root)
@@ -302,7 +302,6 @@ def verify_artifact(
         source_inputs=source_inputs,
         inspect=inspect,
         environment=environment,
-        archive_index=archive_index,
     )
     return destination, receipt
 
@@ -318,8 +317,7 @@ def _verify_receipt(
     source_inputs=None,
     inspect=None,
     environment=None,
-    archive_index=None,
-    registry_inputs=None,
+    dependency_proof=None,
     verified_contract=None,
     stage_images=(),
     before_staging=None,
@@ -337,10 +335,18 @@ def _verify_receipt(
         raise ValueError("Windows native sources or build contract changed")
     if not receipt.get("compiler", "").startswith("rustc " + builder.compiler + " "):
         raise ValueError("Windows native compiler differs from its pin")
+    host_env = _native_tool_environment(environment)
+    host_target = (
+        MSVC_TARGETS[host_env["VSCMD_ARG_HOST_ARCH"].lower()]
+        if host_env is not environment
+        else None
+    )
     with (
         nullcontext(receipt_tool)
         if receipt_tool is not None
-        else _cargo_receipt(builder.root, environment, tools[CARGO_BUILD_RECEIPT.as_posix()])
+        else _cargo_receipt(
+            builder.root, host_env, tools[CARGO_BUILD_RECEIPT.as_posix()], target=host_target
+        )
     ) as tool:
         verify_units(
             receipt.get("cargoBuild"),
@@ -378,14 +384,17 @@ def _verify_receipt(
         or receipt.get("exports") != verified_contract.inspection["exports"]
     ):
         raise ValueError("Windows native inspection differs from its receipt")
-    if environment is not None:
-        options = {"archive_index": archive_index} if archive_index is not None else {}
-        if registry_inputs is not None:
-            options["registry_inputs"] = registry_inputs
-        if receipt.get("dependencies") != builder.dependency_provenance(
-            environment, targets=[target], **options
-        ):
-            raise ValueError("Windows native dependency source differs from its receipt")
+    expected_dependencies = receipt.get("dependencies")
+    if dependency_proof is not None:
+        dependencies = dependency_proof()
+    elif environment is not None:
+        dependencies = builder.dependency_provenance(
+            environment, targets=[target], notice_env=host_env
+        )
+    else:
+        dependencies = expected_dependencies
+    if dependencies != expected_dependencies:
+        raise ValueError("Windows native dependency source differs from its receipt")
     if stage_images:
         # Verify the published files after Cargo and the caller's source checks,
         # so the C fixture can use the verified copy without rescanning the build.
@@ -470,7 +479,6 @@ def build_library(
     source_inputs=None,
     inspect=None,
     stage_extra=None,
-    archive_index=None,
 ):
     """Build/stage/publish one library under a checkout-wide lock.
 
@@ -490,7 +498,6 @@ def build_library(
         source_inputs=source_inputs,
         inspect=inspect,
         stage_extra=stage_extra,
-        archive_index=archive_index,
     ) as build:
         return build.path
 
@@ -507,7 +514,6 @@ def _built_artifact(
     source_inputs,
     inspect,
     stage_extra,
-    archive_index,
     receipt_tool=None,
     expected_tool_inputs=None,
 ):
@@ -564,18 +570,14 @@ def _built_artifact(
             if native_host is not None:
                 toolchain.update(host=compiler_host, target=target)
             inputs = inputs_for()
-            if archive_index is None:
-                archive_index = RegistryArchiveIndex()
             graph, notice_graph = builder.prepare_dependencies(
-                env, targets=[target], windows_target=target, archive_index=archive_index
+                env, targets=[target], windows_target=target
             )
-            registry_inputs = RegistryInputs(archive_index)
+            registry = builder.capture_registry(graph, notice_graph, env=notice_env)
             dependencies = graph.configure_remaps(
-                env, sysroot=compiler.sysroot, registry_inputs=registry_inputs
+                env, sysroot=compiler.sysroot, registry_snapshot=registry
             )
-            notices = builder.capture_notices(
-                notice_graph, runtime_files, env=notice_env, registry_inputs=registry_inputs
-            )
+            notices = builder.capture_notices(registry, runtime_files)
             library = (
                 Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
             )
@@ -596,10 +598,18 @@ def _built_artifact(
                 rustc_args=("-Clink-arg=/Brepro",),
                 receipt_tool=receipt_tool,
             )
+            # Verify the compiled dependency inputs before the staged DLL can be loaded.
+            compiled_graph = CargoDependencies(builder.root, [builder.package], [target], env)
+            compiled_registry = builder.capture_registry(
+                compiled_graph, env=notice_env, offline=True
+            )
             if (
                 inputs_for() != inputs
-                or builder.dependency_provenance(env, targets=[target], archive_index=archive_index)
-                != dependencies
+                or compiled_graph.provenance(registry_snapshot=compiled_registry) != dependencies
+                or any(
+                    registry.cache_ids.get(package) != cache_id
+                    for package, cache_id in compiled_registry.cache_ids.items()
+                )
             ):
                 raise ValueError("Native sources or dependencies changed during the Windows build")
             parent.mkdir(parents=True, exist_ok=True)
@@ -674,28 +684,8 @@ def _built_artifact(
                     expected_sha256=expected,
                     abi_versions=contract.abi_versions,
                 )
-                runtime_after, compiler_after = builder.capture_runtime_notices(
-                    notice_env, offline=True
-                )
-                if (
-                    inputs_for() != inputs
-                    or builder.dependency_provenance(
-                        env, targets=[target], registry_inputs=registry_inputs
-                    )
-                    != dependencies
-                    or compiler_after != compiler
-                    or builder.capture_notices(
-                        notice_graph,
-                        runtime_after,
-                        env=notice_env,
-                        registry_inputs=registry_inputs,
-                        offline=True,
-                    )
-                    != notices
-                ):
-                    raise ValueError(
-                        "Native sources, dependencies, compiler or notices changed during Windows staging"
-                    )
+                if inputs_for() != inputs:
+                    raise ValueError("Native sources changed during Windows staging")
                 if tool_inputs() != tools_before:
                     raise ValueError("Native build tooling changed during Windows staging")
                 outputs = hashes(files(stage), stage)
@@ -726,6 +716,26 @@ def _built_artifact(
                     raise ValueError("Staged Windows native receipt changed")
                 receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
 
+                def verify_dependencies():
+                    runtime_after, compiler_after = builder.capture_runtime_notices(
+                        notice_env, offline=True
+                    )
+                    installed_graph, installed_notice_graph = builder.prepare_dependencies(
+                        env, targets=[target], windows_target=target
+                    )
+                    installed_registry = builder.capture_registry(
+                        installed_graph, installed_notice_graph, env=notice_env, offline=True
+                    )
+                    if (
+                        installed_registry != registry
+                        or compiler_after != compiler
+                        or builder.capture_notices(installed_registry, runtime_after) != notices
+                    ):
+                        raise ValueError(
+                            "Native dependencies, compiler or notices changed during Windows staging"
+                        )
+                    return installed_graph.provenance(registry_snapshot=installed_registry)
+
                 def verify_publication():
                     installed_receipt = destination / receipt_path.name
                     _native_file_identity(installed_receipt)
@@ -736,13 +746,10 @@ def _built_artifact(
                         receipt,
                         receipt_tool=receipt_tool,
                         source_inputs=inputs_for,
-                        environment=env,
-                        registry_inputs=registry_inputs,
+                        dependency_proof=verify_dependencies,
                         expected_receipt_sha256=receipt_sha256,
                         verified_contract=contract,
                     )
-                    # Cover both dependency and notice inputs after checking the installed graph.
-                    registry_inputs.reverify()
                     if (
                         tuple(_native_file_identity(destination / p.name) for p in images)
                         != identities
@@ -750,4 +757,6 @@ def _built_artifact(
                         raise ValueError("Installed Windows DLL or import library changed identity")
 
                 publish(stage, destination, verify_publication)
-        yield _PublishedBuild(destination, receipt, receipt_sha256, receipt_tool, contract)
+        yield _PublishedBuild(
+            destination, receipt, receipt_sha256, receipt_tool, contract, notice_env
+        )

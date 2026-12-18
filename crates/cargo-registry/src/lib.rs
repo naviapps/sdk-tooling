@@ -6,21 +6,33 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     str,
 };
 use tar::Archive;
 
 mod retained;
+mod snapshot;
 
 pub use retained::{
     CapturedNotices, RetainedNoticeDocument, capture_notices, verify_retained,
     verify_with_retained_notices,
 };
+#[doc(hidden)]
+pub use snapshot::capture_snapshot;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[doc(hidden)]
+pub fn read_workspace_lock(root: &Path) -> Result<Vec<u8>> {
+    let path = root.join("Cargo.lock");
+    if !regular_file_matches(&path, &path)? {
+        return Err("Cargo.lock must be a regular file without links".into());
+    }
+    Ok(std::fs::read(path)?)
+}
 
 /// The exact identity and manifest path of a selected Cargo metadata package.
 pub struct PackageRequest<'a> {
@@ -55,6 +67,8 @@ pub enum NoticeScope {
 struct VerifiedArchive {
     package: VerifiedPackage,
     checksum: String,
+    crate_path: PathBuf,
+    inputs: Option<Hashes>,
 }
 
 #[derive(Deserialize)]
@@ -111,28 +125,43 @@ fn verify_packages(
     scope: NoticeScope,
     mut retained: Option<&mut retained::Index>,
 ) -> Result<Vec<VerifiedArchive>> {
-    let lock: Lock = toml::from_slice(lock_bytes).map_err(|_| "Cannot parse Cargo.lock")?;
+    let lock = Lock::parse(lock_bytes)?;
     requests
         .iter()
-        .map(|request| {
-            if !ordinary_component(request.name) || !ordinary_component(request.version) {
-                return Err("Unsafe Cargo package identity".into());
-            }
-            verify_package(&lock, request, scope, retained.as_deref_mut()).map_err(|error| {
-                format!(
-                    "Registry dependency {}-{}: {error}",
-                    request.name, request.version
-                )
-                .into()
-            })
-        })
+        .map(|request| verify_package(&lock, request, false, Some(scope), retained.as_deref_mut()))
         .collect()
+}
+
+impl Lock {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        toml::from_slice(bytes).map_err(|_| "Cannot parse Cargo.lock".into())
+    }
 }
 
 fn verify_package(
     lock: &Lock,
     request: &PackageRequest<'_>,
-    scope: NoticeScope,
+    sources: bool,
+    scope: Option<NoticeScope>,
+    retained: Option<&mut retained::Index>,
+) -> Result<VerifiedArchive> {
+    if !ordinary_component(request.name) || !ordinary_component(request.version) {
+        return Err("Unsafe Cargo package identity".into());
+    }
+    verify_locked_package(lock, request, sources, scope, retained).map_err(|error| {
+        format!(
+            "Registry dependency {}-{}: {error}",
+            request.name, request.version
+        )
+        .into()
+    })
+}
+
+fn verify_locked_package(
+    lock: &Lock,
+    request: &PackageRequest<'_>,
+    sources: bool,
+    scope: Option<NoticeScope>,
     retained: Option<&mut retained::Index>,
 ) -> Result<VerifiedArchive> {
     if !request.source.starts_with("registry+") && !request.source.starts_with("sparse+") {
@@ -171,13 +200,17 @@ fn verify_package(
         return Err("Registry archive package identity differs".into());
     }
     verify_tree(&crate_path, &archive.files)?;
-    let notices = extract_notices(
-        &content,
-        &directory,
-        &archive.files,
-        &manifest.package,
-        scope,
-    )?;
+    let notices = if let Some(scope) = scope {
+        extract_notices(
+            &content,
+            &directory,
+            &archive.files,
+            &manifest.package,
+            scope,
+        )?
+    } else {
+        Vec::new()
+    };
     if let Some(retained) = retained {
         retained.verify_package(
             &directory,
@@ -194,6 +227,8 @@ fn verify_package(
             notices,
         },
         checksum: checksum.to_owned(),
+        crate_path,
+        inputs: sources.then_some(archive.files),
     })
 }
 
@@ -204,19 +239,34 @@ fn cache_paths(manifest: &Path, directory: &str) -> Result<(PathBuf, PathBuf)> {
         && crate_path.file_name() == Some(OsStr::new(directory))
         && let Some(bucket) = crate_path.parent()
         && let Some(bucket_name) = bucket.file_name()
+        && matches!(
+            Path::new(bucket_name).components().next(),
+            Some(Component::Normal(_))
+        )
         && let Some(source) = bucket.parent()
         && source.file_name() == Some(OsStr::new("src"))
         && let Some(registry) = source.parent()
         && registry.file_name() == Some(OsStr::new("registry"))
+        && let Some(home) = registry.parent()
     {
         // Resolve the user's Cargo home alias before requiring ordinary paths
         // through the source and archive buckets for this particular build.
-        let registry = registry.canonicalize()?;
-        let crate_path = registry.join("src").join(bucket_name).join(directory);
-        let archive_path = registry
-            .join("cache")
-            .join(bucket_name)
-            .join(format!("{directory}.crate"));
+        let registry = home.canonicalize()?.join("registry");
+        let source = registry.join("src");
+        let cache = registry.join("cache");
+        let source_bucket = source.join(bucket_name);
+        let cache_bucket = cache.join(bucket_name);
+        for path in [&registry, &source, &cache, &source_bucket, &cache_bucket] {
+            let metadata = path.symlink_metadata()?;
+            if !metadata.is_dir() || is_link(&metadata) {
+                return Err("Registry cache directory must not be a link".into());
+            }
+        }
+        let crate_path = source_bucket.join(directory);
+        if !regular_file_matches(manifest, &crate_path.join("Cargo.toml"))? {
+            return Err("Registry manifest must match its Cargo source path without links".into());
+        }
+        let archive_path = cache_bucket.join(format!("{directory}.crate"));
         return Ok((crate_path, archive_path));
     }
     Err("Registry dependency is not in its Cargo source cache".into())
@@ -238,10 +288,27 @@ fn check_relative_path(name: &str) -> Result<()> {
 }
 
 fn open_file(path: &Path) -> Result<File> {
-    if !path.symlink_metadata()?.is_file() || path.canonicalize()? != path {
+    if !regular_file_matches(path, path)? {
         return Err("Registry source or archive must be a regular file without links".into());
     }
     Ok(File::open(path)?)
+}
+
+fn regular_file_matches(path: &Path, canonical: &Path) -> Result<bool> {
+    let metadata = path.symlink_metadata()?;
+    Ok(metadata.is_file() && !is_link(&metadata) && path.canonicalize()? == canonical)
+}
+
+fn is_link(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
 }
 
 type Hashes = BTreeMap<String, [u8; 32]>;
@@ -365,7 +432,8 @@ fn verify_tree(root: &Path, files: &Hashes) -> Result<()> {
     let mut count = 0;
     let mismatch = "Registry source differs from its verified locked archive";
     while let Some((directory, prefix)) = pending.pop() {
-        if !directory.symlink_metadata()?.is_dir() || directory.canonicalize()? != directory {
+        let metadata = directory.symlink_metadata()?;
+        if !metadata.is_dir() || is_link(&metadata) || directory.canonicalize()? != directory {
             return Err("Registry source directory must not be a link".into());
         }
         for entry in directory.read_dir()? {
@@ -383,6 +451,9 @@ fn verify_tree(root: &Path, files: &Hashes) -> Result<()> {
                     && matches!(name, ".cargo-ok" | ".cargo-checksum.json")
                     && !files.contains_key(name)
                 {
+                    if is_link(&entry.metadata()?) {
+                        return Err("Registry source contains a link or unsupported entry".into());
+                    }
                     continue;
                 }
                 let expected = files.get(&relative).ok_or(mismatch)?;

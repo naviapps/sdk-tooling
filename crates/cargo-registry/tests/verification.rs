@@ -8,9 +8,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
     path::Path,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 use tar::{Builder, EntryType, Header};
 use tempfile::TempDir;
@@ -92,6 +91,39 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn registry_command(root: &Path, args: &[&str], packages: &[Value]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sdk-cargo-registry"))
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), packages).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn json_output(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn snapshot_request(cache: &Cache, sources: bool, notices: bool) -> Value {
+    json!({
+        "name": cache.name,
+        "version": VERSION,
+        "source": SOURCE,
+        "manifest_path": cache.crate_path().join("Cargo.toml"),
+        "sources": sources,
+        "notices": notices,
+    })
 }
 
 fn archive_bytes(root: &str, files: &[(&str, &[u8])], extra: &[(&str, EntryType)]) -> Vec<u8> {
@@ -352,8 +384,13 @@ fn permits_the_cargo_home_alias_and_rejects_links_in_cache_paths() {
     verify(lock.as_bytes(), &[cache.request(&manifest)]).unwrap();
 
     for path in [
+        cache.home().join("registry"),
+        cache.home().join("registry/src"),
+        cache.home().join("registry/cache"),
         cache.archive(),
+        cache.archive().parent().unwrap().to_path_buf(),
         source.parent().unwrap().to_path_buf(),
+        source.join("Cargo.toml"),
         source.join("src/lib.rs"),
         source.join(".cargo-ok"),
     ] {
@@ -370,6 +407,7 @@ fn permits_the_cargo_home_alias_and_rejects_links_in_cache_paths() {
         fs::remove_file(&path).unwrap();
         fs::rename(target, path).unwrap();
     }
+    assert!(verify(lock.as_bytes(), &[cache.request(&manifest.join("."))]).is_err());
 }
 
 #[test]
@@ -672,18 +710,8 @@ fn captures_archive_and_retained_notices_in_distribution_format() {
         &original_manifest,
     )
     .unwrap();
-    fs::write(
-        root.join("Cargo.lock"),
-        retained.cache.lock() + &archive.lock(),
-    )
-    .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sdk-cargo-registry"))
-        .current_dir(root)
-        .args(["capture", notice_directory])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let lock = retained.cache.lock() + &archive.lock();
+    fs::write(root.join("Cargo.lock"), &lock).unwrap();
     let packages: Vec<_> = [&retained.cache, &archive]
         .iter()
         .map(|cache| {
@@ -695,14 +723,6 @@ fn captures_archive_and_retained_notices_in_distribution_format() {
             })
         })
         .collect();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&packages).unwrap())
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(result.status.success());
     let directory = format!("{name}-{VERSION}");
     let checksum = sha256_hex(&fs::read(archive.archive()).unwrap());
     let notice_checksum = sha256_hex(b"Archive license\n");
@@ -719,9 +739,13 @@ fn captures_archive_and_retained_notices_in_distribution_format() {
 ]
 "#,
     );
-    let snapshot: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let capture = json_output(registry_command(
+        root,
+        &["capture", notice_directory],
+        &packages,
+    ));
     assert_eq!(
-        snapshot,
+        capture,
         json!({
             "files": {
                 format!("{directory}/{license_path}"): hex::encode(b"Archive license\n"),
@@ -733,6 +757,146 @@ fn captures_archive_and_retained_notices_in_distribution_format() {
             },
         })
     );
+    let registry = json_output(registry_command(
+        root,
+        &["snapshot", notice_directory],
+        &[
+            snapshot_request(&retained.cache, false, true),
+            snapshot_request(&archive, true, true),
+        ],
+    ));
+    assert_eq!(registry["lock_digest"], sha256_hex(lock.as_bytes()));
+    assert_eq!(registry["files"], capture["files"]);
+    assert_eq!(registry["retained"], capture["retained"]);
+    assert_eq!(
+        registry["packages"],
+        json!([
+            {
+                "cache_id": sha256_hex(retained.cache.crate_path().canonicalize().unwrap().as_os_str().as_encoded_bytes()),
+                "checksum": sha256_hex(&fs::read(retained.cache.archive()).unwrap()),
+                "inputs": null,
+            },
+            {
+                "cache_id": sha256_hex(archive.crate_path().canonicalize().unwrap().as_os_str().as_encoded_bytes()),
+                "checksum": checksum,
+                "inputs": {
+                    "Cargo.toml": sha256_hex(&fs::read(archive.crate_path().join("Cargo.toml")).unwrap()),
+                    license_path: notice_checksum,
+                },
+            },
+        ])
+    );
+}
+
+#[test]
+fn registry_snapshot_binds_cache_paths_and_applies_notice_labels_to_notice_rows() {
+    let files = [("Cargo.toml", MANIFEST), ("LICENSE", b"Original license\n")];
+    let first = Cache::new(NAME, &files);
+    let alternate = Cache::new(NAME, &files);
+    let root = first.home();
+    fs::write(root.join("Cargo.lock"), first.lock()).unwrap();
+    let first_request = snapshot_request(&first, true, true);
+    let alternate_request = snapshot_request(&alternate, true, false);
+    let registry = json_output(registry_command(
+        root,
+        &["snapshot", "ThirdParty"],
+        &[first_request.clone(), alternate_request.clone()],
+    ));
+    let packages = registry["packages"].as_array().unwrap();
+    assert_ne!(packages[0]["cache_id"], packages[1]["cache_id"]);
+    assert_eq!(packages[0]["checksum"], packages[1]["checksum"]);
+    assert_eq!(packages[0]["inputs"], packages[1]["inputs"]);
+
+    let expect_error = |args: &[&str], requests: &[Value], reason: &str| {
+        let output = registry_command(root, args, requests);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    };
+    expect_error(
+        &["snapshot", "ThirdParty"],
+        &[
+            first_request.clone(),
+            snapshot_request(&alternate, false, true),
+        ],
+        "conflicting package identities",
+    );
+    expect_error(
+        &["snapshot"],
+        &[alternate_request.clone(), alternate_request],
+        "duplicate package requests",
+    );
+    expect_error(&["snapshot"], &[first_request], "need a notice directory");
+    expect_error(
+        &["snapshot"],
+        &[snapshot_request(&first, false, false)],
+        "needs sources or notices",
+    );
+}
+
+#[test]
+fn registry_snapshot_distinguishes_source_only_verification_from_an_empty_notice_graph() {
+    let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
+    let root = retained.cache.home();
+    fs::write(root.join("Cargo.lock"), retained.cache.lock()).unwrap();
+    let notice_request = snapshot_request(&retained.cache, false, true);
+    let mut legacy_request = notice_request.clone();
+    legacy_request.as_object_mut().unwrap().remove("notices");
+    legacy_request.as_object_mut().unwrap().remove("sources");
+    let legacy = registry_command(root, &[], &[legacy_request]);
+    assert!(legacy.status.success());
+    assert_eq!(
+        legacy.stdout,
+        b"Verified registry dependency notices against the locked Cargo archives.\n"
+    );
+
+    let notice_failure = registry_command(root, &["snapshot", "ThirdParty"], &[]);
+    assert!(!notice_failure.status.success());
+    assert!(String::from_utf8_lossy(&notice_failure.stderr).contains("outside the selected graph"));
+    let file = retained.notice();
+    fs::write(file, b"corrupt retained").unwrap();
+    let source_only = json_output(registry_command(
+        root,
+        &["snapshot"],
+        &[snapshot_request(&retained.cache, true, false)],
+    ));
+    assert_eq!(source_only["files"], json!({}));
+    assert_eq!(source_only["retained"], json!({}));
+    assert!(source_only["packages"][0]["inputs"]["Cargo.toml"].is_string());
+    let empty = json_output(registry_command(root, &["snapshot", "Other"], &[]));
+    assert_eq!(empty["packages"], json!([]));
+    assert_eq!(
+        empty["files"],
+        json!({"registry-notices.json": hex::encode(b"[]\n")})
+    );
+    assert_eq!(empty["retained"], json!({}));
+}
+
+#[test]
+fn registry_snapshot_skips_notice_selection_for_sources_only() {
+    let cache = Cache::new(
+        NAME,
+        &[(
+            "Cargo.toml",
+            &[MANIFEST, b"license-file = 'absent.txt'\n"].concat(),
+        )],
+    );
+    let root = cache.home();
+    fs::write(root.join("Cargo.lock"), cache.lock()).unwrap();
+    let sources = json_output(registry_command(
+        root,
+        &["snapshot"],
+        &[snapshot_request(&cache, true, false)],
+    ));
+    assert!(sources["packages"][0]["inputs"]["Cargo.toml"].is_string());
+    let result = registry_command(
+        root,
+        &["snapshot", "ThirdParty"],
+        &[snapshot_request(&cache, true, true)],
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("license-file is missing"));
 }
 
 #[test]

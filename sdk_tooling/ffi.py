@@ -18,8 +18,8 @@ from .cargo import (
     REGISTRY_UPSTREAM_DIRECTORY,
     REGISTRY_UPSTREAM_INDEX,
     CargoDependencies,
+    _notice_environment,
     notice_root,
-    source_environment,
 )
 from .cargo_build import CargoBuildReceipt
 from .git_context import REPOSITORY_VARIABLES_SOURCE
@@ -89,17 +89,10 @@ def tool_input_hashes(*platform_sources):
     return (
         hashes([*shared_sources, *platform_sources], package)
         | hashes(rust_sources, rust_root)
-        | cargo_tools.registry_notice_inputs(package=package)
+        | cargo_tools.registry_inputs(package=package)
         | cargo_tools.runtime_notice_inputs(package=package)
         | cargo_tools.c_declaration_inputs(package=package)
     )
-
-
-def _notice_environment(env, *, offline):
-    helper_env = dict(source_environment(env), RUSTUP_AUTO_INSTALL="0", CARGO_ENCODED_RUSTFLAGS="")
-    if offline:
-        helper_env["CARGO_NET_OFFLINE"] = "true"
-    return helper_env
 
 
 class FfiProduct:
@@ -287,15 +280,22 @@ class FfiProduct:
         files = {name: bytes.fromhex(data) for name, data in captured["files"].items()}
         return files, RustCompiler(**compiler)
 
-    def capture_notices(self, graph, runtime_files, *, env, registry_inputs=None, offline=False):
-        """Freeze source originals and the selected registry notices for distribution."""
-        relative = self.notice_root.relative_to(self.root).as_posix()
-        generated, retained = registry_notices.capture(
-            graph,
-            relative,
-            env=_notice_environment(env, offline=offline),
-            registry_inputs=registry_inputs,
+    def capture_registry(self, graph, notice_graph=None, *, env, offline=False):
+        """Verify registry sources and any selected notices in one Rust invocation."""
+        directory = (
+            self.notice_root.relative_to(self.root).as_posix() if notice_graph is not None else None
         )
+        return registry_notices.snapshot(
+            graph,
+            env=_notice_environment(env, offline=offline),
+            notice_graph=notice_graph,
+            notice_directory=directory,
+        )
+
+    def capture_notices(self, registry_snapshot, runtime_files):
+        """Freeze source originals and already verified registry notices for distribution."""
+        relative = self.notice_root.relative_to(self.root).as_posix()
+        generated, retained = registry_snapshot.files, registry_snapshot.retained
         reserved = {PurePosixPath(name).parts[0].casefold() for name in generated}
         originals = {f"{relative}/Rust/{name}": data for name, data in runtime_files.items()}
         originals.update({f"{relative}/{name}": data for name, data in retained.items()})
@@ -343,17 +343,17 @@ class FfiProduct:
             paths + [p for p in files(self.root / "crates") if p.name != ".DS_Store"]
         )
 
-    def prepare_dependencies(
-        self, env, *, targets, windows_target=WINDOWS_X64_TARGET, archive_index=None
-    ):
-        select = CargoDependencies.resolver(self.root, env, archive_index=archive_index)
+    def prepare_dependencies(self, env, *, targets, windows_target=WINDOWS_X64_TARGET):
+        select = CargoDependencies.resolver(self.root, env)
         return (
             select([self.package], targets),
             select(self.notice_packages, (*DARWIN_TARGETS, windows_target)),
         )
 
-    def dependency_provenance(self, env, *, targets, archive_index=None, registry_inputs=None):
+    def dependency_provenance(self, env, *, targets, notice_env=None):
         """Resolve fresh dependency provenance without changing compiler flags."""
-        return CargoDependencies(
-            self.root, [self.package], targets, env, archive_index=archive_index
-        ).provenance(registry_inputs=registry_inputs)
+        graph = CargoDependencies(self.root, [self.package], targets, env)
+        registry = self.capture_registry(
+            graph, env=env if notice_env is None else notice_env, offline=True
+        )
+        return graph.provenance(registry_snapshot=registry)

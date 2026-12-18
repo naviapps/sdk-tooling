@@ -528,16 +528,22 @@ sdk-tooling xcframework-archive --output /absolute/path/to/archives
 
 The native builder stores the original license and notice bodies verbatim in each
 framework's `Resources/ThirdPartyNotices.txt`. Windows packages carry the individual
-originals and their generated `registry-notices.json` index. For the selected
-normal and build dependency graphs, the host `sdk-cargo-registry` helper checks each
-Cargo archive against `Cargo.lock`, verifies the unpacked sources, and returns the
-generated notice files and verified retained originals for staging. The macOS and
-Windows producers run the helper before compilation and again offline before
-publication. It is built with the pinned Rust release in `target/sdk-tooling`.
+originals and their generated `registry-notices.json` index. The host
+`sdk-cargo-registry` helper checks each selected archive against `Cargo.lock` and
+verifies the unpacked source tree. When a dependency contributes to both build
+inputs and distribution notices, each capture verifies it once. Build receipts
+use the verified member hashes, and notice staging uses the captured original
+bytes. Both producers capture these inputs before compilation and again
+offline before publication. The Windows producer also verifies build inputs
+before opening the staged library for the ABI probe.
+
+The helper is built with the pinned Rust release in `target/sdk-tooling`.
 The first invocation may fetch the helper's locked dependencies when Cargo is
 online. Offline builds require the SDK and helper dependencies in the Cargo cache.
 Receipts bind the shipped bytes and helper inputs. Artifact verification uses those
-hashes without compiling the notice helper.
+hashes. An explicitly requested live Windows dependency check verifies the
+local registry again. Verifying a prepared artifact from its receipt alone
+requires no registry helper.
 
 Rust package producers can pin
 [`sdk-cargo-registry`](../crates/cargo-registry/Cargo.toml) and call `verify()` with
@@ -556,8 +562,8 @@ the locked normal and build dependency graphs for repeated `--package` and
 registry archive notices and required originals retained under `ThirdParty`.
 
 The standalone [`registry_sources.py`](../sdk_tooling/registry_sources.py)
-resolves target-specific graphs and supports exact lock lookup and input
-inventories. Select the Windows target from the build, including on ARM64 hosts.
+resolves target-specific graphs and supports exact lock lookup and local Git
+inspection. Select the Windows target from the build, including on ARM64 hosts.
 
 If a selected registry crate's archive omits license bodies, check the upstream
 commit named by the archive's `.cargo_vcs_info.json`. Retain its original notices.

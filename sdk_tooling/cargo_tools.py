@@ -38,8 +38,8 @@ def c_declaration_inputs(*, package=None):
     return _ordinary_input_hashes(inputs)
 
 
-def registry_notice_inputs(*, package=None):
-    """Hash the locked Rust inputs used by the registry notice helper."""
+def registry_inputs(*, package=None):
+    """Hash the locked Rust inputs used to verify registry sources and notices."""
     root = source_root(package=package)
     directory = root / "crates/cargo-registry"
     sources = {
