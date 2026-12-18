@@ -1,7 +1,5 @@
 use flate2::{Compression, write::GzEncoder};
-use sdk_cargo_registry::{
-    Notice, PackageRequest, Result, capture_notices, verify, verify_retained,
-};
+use sdk_cargo_registry::{Notice, PackageRequest, Result, verify, verify_retained};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -695,6 +693,7 @@ fn rejects_retained_originals_that_override_an_archived_notice_or_git_claim() {
 #[cfg(unix)]
 #[test]
 fn rejects_links_in_retained_originals_and_their_parent_directory() {
+    use sdk_cargo_registry::capture_notices;
     use std::os::unix::fs::symlink;
 
     let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
