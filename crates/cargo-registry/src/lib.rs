@@ -102,6 +102,12 @@ struct Package {
     license_file: Option<String>,
 }
 
+impl Package {
+    fn declared_license(&self) -> Option<&str> {
+        self.license_file.as_deref().filter(|name| !name.is_empty())
+    }
+}
+
 /// Admit the selected Cargo cache entries against the given Cargo.lock bytes.
 ///
 /// Requests retain their order. Each package's notices are ordered by path and
@@ -216,20 +222,20 @@ fn verify_locked_package(
     if sha256_hex(&content) != checksum {
         return Err("Registry archive differs from its locked checksum".into());
     }
-    let archive = index_archive(&content, &directory, retained.is_some())?;
-    let manifest: Manifest = toml::from_slice(&archive.manifest)
-        .map_err(|_| "Cannot parse the locked registry manifest")?;
+    let sqlite = request.name == "libsqlite3-sys";
+    let archive = index_archive(&content, &directory, retained.is_some(), scope, sqlite)?;
+    let manifest = archive.manifest;
     if manifest.package.name != request.name || manifest.package.version != request.version {
         return Err("Registry archive package identity differs".into());
     }
     verify_tree(&crate_path, &archive.files)?;
-    let notices = if let Some(scope) = scope {
-        extract_notices(
+    let notices = if scope.is_some() {
+        finish_notices(
             &content,
             &directory,
             &archive.files,
             &manifest.package,
-            scope,
+            archive.notices,
         )?
     } else {
         Vec::new()
@@ -380,16 +386,26 @@ fn finish_archive(archive: Archive<GzDecoder<&[u8]>>) -> Result<()> {
 
 struct ArchiveIndex {
     files: Hashes,
-    manifest: Vec<u8>,
+    manifest: Manifest,
     vcs_info: Option<Vec<u8>>,
+    notices: BTreeMap<String, Vec<u8>>,
 }
 
-fn index_archive(content: &[u8], directory: &str, capture_vcs: bool) -> Result<ArchiveIndex> {
+const SQLITE_HEADER: &str = "sqlite3/sqlite3.h";
+
+fn index_archive(
+    content: &[u8],
+    directory: &str,
+    capture_vcs: bool,
+    scope: Option<NoticeScope>,
+    sqlite: bool,
+) -> Result<ArchiveIndex> {
     let mut archive = open_archive(content);
     let mut paths = BTreeSet::new();
     let mut hashes = Hashes::new();
-    let mut manifest = None;
+    let mut manifest: Option<Manifest> = None;
     let mut vcs_info = None;
+    let mut notices = BTreeMap::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let entry_type = entry.header().entry_type();
@@ -415,15 +431,36 @@ fn index_archive(content: &[u8], directory: &str, capture_vcs: bool) -> Result<A
             return Err("Registry archive contains a link or unsupported entry".into());
         }
         let relative = relative.to_owned();
-        let (size, digest) = if let Some(metadata) = match relative.as_str() {
-            "Cargo.toml" => Some(&mut manifest),
-            ".cargo_vcs_info.json" if capture_vcs => Some(&mut vcs_info),
-            _ => None,
-        } {
+        let is_manifest = relative == "Cargo.toml";
+        let is_vcs = capture_vcs && relative == ".cargo_vcs_info.json";
+        let mut capture_notice = scope.is_some_and(|scope| {
+            is_notice_name(&relative, scope)
+                || manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.package.declared_license())
+                    == Some(relative.as_str())
+                || (sqlite && relative == SQLITE_HEADER)
+        });
+        let (size, digest) = if is_manifest || is_vcs || capture_notice {
             let mut bytes = Vec::new();
             let size = entry.read_to_end(&mut bytes)?;
             let digest = Sha256::digest(&bytes).into();
-            *metadata = Some(bytes);
+            if is_manifest {
+                manifest = toml::from_slice(&bytes).ok();
+                capture_notice = scope.is_some()
+                    && manifest
+                        .as_ref()
+                        .and_then(|manifest| manifest.package.declared_license())
+                        == Some(relative.as_str());
+            }
+            if capture_notice {
+                if is_vcs {
+                    vcs_info = Some(bytes.clone());
+                }
+                notices.insert(relative.clone(), bytes);
+            } else if is_vcs {
+                vcs_info = Some(bytes);
+            }
             (size as u64, digest)
         } else {
             hash_file(&mut entry)?
@@ -443,10 +480,18 @@ fn index_archive(content: &[u8], directory: &str, capture_vcs: bool) -> Result<A
             relative = parent;
         }
     }
+    let manifest = manifest.ok_or_else(|| {
+        if hashes.contains_key("Cargo.toml") {
+            "Cannot parse the locked registry manifest"
+        } else {
+            "Registry archive has no package manifest"
+        }
+    })?;
     Ok(ArchiveIndex {
         files: hashes,
-        manifest: manifest.ok_or("Registry archive has no package manifest")?,
+        manifest,
         vcs_info,
+        notices,
     })
 }
 
@@ -496,74 +541,55 @@ fn verify_tree(root: &Path, files: &Hashes) -> Result<()> {
     Ok(())
 }
 
-fn extract_notices(
+fn is_notice_name(path: &str, scope: NoticeScope) -> bool {
+    let name = match scope {
+        NoticeScope::TopLevel => path,
+        NoticeScope::IncludeNested => path.rsplit('/').next().unwrap_or(path),
+    };
+    if name.contains('/') {
+        return false;
+    }
+    let name = name.to_lowercase();
+    ["license", "licence", "copying", "notice", "copyright"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn finish_notices(
     content: &[u8],
     directory: &str,
     files: &Hashes,
     package: &Package,
-    scope: NoticeScope,
+    mut notices: BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<Notice>> {
-    let prefixes = ["license", "licence", "copying", "notice", "copyright"];
-    let mut wanted: BTreeSet<_> = files
-        .keys()
-        .map(String::as_str)
-        .filter(|path| {
-            let name = match scope {
-                NoticeScope::TopLevel => path,
-                NoticeScope::IncludeNested => path.rsplit('/').next().unwrap_or(path),
-            }
-            .to_lowercase();
-            !name.contains('/') && prefixes.iter().any(|p| name.starts_with(p))
-        })
-        .collect();
     // Cargo records the resolved license-file in the published Cargo.toml,
     // including licenses inherited from the package's original workspace.
-    if let Some(name) = package
-        .license_file
-        .as_deref()
-        .filter(|name| !name.is_empty())
-    {
+    let license = package.declared_license();
+    if let Some(name) = license {
         check_relative_path(name)?;
         if !files.contains_key(name) {
             return Err("Upstream license-file is missing from its verified archive".into());
         }
-        wanted.insert(name);
-    }
-    let sqlite_header = "sqlite3/sqlite3.h";
-    let sqlite = package.name == "libsqlite3-sys";
-    if wanted.is_empty() && !sqlite {
-        return Ok(Vec::new());
-    }
-    let mut archive = open_archive(content);
-    let mut notices = BTreeMap::new();
-    let mut disclaimer = None;
-    let prefix = format!("{directory}/");
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path_bytes = entry.path_bytes();
-        let path = str::from_utf8(&path_bytes)?;
-        let relative = path
-            .strip_prefix(&prefix)
-            .ok_or("Unexpected package root")?;
-        if wanted.contains(relative) || (sqlite && relative == sqlite_header) {
-            let relative = relative.to_owned();
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            if sqlite && relative == sqlite_header {
-                disclaimer = Some(sqlite_disclaimer(&bytes)?);
-            }
-            if wanted.contains(relative.as_str()) {
-                notices.insert(relative, bytes);
-            }
+        if !notices.contains_key(name) {
+            // The index verified the full stream. A license with a custom name
+            // may precede Cargo.toml, so read only as far as that entry.
+            notices.insert(
+                name.to_owned(),
+                read_preceding_license(content, directory, name)?,
+            );
         }
     }
-    if sqlite {
+    if package.name == "libsqlite3-sys" {
+        let header = notices
+            .get(SQLITE_HEADER)
+            .ok_or("Missing bundled SQLite upstream disclaimer")?;
+        let disclaimer = sqlite_disclaimer(header)?;
+        if license != Some(SQLITE_HEADER) {
+            notices.remove(SQLITE_HEADER);
+        }
         notices
             .entry("sqlite3/NOTICE.txt".into())
-            .or_insert(disclaimer.ok_or("Missing bundled SQLite upstream disclaimer")?);
+            .or_insert(disclaimer);
     }
     if notices.values().any(Vec::is_empty) {
         return Err("Missing upstream license notices".into());
@@ -572,6 +598,19 @@ fn extract_notices(
         .into_iter()
         .map(|(path, contents)| Notice { path, contents })
         .collect())
+}
+
+fn read_preceding_license(content: &[u8], directory: &str, name: &str) -> Result<Vec<u8>> {
+    let path = format!("{directory}/{name}");
+    for entry in open_archive(content).entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_file() && entry.path_bytes().as_ref() == path.as_bytes() {
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            return Ok(bytes);
+        }
+    }
+    Err("Upstream license-file is missing from its verified archive".into())
 }
 
 fn sqlite_disclaimer(header: &[u8]) -> Result<Vec<u8>> {

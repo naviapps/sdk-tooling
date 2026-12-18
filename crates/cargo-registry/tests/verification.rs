@@ -204,6 +204,27 @@ fn captures_original_top_level_and_declared_notices_from_the_verified_archive() 
 }
 
 #[test]
+fn captures_a_declared_license_before_its_manifest() {
+    let cache = Cache::new(
+        NAME,
+        &[
+            ("legal/terms.txt", b"Original terms\r\n\xff"),
+            (
+                "Cargo.toml",
+                &[MANIFEST, b"license-file = 'legal/terms.txt'\n"].concat(),
+            ),
+        ],
+    );
+    assert_eq!(
+        cache.verify(&cache.lock()).unwrap(),
+        [Notice {
+            path: "legal/terms.txt".into(),
+            contents: b"Original terms\r\n\xff".to_vec(),
+        }]
+    );
+}
+
+#[test]
 fn requires_exact_unique_locked_registry_identity_and_checksum() {
     let cache = Cache::new(NAME, &[("Cargo.toml", MANIFEST)]);
     let lock = cache.lock();
@@ -454,8 +475,8 @@ fn preserves_bundled_sqlite_disclaimer_and_declared_notice() {
     let cache = Cache::new(
         "libsqlite3-sys",
         &[
-            ("Cargo.toml", manifest),
             ("sqlite3/sqlite3.h", header),
+            ("Cargo.toml", manifest),
             ("sqlite3/NOTICE.txt", b"Original notice\r\n"),
         ],
     );
