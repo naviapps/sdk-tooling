@@ -159,7 +159,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     from . import (
-        binding_checks,
         c_headers,
         clean,
         distribution,
@@ -211,7 +210,6 @@ def main(argv=None):
     distribution.add_command(commands)
     registry_notices.add_command(commands)
     sdk_checks.add_commands(commands)
-    binding_checks.add_commands(commands)
     commands.add_parser(
         "windows",
         help="Run declared Windows x64 acceptance or an SDK-owned fixture",
