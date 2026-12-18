@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import tomllib
+from collections.abc import Iterable
 from functools import partial
 from pathlib import Path, PurePosixPath
 
@@ -92,7 +93,33 @@ def verify_checkout(
     return repository, files
 
 
-def _verify_checkout(crate, revision, git, *, extra_paths, omit=(), include_trees=False):
+def verify_checkouts(
+    requests: Iterable[tuple[Path, str, Iterable[str]]], git
+) -> list[tuple[Path, dict[str, bytes]]]:
+    """Verify crate paths and explicit extras, returning results in request order.
+
+    Each request specifies a crate directory, a pinned revision and optional
+    repository-relative file names. The caller supplies an isolated
+    ``git(directory, operation, *args)``. Each result contains the verified
+    checkout root and only the verified files selected by that request.
+    """
+    groups = {}
+    for index, (crate, revision, extras) in enumerate(requests):
+        repository = _checkout_root(crate, revision, partial(git, crate))
+        groups.setdefault((repository, revision), []).append((index, crate, extras))
+
+    verified = {}
+    for (repository, revision), group in groups.items():
+        run = partial(git, repository)
+        _require_clean_checkout(run)
+        scopes = [(crate, extras) for _, crate, extras in group]
+        files, _ = _verify_scopes(repository, revision, run, scopes)
+        for (index, _, _), selection in zip(group, files, strict=True):
+            verified[index] = (repository, selection)
+    return [verified[index] for index in range(len(verified))]
+
+
+def _checkout_root(crate, revision, git):
     if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
         raise ValueError("Git dependency requires a full immutable commit SHA")
     identity = git("Git checkout identity", "rev-parse", "--show-toplevel", "--verify", "HEAD")
@@ -103,17 +130,45 @@ def _verify_checkout(crate, revision, git, *, extra_paths, omit=(), include_tree
         or crate.resolve(strict=True) != crate
     ):
         raise ValueError("Git dependency differs from its locked revision")
+    return repository
 
+
+def _require_clean_checkout(git):
     status = git("Git worktree status", "status", "--porcelain=v1", "--untracked-files=all", "-z")
     # Only Cargo's untracked root completion marker is outside the source inventory.
     if any(entry and entry != b"?? .cargo-ok" for entry in status.split(b"\0")):
         raise ValueError("Git dependency must be clean, including untracked files")
 
-    extras = {_relative(name) for name in extra_paths(repository)}
-    prefix = PurePosixPath(crate.relative_to(repository).as_posix())
+
+def _verify_checkout(crate, revision, git, *, extra_paths, omit=(), include_trees=False):
+    repository = _checkout_root(crate, revision, git)
+    _require_clean_checkout(git)
+    (files,), tree = _verify_scopes(
+        repository,
+        revision,
+        git,
+        [(crate, extra_paths(repository))],
+        omit=omit,
+        include_trees=include_trees,
+    )
+    return repository, files, tree
+
+
+def _verify_scopes(repository, revision, git, scopes, *, omit=(), include_trees=False):
     omit = {".git", *omit}
-    worktree_paths = set(_worktree_paths(crate, repository, omit))
-    scope = ("--", prefix.as_posix(), *sorted(path.as_posix() for path in extras))
+    selections = [
+        (
+            PurePosixPath(crate.relative_to(repository).as_posix()),
+            {_relative(name) for name in extras},
+        )
+        for crate, extras in scopes
+    ]
+    worktree_paths = {
+        path for crate, _ in scopes for path in _worktree_paths(crate, repository, omit)
+    }
+    prefixes = {prefix.as_posix() for prefix, _ in selections}
+    extras = {path for _, names in selections for path in names}
+    scope = () if "." in prefixes else ("--", *sorted(prefixes | {p.as_posix() for p in extras}))
     tree = git(
         "Git source tree",
         "--literal-pathspecs",
@@ -121,19 +176,26 @@ def _verify_checkout(crate, revision, git, *, extra_paths, omit=(), include_tree
         "-rtz" if include_trees else "-rz",
         "--full-tree",
         revision,
-        *(scope if crate != repository else ()),
+        *scope,
     )
-    verified = {}
+    outputs = [{} for _ in selections]
+    verified = set()
     for entry in filter(None, tree.split(b"\0")):
         header, name = entry.split(b"\t", 1)
         mode, kind, digest = header.split()
         relative = _relative(name.decode())
-        if relative not in extras and (
-            not relative.is_relative_to(prefix)
-            or omit.intersection(relative.relative_to(prefix).parts)
-        ):
-            continue
         if include_trees and kind == b"tree":
+            continue
+        selected = [
+            output
+            for (prefix, paths), output in zip(selections, outputs, strict=True)
+            if relative in paths
+            or (
+                relative.is_relative_to(prefix)
+                and not omit.intersection(relative.relative_to(prefix).parts)
+            )
+        ]
+        if not selected:
             continue
         if kind != b"blob" or mode not in {b"100644", b"100755"}:
             raise ValueError("Selected Git source contains unsupported links or submodules")
@@ -142,14 +204,16 @@ def _verify_checkout(crate, revision, git, *, extra_paths, omit=(), include_tree
         blob.update(data)
         if blob.hexdigest().encode("ascii") != digest:
             raise ValueError("Git source bytes differ from the pinned commit")
-        verified[relative] = data
+        verified.add(relative)
+        for output in selected:
+            output[relative.as_posix()] = data
 
     if worktree_paths.difference(verified) or any(
         _ordinary_file(repository, path, missing_ok=True) is not None
         for path in extras.difference(verified)
     ):
         raise ValueError("Git source includes uncommitted build inputs")
-    return repository, {path.as_posix(): data for path, data in verified.items()}, tree
+    return outputs, tree
 
 
 def _notice_entries(tree, directory):

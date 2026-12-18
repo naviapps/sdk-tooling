@@ -5,12 +5,15 @@ import shutil
 import tempfile
 import unittest
 import zlib
+from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 from sdk_tooling.git_sources import (
     git_notice_files,
     pinned_checkout_root,
     verify_checkout,
+    verify_checkouts,
     verify_inherited_notice_tree,
 )
 from sdk_tooling.registry_sources import inspection_runner
@@ -118,6 +121,123 @@ class GitSourceTests(unittest.TestCase):
             self.assertEqual(fixture_git(repository, "status", "--porcelain=v1"), "")
             with self.assertRaisesRegex(ValueError, "bytes differ from the pinned commit"):
                 git_notice_files(crate, revision, "../../legal/project.txt", git=git)
+
+
+class BatchedCheckoutTests(unittest.TestCase):
+    originals = {
+        ".gitignore": b"generated/\n",
+        "Cargo.toml": b"[workspace]\n",
+        "README.md": b"Unselected file\n",
+        "crates/first/src/lib.rs": b"First crate\n",
+        "crates/second/src/lib.rs": b"Second crate\n",
+        "legal/LICENSE": b"Shared license\r\n",
+        "legal/NOTICE": b"First crate notice\r\n",
+    }
+
+    def setUp(self):
+        self.repository = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name, data in self.originals.items():
+            path = self.repository / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        fixture_git(self.repository, "init", "--quiet", "--object-format=sha1")
+        fixture_git(self.repository, "add", ".")
+        fixture_git(self.repository, "commit", "--quiet", "-m", "Fixture")
+        self.revision = fixture_git(self.repository, "rev-parse", "HEAD")
+        (self.repository / ".cargo-ok").write_bytes(b"Cargo marker\n")
+        self.requests = [
+            (
+                self.repository / "crates/first",
+                self.revision,
+                ("Cargo.toml", "legal/LICENSE", "legal/NOTICE", ".cargo/config.toml"),
+            ),
+            (self.repository / "crates/second", self.revision, ("Cargo.toml", "legal/LICENSE")),
+        ]
+        self.commands = []
+
+    def git(self, cwd, operation, *arguments):
+        self.commands.append((cwd, arguments))
+        return inspection_runner(cwd, os.environ)(operation, *arguments)
+
+    def test_reads_the_union_once_and_returns_only_each_crates_selection(self):
+        reads = Counter()
+        read_bytes = Path.read_bytes
+
+        def read(path):
+            reads[path.relative_to(self.repository).as_posix()] += 1
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", read):
+            verified = verify_checkouts(self.requests, self.git)
+        first_paths = {
+            "Cargo.toml",
+            "crates/first/src/lib.rs",
+            "legal/LICENSE",
+            "legal/NOTICE",
+        }
+        second_paths = {"Cargo.toml", "crates/second/src/lib.rs", "legal/LICENSE"}
+        self.assertEqual(
+            verified,
+            [
+                (self.repository, {name: self.originals[name] for name in paths})
+                for paths in (first_paths, second_paths)
+            ],
+        )
+        self.assertEqual(reads, Counter(dict.fromkeys(first_paths | second_paths, 1)))
+        self.assertEqual(
+            [cwd for cwd, args in self.commands if args[0] == "rev-parse"],
+            [self.repository / "crates/first", self.repository / "crates/second"],
+        )
+        for command in ("status", "ls-tree"):
+            self.assertEqual(
+                [cwd for cwd, args in self.commands if command in args], [self.repository]
+            )
+
+    def test_same_revision_in_nested_checkout_has_its_own_status_and_tree(self):
+        nested = self.repository / "generated/checkout"
+        nested.parent.mkdir()
+        fixture_git(self.repository, "clone", "--quiet", "--no-local", ".", str(nested))
+        first, second = self.requests
+        requests = [first, (nested / "crates/second", self.revision, ()), second]
+        verified = verify_checkouts(requests, self.git)
+        self.assertEqual([root for root, _ in verified], [self.repository, nested, self.repository])
+        self.assertEqual(verified[1][1], {"crates/second/src/lib.rs": b"Second crate\n"})
+        for command in ("status", "ls-tree"):
+            self.assertEqual(
+                [cwd for cwd, args in self.commands if command in args], [self.repository, nested]
+            )
+        (nested / "README.md").write_bytes(b"Dirty unselected file\n")
+        with self.assertRaisesRegex(ValueError, "must be clean"):
+            verify_checkouts(requests, self.git)
+
+    def test_rejects_ignored_uncommitted_inputs_only_when_selected(self):
+        ignored = self.repository / "generated/NOTICE"
+        ignored.parent.mkdir()
+        ignored.write_bytes(b"Uncommitted notice\n")
+        verify_checkouts(self.requests, self.git)
+        crate, revision, extras = self.requests[0]
+        request = (crate, revision, (*extras, "generated/NOTICE"))
+        with self.assertRaisesRegex(ValueError, "uncommitted build inputs"):
+            verify_checkouts([request], self.git)
+        selected = crate / "generated"
+        selected.mkdir()
+        (selected / "code.rs").write_bytes(b"Uncommitted crate source\n")
+        with self.assertRaisesRegex(ValueError, "uncommitted build inputs"):
+            verify_checkouts(self.requests, self.git)
+
+    def test_rejects_modified_shared_bytes_even_when_status_is_clean(self):
+        relative = "legal/LICENSE"
+        fixture_git(self.repository, "update-index", "--assume-unchanged", relative)
+        (self.repository / relative).write_bytes(b"Edited license\n")
+        self.assertEqual(fixture_git(self.repository, "status", "--porcelain=v1"), "?? .cargo-ok")
+        with self.assertRaisesRegex(ValueError, "bytes differ from the pinned commit"):
+            verify_checkouts(self.requests, self.git)
+
+    def test_rejects_wrong_head_for_a_crate_sharing_the_checkout(self):
+        wrong_pin = "a" * 40
+        second, _, extras = self.requests[1]
+        with self.assertRaisesRegex(ValueError, "differs from its locked revision"):
+            verify_checkouts([self.requests[0], (second, wrong_pin, extras)], self.git)
 
 
 class InheritedNoticeTests(unittest.TestCase):
