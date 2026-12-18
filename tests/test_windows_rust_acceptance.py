@@ -19,6 +19,8 @@ TARGET = "x86_64-pc-windows-msvc"
 CONTROLLER = "controller.exe"
 CHILD = "owned-window.exe"
 SINGLE = "package_identity.exe"
+INPUT_PROBE = "release/examples/input_probe.exe"
+OVERLAY_PROBE = "release/examples/desktop_overlay_probe.exe"
 X64_PE = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
 REPORT = b'{"status":"passed","steps":["geometry","lifecycle"]}'
 
@@ -472,6 +474,219 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
             driver.accept_manifest(self.root, self.environment)
         self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
 
+    def declare_probe_workspace(self, *, rust_consumer=True):
+        self.support.side_effect = support_inputs
+        (self.root / "sdk-tooling.toml").write_text(
+            f"""
+            [checks.windows_rust]
+            name = "fixture-windows"
+            check = ["--workspace"]
+            build = ["--release", "--example", "input_probe", "--example", "desktop_overlay_probe"]
+            desktop_probes = {{ "{INPUT_PROBE}" = [], "{OVERLAY_PROBE}" = ["--owned-desktop"] }}
+            input_packages = ["crates"]
+            rust_consumer = {str(rust_consumer).lower()}
+            """,
+            encoding="utf-8",
+        )
+        for relative in (
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "crates/fixture/Cargo.toml",
+            "crates/fixture/src/lib.rs",
+            "crates/fixture/examples/input_probe.rs",
+            "crates/fixture/examples/data/expected.json",
+            "crates/fixture/target/debug/cache.bin",
+        ):
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(relative.encode())
+
+    def simulate_probes(self, *, after_build=None, bad_abi=False, consumer_files=None):
+        commands = []
+        binaries = {INPUT_PROBE: X64_PE + b"input", OVERLAY_PROBE: X64_PE + b"overlay"}
+        if bad_abi:
+            binaries[OVERLAY_PROBE] = X64_PE[:-2] + struct.pack("<H", 0xAA64)
+
+        def run(command, *, cwd, env, check):
+            self.assertTrue(check)
+            commands.append(command)
+            if command[0] == "cargo":
+                self.assertEqual(cwd, self.root)
+                self.assertNotIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", env)
+                if command[1] == "build":
+                    build = Path(command[command.index("--target-dir") + 1]) / TARGET
+                    for relative, data in binaries.items():
+                        path = build / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(data)
+                    if after_build:
+                        after_build()
+            elif command[0] == "sdk-tooling":
+                self.assertEqual(cwd, self.root)
+                self.assertIsNotNone(consumer_files)
+                evidence = Path(command[command.index("--evidence") + 1])
+                self.assertFalse(evidence.is_relative_to(cwd))
+                evidence.parent.mkdir()
+                for name, data in consumer_files.items():
+                    (evidence.parent / name).write_bytes(data)
+            else:
+                executable = Path(command[0])
+                (expected,) = (
+                    data
+                    for relative, data in binaries.items()
+                    if Path(relative).name == executable.name
+                )
+                self.assertEqual(executable.read_bytes(), expected)
+
+        self.enterContext(patch.object(driver.subprocess, "run", side_effect=run))
+        self.enterContext(patch("builtins.print"))
+        return commands, binaries
+
+    def test_headless_acceptance_runs_exact_x64_rust_consumer_and_retains_evidence(self):
+        self.declare_probe_workspace()
+        consumer_files = {
+            "rust-consumer.json": json.dumps({"sdkRevision": COMMIT, "state": "passed"}).encode(),
+            "rust-consumer.Cargo.lock": b"consumer lockfile",
+            "rust-consumer.cargo-metadata.json": b'{"packages": []}',
+        }
+        commands, _ = self.simulate_probes(consumer_files=consumer_files)
+        with patch.object(
+            driver, "tooling_command", side_effect=lambda *args, **_: ("sdk-tooling", *args)
+        ) as tooling:
+            receipt = driver.accept_manifest(self.root, self.environment)
+        self.assertEqual([command[1] for command in commands[:3]], ["fetch", "clippy", "test"])
+        (consumer,) = commands[3:]
+        evidence_path = Path(consumer[-1])
+        tooling.assert_called_once_with(
+            "rust-c-consumers",
+            "--language",
+            "rust",
+            "--windows-architecture",
+            "x64",
+            "--revision",
+            COMMIT,
+            "--evidence",
+            evidence_path,
+            root=self.root,
+        )
+        self.assertFalse(evidence_path.exists())
+        evidence = json.loads(receipt.read_bytes())
+        self.assertEqual(evidence["desktopProbes"], [])
+        self.assertFalse(evidence.get("desktopExecutables"))
+        self.assertEqual(
+            evidence["rustConsumer"],
+            {name: hashlib.sha256(data).hexdigest() for name, data in consumer_files.items()},
+        )
+        for name, data in consumer_files.items():
+            self.assertEqual((receipt.parent / name).read_bytes(), data)
+
+    def test_workspace_only_checks_and_records_nested_inputs_without_probes(self):
+        self.declare_probe_workspace()
+        commands, _ = self.simulate_probes()
+        receipt = driver.accept_manifest(self.root, self.environment, workspace_only=True)
+        self.assertEqual([command[1] for command in commands], ["fetch", "clippy", "test"])
+        evidence = json.loads(receipt.read_bytes())
+        self.assertEqual(evidence["source"], COMMIT)
+        self.assertEqual(evidence["workspaceFingerprint"], FINGERPRINT)
+        self.assertEqual(evidence["desktopProbes"], [])
+        self.assertFalse(evidence.get("desktopExecutables"))
+        self.assertIsNone(evidence["rustConsumer"])
+        for path in (
+            "crates/fixture/examples/input_probe.rs",
+            "crates/fixture/examples/data/expected.json",
+        ):
+            self.assertEqual(
+                evidence["rustInputs"][path], hashlib.sha256(path.encode()).hexdigest()
+            )
+        self.assertNotIn("crates/fixture/target/debug/cache.bin", evidence["rustInputs"])
+
+    def test_workspace_only_requires_a_declared_consumer_and_vm_source(self):
+        self.declare_probe_workspace(rust_consumer=False)
+        with self.assertRaisesRegex(ValueError, "[Ww]orkspace-only"):
+            driver.accept_manifest(self.root, self.environment, workspace_only=True)
+        self.declare_probe_workspace()
+        for override in (
+            {"VM_RUNNER_SOURCE_COMMIT": "invalid"},
+            {"VM_RUNNER_SOURCE_FINGERPRINT": "invalid"},
+            {"VM_RUNNER_SOURCE_COMMIT": None},
+            {"VM_RUNNER_SOURCE_FINGERPRINT": None},
+            {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"},
+        ):
+            environment = {
+                key: value for key, value in (self.environment | override).items() if value
+            }
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                driver.accept_manifest(self.root, environment, workspace_only=True)
+        self.select_environment.assert_not_called()
+
+    def test_owned_desktop_builds_both_probes_once_and_runs_them_in_declared_order(self):
+        self.declare_probe_workspace()
+        commands, binaries = self.simulate_probes()
+        receipt = driver.accept_manifest(
+            self.root, self.environment, desktop=True, workspace_only=True
+        )
+        self.assertEqual(
+            [command[1] for command in commands[:4]], ["fetch", "clippy", "test", "build"]
+        )
+        self.assertEqual(
+            commands[3][2:7],
+            ("--release", "--example", "input_probe", "--example", "desktop_overlay_probe"),
+        )
+        self.assertEqual(
+            [(Path(executable).name, arguments) for executable, *arguments in commands[4:]],
+            [(Path(INPUT_PROBE).name, []), (Path(OVERLAY_PROBE).name, ["--owned-desktop"])],
+        )
+        evidence = json.loads(receipt.read_bytes())
+        self.assertEqual(evidence["desktopProbes"], ["input_probe", "desktop_overlay_probe"])
+        self.assertEqual(
+            evidence["desktopExecutables"],
+            {Path(path).name: hashlib.sha256(data).hexdigest() for path, data in binaries.items()},
+        )
+
+    def test_declared_probes_reject_github_actions_before_host_setup(self):
+        self.declare_probe_workspace(rust_consumer=False)
+        for runner in ("github-hosted", "self-hosted"):
+            environment = self.environment | {
+                "GITHUB_ACTIONS": "true",
+                "RUNNER_ENVIRONMENT": runner,
+            }
+            with (
+                self.subTest(runner=runner),
+                self.assertRaisesRegex(ValueError, "owned interactive Windows desktop"),
+            ):
+                driver.accept_manifest(self.root, environment, desktop=True)
+        self.select_environment.assert_not_called()
+
+    def test_rejects_unsafe_or_untyped_probe_declarations(self):
+        self.declare_probe_workspace(rust_consumer=False)
+        settings = (self.root / "sdk-tooling.toml").read_text(encoding="utf-8")
+        for declaration in (
+            settings.replace(INPUT_PROBE, "../input_probe.exe"),
+            settings.replace(INPUT_PROBE, "release/examples/input_probe.cmd"),
+            settings.replace('["--owned-desktop"]', '"--owned-desktop"'),
+            settings.replace('["--owned-desktop"]', "[false]"),
+        ):
+            with self.subTest(declaration=declaration), self.assertRaises(ValueError):
+                driver._config(self.root, declaration)
+
+    def test_declared_probes_reject_other_pe_architectures_before_execution(self):
+        self.declare_probe_workspace(rust_consumer=False)
+        commands, _ = self.simulate_probes(bad_abi=True)
+        with self.assertRaisesRegex(ValueError, "Expected target-native x64"):
+            driver.accept_manifest(self.root, self.environment, desktop=True)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
+    def test_declared_probes_reject_changed_non_rust_example_inputs_before_execution(self):
+        self.declare_probe_workspace(rust_consumer=False)
+        data = self.root / "crates/fixture/examples/data/expected.json"
+        commands, _ = self.simulate_probes(after_build=lambda: data.write_bytes(b"changed"))
+        with self.assertRaisesRegex(ValueError, "sources or tools changed"):
+            driver.accept_manifest(self.root, self.environment, desktop=True)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(list(self.root.rglob("fixture-windows.json")), [])
+
     def declare_single_fixture(self):
         self.support.side_effect = support_inputs
         manifest = self.root / "sdk-tooling.toml"
@@ -630,7 +845,21 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
     def test_cli_selects_packaged_desktop_acceptance(self):
         with (
             patch.object(driver.sys, "platform", "win32"),
+            patch.object(os, "environ", self.environment),
             patch.object(driver, "accept_manifest") as accept,
         ):
             self.assertEqual(main(["windows-rust", "--packaged-desktop"]), 0)
-        accept.assert_called_once_with(Path.cwd(), os.environ, desktop=False, packaged_desktop=True)
+        accept.assert_called_once_with(
+            Path.cwd(), self.environment, desktop=False, packaged_desktop=True, workspace_only=False
+        )
+
+    def test_cli_selects_workspace_only_acceptance(self):
+        with (
+            patch.object(driver.sys, "platform", "win32"),
+            patch.object(os, "environ", self.environment),
+            patch.object(driver, "accept_manifest") as accept,
+        ):
+            self.assertEqual(main(["windows-rust", "--desktop", "--workspace-only"]), 0)
+        accept.assert_called_once_with(
+            Path.cwd(), self.environment, desktop=True, packaged_desktop=False, workspace_only=True
+        )

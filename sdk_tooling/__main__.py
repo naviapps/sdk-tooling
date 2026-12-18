@@ -224,6 +224,11 @@ def main(argv=None):
     command.add_argument(
         "--packaged-desktop", action="store_true", help="Run the optional MSIX fixture"
     )
+    command.add_argument(
+        "--workspace-only",
+        action="store_true",
+        help="Check a captured workspace without the independent Git consumer",
+    )
     command.set_defaults(handler=windows_rust_acceptance.accept_command)
     commands.add_parser("python", help="Run an SDK-owned Python fixture or -m module")
     args = parser.parse_args(argv)

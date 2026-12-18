@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 
 from . import artifacts, vm_environment, windows
-from .adapters import support_inputs
+from .adapters import support_inputs, tooling_command
 from .cargo import locked_git_checkouts, workspace_git_pins
 from .cargo_build import rustflags
 from .distribution import ordinary_file
@@ -150,6 +150,8 @@ def _config(root, manifest):
         "detached_source",
         "git_dependencies",
         "allow_hosted_desktop",
+        "desktop_probes",
+        "rust_consumer",
     }
     if (
         not isinstance(settings, dict)
@@ -177,11 +179,30 @@ def _config(root, manifest):
         "allow_hosted_desktop",
         "static_crt",
         "packaged_desktop",
+        "rust_consumer",
     ):
         if key in settings and not isinstance(settings[key], bool):
             raise ValueError(f"Windows Rust acceptance {key} must be a boolean")
     fixtures = settings.keys() & {"executable", "controller", "target"}
-    if fixtures == {"executable"}:
+    probes = settings.get("desktop_probes")
+    if probes is not None:
+        if (
+            fixtures
+            or not isinstance(probes, dict)
+            or not probes
+            or settings.get("desktop_report")
+            or settings.get("packaged_desktop")
+        ):
+            raise ValueError("Declare desktop probes separately from other Windows Rust fixtures")
+        for path, arguments in probes.items():
+            _require_executable_path(path, "desktop probe")
+            if not isinstance(arguments, list) or not all(
+                isinstance(value, str) and value.isprintable() for value in arguments
+            ):
+                raise ValueError("Windows Rust desktop probe arguments must be literal strings")
+        if len({Path(path).parent for path in probes}) != 1:
+            raise ValueError("Windows Rust desktop probes must share a build directory")
+    elif fixtures == {"executable"}:
         if settings.get("desktop_report"):
             raise ValueError("Windows Rust desktop report requires a controller and target")
     elif fixtures == {"controller", "target"}:
@@ -190,13 +211,7 @@ def _config(root, manifest):
     else:
         raise ValueError("Declare one Windows Rust executable or a controller and target")
     for key in sorted(fixtures):
-        value = settings[key]
-        if (
-            not isinstance(value, str)
-            or artifacts.canonical_relative(value) is None
-            or Path(value).suffix != ".exe"
-        ):
-            raise ValueError(f"Windows Rust acceptance {key} must be a relative .exe path")
+        _require_executable_path(settings[key], key)
     if "controller" in fixtures:
         controller, target = (Path(settings[key]) for key in ("controller", "target"))
         if controller == target or controller.parent != target.parent:
@@ -206,14 +221,30 @@ def _config(root, manifest):
     return settings
 
 
+def _require_executable_path(value, label):
+    if (
+        not isinstance(value, str)
+        or artifacts.canonical_relative(value) is None
+        or Path(value).suffix != ".exe"
+    ):
+        raise ValueError(f"Windows Rust acceptance {label} must be a relative .exe path")
+
+
 def _rust_inputs(root, packages):
     paths = [Path(name) for name in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")]
-    for package in map(Path, packages):
-        paths.append(package / "Cargo.toml")
-        for directory in ("src", "tests"):
-            paths.extend(
-                path.relative_to(root) for path in (root / package / directory).rglob("*.rs")
-            )
+    directories = [root / package for package in packages]
+    while directories:
+        directory = directories.pop()
+        if directory.resolve() != directory or directory.is_junction() or not directory.is_dir():
+            raise ValueError("Windows Rust input tree must be an ordinary directory")
+        for path in directory.iterdir():
+            if path.is_symlink() or path.is_junction():
+                raise ValueError("Windows Rust input tree must use ordinary paths")
+            if path.is_dir():
+                if path.name != "target":
+                    directories.append(path)
+            else:
+                paths.append(path.relative_to(root))
     return artifacts.hashes((ordinary_file(root, path) for path in paths), root)
 
 
@@ -228,7 +259,70 @@ def _desktop_report(acceptance, controller, target, evidence):
     return {"sha256": hashlib.sha256(data).hexdigest(), "result": result}
 
 
-def accept_manifest(root, environment, *, desktop=False, packaged_desktop=False):
+def _check_fixtures(
+    acceptance, source, workspace, settings, *, desktop, packaged_desktop, verify_source
+):
+    probes = settings.get("desktop_probes")
+    if probes and not desktop:
+        return None, {"desktopProbes": []}
+
+    build = workspace / "target"
+    build_env = None
+    if settings.get("static_crt", False):
+        flags = [*rustflags(acceptance.env), "-Ctarget-feature=+crt-static"]
+        build_env = acceptance.env | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
+    acceptance.build(*settings["build"], target_dir=build, cwd=source, env=build_env)
+
+    single = "executable" in settings
+    keys = ("executable",) if single else ("controller", "target")
+    paths = probes or (settings[key] for key in keys)
+    fixtures = tuple(fixture_executable(build / TARGET, path) for path in paths)
+    if settings.get("detached_source", False) or single:
+        candidate = workspace / "consumer"
+        fixtures = tuple(artifacts.stage_native(path, candidate / path.name) for path in fixtures)
+    inventory = FixtureInventory(fixtures[0].parent, fixtures)
+    executables_key = "fixtureExecutables" if single else "desktopExecutables"
+    fields = {executables_key: inventory.hashes}
+    changed = "Windows Rust fixture executables changed during acceptance"
+
+    report = settings.get("desktop_report", False)
+    if report and not desktop:
+        inventory.verify_unchanged(changed)
+        return None, fields | {"desktopFixture": None}
+
+    verify_source()
+    if probes:
+        for executable, arguments in zip(fixtures, probes.values(), strict=True):
+            acceptance.run(executable, *arguments)
+            inventory.verify_unchanged(changed)
+        return None, fields | {"desktopProbes": [path.stem for path in fixtures]}
+
+    output = None
+    if report:
+        output = acceptance.output(f"{settings['name']}-")
+        fields["desktopFixture"] = _desktop_report(acceptance, *fixtures, output / "desktop")
+    else:
+        acceptance.run(*fixtures, cwd=fixtures[0].parent if single else None)
+    if settings.get("packaged_desktop", False):
+        fields["packagedDesktop"] = packaged_desktop
+    if packaged_desktop:
+        inventory.verify_unchanged(changed)
+        work = workspace / "msix"
+        work.mkdir()
+        subprocess.run(
+            (fixtures[0], "--verify-msix"),
+            cwd=work,
+            env=acceptance.env,
+            check=True,
+            timeout=180,
+        )
+    inventory.verify_unchanged(changed)
+    return output, fields
+
+
+def accept_manifest(
+    root, environment, *, desktop=False, packaged_desktop=False, workspace_only=False
+):
     """Run the Rust checks and the declared owned fixture and publish verified evidence."""
     root = Path(root).resolve(strict=True)
     manifest = ordinary_file(root, MANIFEST).read_bytes()
@@ -237,9 +331,16 @@ def accept_manifest(root, environment, *, desktop=False, packaged_desktop=False)
     name = settings["name"]
     with_report = settings.get("desktop_report", False)
     with_msix = settings.get("packaged_desktop", False)
-    single_fixture = "executable" in settings
-    if desktop and not with_report:
-        raise ValueError("--desktop requires a declared Windows Rust desktop report")
+    probes = settings.get("desktop_probes")
+    consumer = settings.get("rust_consumer", False)
+    hosted = environment.get("GITHUB_ACTIONS") == "true"
+    captured = vm_environment.source_identity(environment) if consumer else None
+    if workspace_only and (not consumer or hosted or captured is None):
+        raise ValueError(
+            "Workspace-only acceptance requires a captured source with its fingerprint"
+        )
+    if desktop and not (with_report or probes):
+        raise ValueError("--desktop requires a declared Windows Rust desktop report or probes")
     if packaged_desktop and not with_msix:
         raise ValueError("--packaged-desktop requires a declared Windows Rust MSIX fixture")
     if packaged_desktop and (
@@ -247,11 +348,7 @@ def accept_manifest(root, environment, *, desktop=False, packaged_desktop=False)
         or environment.get("RUNNER_ENVIRONMENT") != "github-hosted"
     ):
         raise ValueError("The MSIX fixture requires a disposable GitHub-hosted Windows runner")
-    if (
-        desktop
-        and not settings.get("allow_hosted_desktop", True)
-        and environment.get("GITHUB_ACTIONS") == "true"
-    ):
+    if desktop and hosted and (probes or not settings.get("allow_hosted_desktop", True)):
         raise ValueError("Desktop effects require an owned interactive Windows desktop")
     detached = settings.get("detached_source", False)
     packages = settings.get("input_packages", ())
@@ -273,11 +370,6 @@ def accept_manifest(root, environment, *, desktop=False, packaged_desktop=False)
     fields = {}
     if "acceptance" in settings:
         fields["acceptance"] = settings["acceptance"]
-    if with_report:
-        fields["desktopFixture"] = None
-    if with_msix:
-        fields["packagedDesktop"] = packaged_desktop
-    output = None
 
     with temporary_workspace(None, prefix="sdk-x64-") as workspace:
         workspace = workspace.resolve()
@@ -297,61 +389,59 @@ def accept_manifest(root, environment, *, desktop=False, packaged_desktop=False)
             if packages and _rust_inputs(source, packages) != inputs:
                 raise ValueError(source_changed)
 
+        def verify_source():
+            verify_original()
+            verify_build_source()
+
         pins = workspace_git_pins(source, settings.get("git_dependencies", ()))
         acceptance.fetch(cwd=source)
         if pins:
             locked_git_checkouts(source, pins, target=TARGET, environment=acceptance.env)
             fields["gitSources"] = {package: pin["rev"] for package, pin in pins.items()}
         acceptance.check(*settings["check"], cwd=source)
-        build = workspace / "target"
-        build_env = None
-        if settings.get("static_crt", False):
-            flags = rustflags(acceptance.env)
-            build_env = acceptance.env | {
-                "CARGO_ENCODED_RUSTFLAGS": "\x1f".join([*flags, "-Ctarget-feature=+crt-static"]),
-            }
-        acceptance.build(*settings["build"], target_dir=build, cwd=source, env=build_env)
-        fixture_keys = ("executable",) if single_fixture else ("controller", "target")
-        fixtures = tuple(fixture_executable(build / TARGET, settings[key]) for key in fixture_keys)
-        if detached or single_fixture:
-            candidate = workspace / "consumer"
-            fixtures = tuple(
-                artifacts.stage_native(path, candidate / path.name) for path in fixtures
-            )
-        inventory = FixtureInventory(fixtures[0].parent, fixtures)
-        fixture_changed = "Windows Rust fixture executables changed during acceptance"
-        if not with_report or desktop:
+        consumer_files = None
+        consumer_directory = workspace / "rust-consumer"
+        if consumer and not workspace_only:
             verify_original()
-            verify_build_source()
-            if with_report:
-                output = acceptance.output(f"{name}-")
-                fields["desktopFixture"] = _desktop_report(
-                    acceptance, *fixtures, output / "desktop"
+            evidence = consumer_directory / "rust-consumer.json"
+            acceptance.run(
+                *tooling_command(
+                    "rust-c-consumers",
+                    "--language",
+                    "rust",
+                    "--windows-architecture",
+                    "x64",
+                    "--revision",
+                    acceptance.commit,
+                    "--evidence",
+                    evidence,
+                    root=root,
                 )
-            elif single_fixture:
-                (executable,) = fixtures
-                acceptance.run(executable, cwd=executable.parent)
-                if packaged_desktop:
-                    inventory.verify_unchanged(fixture_changed)
-                    work = workspace / "msix"
-                    work.mkdir()
-                    subprocess.run(
-                        (executable, "--verify-msix"),
-                        cwd=work,
-                        env=acceptance.env,
-                        check=True,
-                        timeout=180,
-                    )
-            else:
-                acceptance.run(*fixtures)
-        inventory.verify_unchanged(fixture_changed)
-        verify_build_source()
-
-    verify_original()
-    output = output or acceptance.output(f"{name}-")
-    receipt = output / f"{name}.json"
-    executables_key = "fixtureExecutables" if single_fixture else "desktopExecutables"
-    acceptance.write_receipt(receipt, {executables_key: inventory.hashes, **fields})
+            )
+            ordinary_file(consumer_directory, evidence.name)
+            consumer_files = artifacts.hashes(
+                artifacts.files(consumer_directory), consumer_directory
+            )
+        if consumer:
+            fields["rustConsumer"] = consumer_files
+        output, fixture_fields = _check_fixtures(
+            acceptance,
+            source,
+            workspace,
+            settings,
+            desktop=desktop,
+            packaged_desktop=packaged_desktop,
+            verify_source=verify_source,
+        )
+        fields.update(fixture_fields)
+        verify_source()
+        output = output or acceptance.output(f"{name}-")
+        for relative, digest in (consumer_files or {}).items():
+            artifacts.stage_file(
+                consumer_directory / relative, output / relative, expected_sha256=digest
+            )
+        receipt = output / f"{name}.json"
+        acceptance.write_receipt(receipt, fields)
     print(f"Windows x64 Rust acceptance passed for {name} on {acceptance.host}.")
     print(f"Accepted Windows evidence: {receipt}")
     return receipt
@@ -366,7 +456,11 @@ def accept_command(args, *, root):
         raise SystemExit("Use an owned Windows worker for runtime acceptance")
     try:
         accept_manifest(
-            root, os.environ, desktop=args.desktop, packaged_desktop=args.packaged_desktop
+            root,
+            os.environ,
+            desktop=args.desktop,
+            packaged_desktop=args.packaged_desktop,
+            workspace_only=args.workspace_only,
         )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         raise SystemExit(str(error)) from None

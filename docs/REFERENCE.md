@@ -745,10 +745,9 @@ and `export_native` to copy the verified inventory to an evidence directory.
 Run `sdk-tooling windows-rust` from a clean SDK checkout or an exact source
 capture on an owned Windows worker. The `[checks.windows_rust]` declaration in
 `sdk-tooling.toml` gives the receipt `name`, Cargo `check` and `build` argument
-arrays, and executable paths relative to Cargo's x64 target directory. Declare
-one `executable` or a `controller` and `target` in the same build directory.
-The gate fetches the locked graph, runs offline Clippy and tests, then builds
-the declared fixture in a fresh target directory and verifies its x64 binaries.
+arrays, and executable paths relative to Cargo's x64 target directory. The
+gate fetches the locked graph and runs offline Clippy and tests. It builds
+the selected fixtures in a fresh target directory and verifies their x64 binaries.
 
 The gate stages a single executable in a directory of its own and runs it
 without arguments. Set `static_crt = true` to add the static CRT flag to the
@@ -759,15 +758,29 @@ requires a disposable GitHub-hosted Windows runner. The fixture owns installatio
 verification and removal. The receipt records `fixtureExecutables` and, when
 MSIX is declared, whether `packagedDesktop` ran.
 
-With two fixtures, the gate runs the controller with the target executable as its
-argument. Set `desktop_report = true` when the owned desktop is optional. In that
-mode, pass `--desktop` on an owned graphical worker to run the controller with
+Declare `controller` and `target` in the same build directory to run the controller
+with the target executable as its argument. Set `desktop_report = true` when the
+owned desktop is optional. In that mode, pass `--desktop` on an owned graphical
+worker to run the controller with
 the target executable and an evidence directory. The controller writes
 `desktop/result.json` in the receipt directory. The gate requires
 `"status": "passed"` and records the result and its SHA-256. With the optional
 fixture skipped, the receipt records `desktopFixture` as null. Set
 `allow_hosted_desktop = false` when `--desktop` requires an owned worker outside
 GitHub Actions.
+
+Declare `desktop_probes` when executables run independently. Map each relative
+executable path to its literal arguments in execution order. Use the same build
+directory for every path. The gate builds and runs these probes only with
+`--desktop` on an owned interactive worker outside GitHub Actions. It records
+the completed probe names and verified executable hashes.
+
+Set `rust_consumer = true` to run an independent x64 Rust consumer at the
+accepted revision. The gate retains its evidence and records the hashes under
+`rustConsumer`. An owner can pass `--workspace-only` when checking a source
+capture with its workspace fingerprint outside GitHub Actions. That mode
+skips the independent consumer and retains the workspace and selected fixture
+checks. Source captures in this mode of acceptance require the fingerprint.
 
 Set `detached_source = true` to build from a shallow checkout of the exact clean
 local SDK revision, then stage the checked executables in a clean directory. The
@@ -777,8 +790,8 @@ the gate verifies their resolved x64 checkouts against the manifest and lockfile
 and records the verified revisions under `gitSources`.
 
 Set `input_packages` to record the workspace lockfile, manifest and toolchain
-file, plus each selected package manifest and Rust files under its `src` and
-`tests` directories. `acceptance` records SDK-defined check descriptions.
+file, plus files under the selected input directories, excluding Cargo `target`
+directories. `acceptance` records SDK-defined check descriptions.
 `disable_incremental = true` sets `CARGO_INCREMENTAL=0`. The gate rechecks source,
 support inputs and fixture hashes before publishing the named receipt.
 
