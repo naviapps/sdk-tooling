@@ -4,7 +4,7 @@ import json
 import os
 
 from . import cargo_tools
-from .cargo import CargoDependencies, _source, source_environment
+from .cargo import CargoDependencies, source_environment
 
 
 def add_command(commands):
@@ -18,20 +18,29 @@ def add_command(commands):
 
 def _verify(args, *, root):
     dependencies = CargoDependencies(root, args.package, args.target, os.environ)
-    packages = [
-        {
-            "name": package["name"],
-            "version": package["version"],
-            "source": _source(source),
-            "manifest_path": package["manifest_path"],
-        }
-        for package in dependencies.packages
-        if (source := package.get("source")) and source.startswith(("registry+", "sparse+"))
-    ]
     return cargo_tools.run(
         dependencies.root,
         "cargo-registry",
         [],
         env=source_environment(os.environ),
-        input=json.dumps(packages).encode(),
+        input=json.dumps(dependencies.registry_packages()).encode(),
     ).returncode
+
+
+def capture(dependencies, notice_directory, *, env, registry_inputs):
+    """Read generated and retained notice files from the same Rust verification."""
+    result = cargo_tools.run(
+        dependencies.root,
+        "cargo-registry",
+        ["capture", notice_directory],
+        env=env,
+        input=json.dumps(dependencies.registry_packages(registry_inputs=registry_inputs)).encode(),
+        capture_output=True,
+    )
+    if result.returncode:
+        message = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(message or "Cargo registry notice verification failed")
+    captured = json.loads(result.stdout)
+    generated = {name: bytes.fromhex(data) for name, data in captured["files"].items()}
+    retained = {name: bytes.fromhex(data) for name, data in captured["retained"].items()}
+    return generated, retained

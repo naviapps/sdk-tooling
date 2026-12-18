@@ -1062,6 +1062,14 @@ class WindowsPublicationTests(unittest.TestCase):
         self.assertEqual(builder.sysroot, graph.configure_remaps.call_args.kwargs["sysroot"])
         self.assertIs(registry_inputs, recheck.kwargs["registry_inputs"])
         self.assertIs(
+            initial.kwargs["env"], builder.capture_runtime_notices.call_args_list[0].args[0]
+        )
+        self.assertIs(
+            recheck.kwargs["env"], builder.capture_runtime_notices.call_args_list[1].args[0]
+        )
+        self.assertNotIn("offline", initial.kwargs)
+        self.assertTrue(recheck.kwargs["offline"])
+        self.assertIs(
             registry_inputs,
             builder.dependency_provenance.call_args_list[-2].kwargs["registry_inputs"],
         )
@@ -1250,6 +1258,7 @@ class WindowsPublicationTests(unittest.TestCase):
             ):
                 builder.prepare_dependencies.reset_mock()
                 builder.capture_runtime_notices.reset_mock()
+                builder.capture_notices.reset_mock()
                 graph, _ = builder.prepare_dependencies.return_value
                 graph.configure_remaps.return_value = fixture_dependencies(x64)
 
@@ -1306,6 +1315,12 @@ class WindowsPublicationTests(unittest.TestCase):
                     for call in builder.capture_runtime_notices.call_args_list:
                         self.assertEqual(call.args[0]["LIB"], "native ARM64 libs")
                         self.assertEqual(Path(call.args[0]["RUSTC"]), rustc)
+                    initial, recheck = builder.capture_notices.call_args_list
+                    for call in (initial, recheck):
+                        self.assertEqual(call.kwargs["env"]["LIB"], "native ARM64 libs")
+                        self.assertEqual(Path(call.kwargs["env"]["RUSTC"]), rustc)
+                    self.assertNotIn("offline", initial.kwargs)
+                    self.assertTrue(recheck.kwargs["offline"])
                     for call in evidence.call_args_list:
                         self.assertEqual(call.kwargs["cwd"], root)
                         self.assertEqual(call.kwargs["target"], arm64)

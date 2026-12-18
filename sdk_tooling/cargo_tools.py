@@ -38,6 +38,23 @@ def c_declaration_inputs(*, package=None):
     return _ordinary_input_hashes(inputs)
 
 
+def registry_notice_inputs(*, package=None):
+    """Hash the locked Rust inputs used by the registry notice helper."""
+    root = source_root(package=package)
+    directory = root / "crates/cargo-registry"
+    sources = {
+        root / "Cargo.toml",
+        root / "Cargo.lock",
+        directory / "Cargo.toml",
+        directory / "src/lib.rs",
+        directory / "src/main.rs",
+        *files(directory / "src"),
+    }
+    return _ordinary_input_hashes(
+        (path.relative_to(root).as_posix(), path) for path in sorted(sources)
+    )
+
+
 def runtime_notice_inputs(*, package=None):
     """Hash the Rust inputs and the catalog actually included in the helper."""
     root = source_root(package=package)

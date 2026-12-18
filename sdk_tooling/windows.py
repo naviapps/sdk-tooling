@@ -574,7 +574,7 @@ def _built_artifact(
                 env, sysroot=compiler.sysroot, registry_inputs=registry_inputs
             )
             notices = builder.capture_notices(
-                notice_graph, runtime_files, registry_inputs=registry_inputs
+                notice_graph, runtime_files, env=notice_env, registry_inputs=registry_inputs
             )
             library = (
                 Path(env["CARGO_TARGET_DIR"]) / target / "release" / (builder.library + ".dll")
@@ -685,7 +685,11 @@ def _built_artifact(
                     != dependencies
                     or compiler_after != compiler
                     or builder.capture_notices(
-                        notice_graph, runtime_after, registry_inputs=registry_inputs
+                        notice_graph,
+                        runtime_after,
+                        env=notice_env,
+                        registry_inputs=registry_inputs,
+                        offline=True,
                     )
                     != notices
                 ):

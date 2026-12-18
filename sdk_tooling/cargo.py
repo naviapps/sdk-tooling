@@ -1,4 +1,4 @@
-"""Offline provenance and owned registry notices for selected Cargo FFI graphs.
+"""Offline provenance and registry identities for selected Cargo FFI graphs.
 
 Package properties expose Cargo descriptors for private build orchestration.
 provenance() returns only portable identities and relative file hashes. Registry
@@ -32,8 +32,6 @@ from .registry_sources import (
     select_targets,
 )
 
-_SHA256 = re.compile(r"[a-f0-9]{64}")
-_GENERATED = re.compile(r"[A-Za-z0-9_-]+-[0-9][A-Za-z0-9.+-]*")
 _SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "__pycache__"}
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
@@ -115,27 +113,6 @@ def _files(root, *, exclude=()):
 
 def _hashes(files):
     return {name: _hash(data) for name, data in sorted(files.items())}
-
-
-def registry_notice_files(records):
-    """Return artifact files from verified notices, including the ownership index."""
-    files = {}
-    index = []
-    for directory, record in sorted(records.items()):
-        notices = record["files"]
-        index.append(
-            {
-                "directory": directory,
-                "source": record["source"],
-                "checksum": record["checksum"],
-                "files": _hashes(notices),
-            }
-        )
-        files.update((f"{directory}/{name}", data) for name, data in notices.items())
-    files[REGISTRY_NOTICE_INDEX] = (json.dumps(index, indent=2, sort_keys=True) + "\n").encode(
-        "utf-8"
-    )
-    return files
 
 
 def _source_file(path, boundary):
@@ -279,88 +256,6 @@ def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment
         if checkouts.setdefault(url, checkout) != checkout:
             raise ValueError("Each Cargo Git repository requires one resolved checkout")
     return checkouts
-
-
-def _distinct_fields(fields):
-    result = dict(fields)
-    if len(result) != len(fields):
-        raise RuntimeError("Duplicate registry upstream provenance field")
-    return result
-
-
-def _upstream_notices(third_party):
-    manifest = third_party / REGISTRY_UPSTREAM_INDEX
-    directory = third_party / REGISTRY_UPSTREAM_DIRECTORY
-    if not manifest.exists() and not manifest.is_symlink():
-        if directory.exists() or directory.is_symlink():
-            raise RuntimeError("RegistryUpstream requires its ownership manifest")
-        return {}, {}
-    manifest_bytes = _read(manifest)
-    records = json.loads(manifest_bytes, object_pairs_hook=_distinct_fields)
-    if not isinstance(records, dict) or not records:
-        raise RuntimeError("Invalid registry upstream notice manifest")
-    expected, aliases = {}, {}
-    for name, record in records.items():
-        if (
-            not _GENERATED.fullmatch(name)
-            or not isinstance(record, dict)
-            or record.keys() != {"source", "checksum", "gitSha", "files"}
-            or not isinstance(record["files"], dict)
-            or not record["files"]
-        ):
-            raise RuntimeError("Invalid registry upstream notice record")
-        for relative, digest in record["files"].items():
-            path = _relative(relative)
-            if (
-                path.as_posix() != relative
-                or path.name.casefold() == ".ds_store"
-                or path.name.casefold() in (REGISTRY_NOTICE_INDEX, REGISTRY_UPSTREAM_INDEX)
-                or any(part.endswith((".", " ")) for part in path.parts)
-                or not isinstance(digest, str)
-                or not _SHA256.fullmatch(digest)
-                or expected.setdefault(relative, digest) != digest
-            ):
-                raise RuntimeError("Invalid registry upstream notice file owner or hash")
-            for entry in (path, *path.parents[:-1]):
-                spelling = entry.as_posix()
-                if aliases.setdefault(spelling.casefold(), spelling) != spelling:
-                    raise RuntimeError("Registry upstream notice paths alias by case")
-    files = _files(directory)
-    owned_dirs = {parent.as_posix() for name in expected for parent in PurePosixPath(name).parents}
-    if (
-        _hashes(files) != expected
-        or any(not data for data in files.values())
-        or any(
-            p.is_dir() and p.relative_to(directory).as_posix() not in owned_dirs
-            for p in directory.rglob("*")
-        )
-    ):
-        raise RuntimeError("Registry upstream notices differ from their owned paths or hashes")
-    return records, {
-        REGISTRY_UPSTREAM_INDEX: manifest_bytes,
-        **{f"{REGISTRY_UPSTREAM_DIRECTORY}/{name}": data for name, data in files.items()},
-    }
-
-
-def _verify_upstream_notice(registry, source, record):
-    if record["source"] != source or record["checksum"] != registry.checksum:
-        raise RuntimeError("Registry upstream notice does not match its locked crate")
-    name = ".cargo_vcs_info.json"
-    if name not in registry.files:
-        raise RuntimeError("Registry upstream notice requires archive Git provenance")
-    metadata = _source_file(registry.crate / name, registry.crate)
-    if _hash(metadata) != registry.files[name]:
-        raise RuntimeError("Registry Git provenance differs from its verified locked archive")
-    vcs = json.loads(metadata, object_pairs_hook=_distinct_fields)
-    git = vcs.get("git") if isinstance(vcs, dict) else None
-    revision = git.get("sha1") if isinstance(git, dict) else None
-    if (
-        not isinstance(revision, str)
-        or not re.fullmatch(r"[a-f0-9]{40}", revision)
-        or git.get("dirty", False) is not False
-        or revision != record["gitSha"]
-    ):
-        raise RuntimeError("Registry upstream notice does not match the archive Git revision")
 
 
 class CargoDependencies:
@@ -553,58 +448,23 @@ class CargoDependencies:
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
         return provenance
 
-    def registry_notices(
-        self, *, notice_directory="ThirdParty", registry_inputs=None, retained_files=None
-    ):
-        """Read verified notices without mutating the SDK or source caches.
-
-        Return directory -> {source, checksum, files}, with relative file names
-        and original bytes for archive-owned files. Validate manually retained
-        upstream notices for selected crates whose archives lack notice bodies.
-        When supplied, retained_files receives their verified originals and index.
-        """
-        if registry_inputs is None:
-            registry_inputs = RegistryInputs(self._archive_index)
-        result = {}
-        upstream, originals = _upstream_notices(notice_root(self.root, notice_directory))
+    def registry_packages(self, *, registry_inputs=None):
+        """Return the registry identities for notice capture and track them until publication."""
         packages = [
-            package
-            for package in self.packages
-            if (package.get("source") or "").startswith(("registry+", "sparse+"))
-        ]
-        locked_packages = lock_index(_read(self.root / "Cargo.lock")) if packages else {}
-        selected = set()
-        for package in packages:
-            source = package["source"]
-            _source(source)
-            name = package["name"] + "-" + package["version"]
-            if not _GENERATED.fullmatch(name):
-                raise RuntimeError("Invalid generated registry notice directory")
-            if name in selected:
-                raise RuntimeError("Registry notice directory has conflicting package sources")
-            selected.add(name)
-            try:
-                registry, files = registry_inputs.notices(package, locked_packages)
-            except ValueError as error:
-                raise RuntimeError(str(error)) from error
-            retained = upstream.pop(name, None)
-            if not files:
-                if retained is None:
-                    raise RuntimeError(f"Missing upstream license notices for {name}")
-                _verify_upstream_notice(registry, source, retained)
-                continue
-            if retained is not None:
-                raise RuntimeError(f"Registry archive already contains license notices for {name}")
-            result[name] = {
-                "source": source,
-                "checksum": registry.checksum,
-                "files": files,
+            {
+                "name": package["name"],
+                "version": package["version"],
+                "source": _source(source),
+                "manifest_path": package["manifest_path"],
             }
-        if upstream:
-            raise RuntimeError("Registry upstream notices name crates outside the selected graph")
-        if retained_files is not None:
-            retained_files.update(originals)
-        return dict(sorted(result.items()))
+            for package in self.packages
+            if (source := package.get("source")) and source.startswith(("registry+", "sparse+"))
+        ]
+        if registry_inputs is not None and packages:
+            locked = lock_index(_read(self.root / "Cargo.lock"))
+            for package in packages:
+                self._registry(registry_inputs, package, locked_package(locked, package))
+        return packages
 
 
 def _runtime_destination(root, notice_directory):

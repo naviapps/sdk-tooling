@@ -107,6 +107,13 @@ class NativeInputsTests(unittest.TestCase):
                 return_value=(self.runtime_files, self.compiler),
             )
         )
+        self.registry_notices = self.enterContext(
+            patch.object(
+                ffi.registry_notices,
+                "capture",
+                return_value=({"registry-notices.json": b"[]\n"}, {}),
+            )
+        )
         sources = {
             "Cargo.toml": '[workspace]\nmembers=["crates/core","crates/ffi"]\n',
             "Cargo.lock": "version = 4\n",
@@ -801,10 +808,12 @@ class NativeInputsTests(unittest.TestCase):
         self.assertIn("ThirdParty/Core/LICENSE", before)
         self.assertIn("tools/core-native.py", before)
         self.assertNotIn("ThirdParty/Product/LICENSE", before)
-        graph = Mock(registry_notices=lambda **_: {})
+        graph = Mock()
         self.assertNotIn(
             b"product-only notice",
-            builder.notices(builder.capture_notices(graph, self.runtime_files)),
+            builder.notices(
+                builder.capture_notices(graph, self.runtime_files, env=self.build_environment)
+            ),
         )
         self.write("ThirdParty/Product/LICENSE", "changed product notice")
         self.assertEqual(builder.inputs(self.production, build_script_roots=[]), before)
@@ -836,11 +845,13 @@ class NativeInputsTests(unittest.TestCase):
             self.root, symbol_prefix="fixture_", notice_directory="ThirdParty/Core"
         )
 
-        graph = Mock(registry_notices=lambda **_: {})
+        graph = Mock()
         self.runtime_files.update(
             {"provenance.json": b'{"version": "1.99.1"}\n', "LICENSE-MIT": license_bytes}
         )
-        notices = product.notices(product.capture_notices(graph, self.runtime_files))
+        notices = product.notices(
+            product.capture_notices(graph, self.runtime_files, env=self.build_environment)
+        )
         self.assertNotIn(provenance.encode(), notices)
         self.assertIn(license_bytes, notices)
         self.assertIn(
@@ -903,6 +914,7 @@ class NativeInputsTests(unittest.TestCase):
             "git_sources.py",
             "manifest.py",
             "native_plan.py",
+            "registry_notices.py",
             "registry_sources.py",
             "rust_tools.py",
             "runtime_notices.py",
@@ -960,6 +972,20 @@ class NativeInputsTests(unittest.TestCase):
             if not path.exists():
                 path.write_text(key, encoding="utf-8")
         expected_shared.update(runtime_sources)
+        registry = tooling / "crates/cargo-registry"
+        (registry / "src").mkdir(parents=True)
+        registry_sources = {
+            path.relative_to(tooling).as_posix(): path
+            for path in (
+                registry / "Cargo.toml",
+                registry / "src/lib.rs",
+                registry / "src/main.rs",
+                registry / "src/retained.rs",
+            )
+        }
+        for key, path in registry_sources.items():
+            path.write_text(key, encoding="utf-8")
+        expected_shared.update(registry_sources)
         header_source = tooling / C_HEADER_SOURCE
         header_source.write_text("C header parser", encoding="utf-8")
         expected_shared.add(C_HEADER_SOURCE.as_posix())
@@ -1071,6 +1097,7 @@ class NativeInputsTests(unittest.TestCase):
                 "cargo_tools.py",
                 "git_context.py",
                 "git_sources.py",
+                "registry_notices.py",
                 "registry_sources.py",
                 "runtime_notices.py",
             ):
@@ -1079,7 +1106,7 @@ class NativeInputsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):
                     verify_windows()
                 (package / name).write_text(name, encoding="utf-8")
-            for key, path in (declaration_sources | runtime_sources).items():
+            for key, path in (declaration_sources | runtime_sources | registry_sources).items():
                 value = path.read_bytes()
                 path.write_text("new Rust helper input", encoding="utf-8")
                 self.assertNotEqual(self.builder.tool_inputs()[key], mac_inputs[key])
@@ -1254,7 +1281,7 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
             graph = Mock()
-            dependencies.return_value = graph, Mock(registry_notices=lambda **_: {})
+            dependencies.return_value = graph, Mock()
             graph.workspace_packages = [self.package("crates/core", "build.rs")]
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "directories changed during build"):
@@ -1283,7 +1310,7 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
             graph = Mock()
-            dependencies.return_value = graph, Mock(registry_notices=lambda **_: {})
+            dependencies.return_value = graph, Mock()
             graph.workspace_packages = []
             graph.configure_remaps.side_effect = self.fixture_remaps
             with self.assertRaisesRegex(ValueError, "tooling changed during build"):
@@ -1293,22 +1320,9 @@ class NativeInputsTests(unittest.TestCase):
 
     def test_changed_registry_notices_prevent_publishing_the_captured_framework(self):
         original = b"Original archive license\r\n"
-        archive_notice = {
-            "source": "registry+https://github.com/rust-lang/crates.io-index",
-            "checksum": "1" * 64,
-            "files": {"LICENSE": original},
-        }
-        notices = Mock(
-            registry_notices=Mock(
-                side_effect=[
-                    {"fixture-registry-1.0.0": archive_notice},
-                    {
-                        "fixture-registry-1.0.0": archive_notice
-                        | {"files": {"LICENSE": b"Different"}}
-                    },
-                ]
-            )
-        )
+        name = "fixture-registry-1.0.0/LICENSE"
+        self.registry_notices.side_effect = [({name: original}, {}), ({name: b"Different"}, {})]
+        notices = Mock()
         graph = Mock(workspace_packages=[])
         graph.configure_remaps.side_effect = self.fixture_remaps
         accepted = hashes(files(self.root / "Artifacts"), self.root)
@@ -1345,7 +1359,7 @@ class NativeInputsTests(unittest.TestCase):
         accepted = hashes(files(self.root / "Artifacts"), self.root)
         graph = Mock(workspace_packages=[])
         graph.configure_remaps.side_effect = self.fixture_remaps
-        notices = Mock(registry_notices=lambda **_: {})
+        notices = Mock()
 
         def verify_staged_framework(output, record, **_):
             self.assertEqual(record["compiler"], self.compiler.report)
@@ -1396,7 +1410,7 @@ class NativeInputsTests(unittest.TestCase):
         provenance = baseline["dependencies"]
         graph = Mock(workspace_packages=[])
         graph.configure_remaps.return_value = provenance
-        notices = Mock(registry_notices=lambda **_: {})
+        notices = Mock()
         stages = [
             ("symbols", "Native exports differ"),
             ("bindings", "Generated C headers or module maps differ"),

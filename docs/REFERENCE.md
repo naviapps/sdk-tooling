@@ -529,13 +529,15 @@ sdk-tooling xcframework-archive --output /absolute/path/to/archives
 The native builder stores the original license and notice bodies verbatim in each
 framework's `Resources/ThirdPartyNotices.txt`. Windows packages carry the individual
 originals and their generated `registry-notices.json` index. For the selected
-normal and build dependency graphs, SDK Tooling checks each Cargo archive against
-`Cargo.lock` and matches the selected notice bytes against the unpacked sources.
-Within one native build, it reuses the archive member hashes while checking the
-compressed archive and unpacked files again on each pass.
-Builds read Cargo's offline cache and write the selected notices to the staged
-artifact. Receipts bind the shipped bytes, and verification uses those hashes
-without needing to populate the Cargo cache.
+normal and build dependency graphs, the host `sdk-cargo-registry` helper checks each
+Cargo archive against `Cargo.lock`, verifies the unpacked sources, and returns the
+generated notice files and verified retained originals for staging. The macOS and
+Windows producers run the helper before compilation and again offline before
+publication. It is built with the pinned Rust release in `target/sdk-tooling`.
+The first invocation may fetch the helper's locked dependencies when Cargo is
+online. Offline builds require the SDK and helper dependencies in the Cargo cache.
+Receipts bind the shipped bytes and helper inputs. Artifact verification uses those
+hashes without compiling the notice helper.
 
 Rust package producers can pin
 [`sdk-cargo-registry`](../crates/cargo-registry/Cargo.toml) and call `verify()` with

@@ -1,7 +1,9 @@
-use crate::{Notice, PackageRequest, Result, check_relative_path, open_file, sha256_hex};
+use crate::{
+    Notice, PackageRequest, Result, VerifiedArchive, check_relative_path, open_file, sha256_hex,
+};
 use caseless::default_case_fold_str;
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{MapAccess, Visitor},
 };
 use std::{
@@ -15,6 +17,24 @@ use std::{
 
 const INDEX_NAME: &str = "registry-upstream-notices.json";
 const DIRECTORY: &str = "RegistryUpstream";
+
+type NoticeFiles = BTreeMap<String, Vec<u8>>;
+
+/// Snapshot of the notice files to ship with a verified registry dependency graph.
+pub struct CapturedNotices {
+    /// Generated archive originals and their checksum index.
+    pub files: NoticeFiles,
+    /// Verified workspace-owned upstream originals and their original manifest.
+    pub retained: NoticeFiles,
+}
+
+#[derive(Serialize)]
+struct ArchiveRecord<'a> {
+    checksum: String,
+    directory: String,
+    files: BTreeMap<String, String>,
+    source: &'a str,
+}
 
 #[derive(Default, Deserialize)]
 #[serde(transparent)]
@@ -57,34 +77,107 @@ pub fn verify_retained(
     requests: &[PackageRequest<'_>],
     workspace_root: &Path,
 ) -> Result<()> {
+    verify_selected(lock_bytes, requests, workspace_root, "ThirdParty").map(drop)
+}
+
+/// Capture distribution-ready notices from the same bytes verified for the
+/// selected locked archives and workspace-owned originals.
+pub fn capture_notices(
+    lock_bytes: &[u8],
+    requests: &[PackageRequest<'_>],
+    workspace_root: &Path,
+    notice_directory: &str,
+) -> Result<CapturedNotices> {
+    let (archives, retained) =
+        verify_selected(lock_bytes, requests, workspace_root, notice_directory)?;
+    let mut files = BTreeMap::new();
+    let mut records = Vec::new();
+    for (archive, request) in archives.into_iter().zip(requests) {
+        let package = archive.package;
+        if package.notices.is_empty() {
+            continue;
+        }
+        let directory = format!("{}-{}", package.name, package.version);
+        let mut digests = BTreeMap::new();
+        for notice in package.notices {
+            digests.insert(notice.path.clone(), sha256_hex(&notice.contents));
+            files.insert(format!("{directory}/{}", notice.path), notice.contents);
+        }
+        records.push(ArchiveRecord {
+            checksum: archive.checksum,
+            directory,
+            files: digests,
+            source: request.source,
+        });
+    }
+    records.sort_unstable_by(|a, b| a.directory.cmp(&b.directory));
+    files.insert(
+        "registry-notices.json".into(),
+        notice_index_bytes(&records)?,
+    );
+    Ok(CapturedNotices { files, retained })
+}
+
+fn notice_index_bytes(records: &[ArchiveRecord<'_>]) -> Result<Vec<u8>> {
+    use std::fmt::Write;
+
+    // Preserve the published index bytes, including ASCII JSON escapes.
+    let json = serde_json::to_string_pretty(records)?;
+    let mut index = String::with_capacity(json.len() + 1);
+    for character in json.chars() {
+        if character.is_ascii() && character != '\u{7f}' {
+            index.push(character);
+        } else {
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                write!(index, "\\u{unit:04x}")?;
+            }
+        }
+    }
+    index.push('\n');
+    Ok(index.into_bytes())
+}
+
+fn verify_selected(
+    lock_bytes: &[u8],
+    requests: &[PackageRequest<'_>],
+    workspace_root: &Path,
+    notice_directory: &str,
+) -> Result<(Vec<VerifiedArchive>, NoticeFiles)> {
     let mut selected = BTreeSet::new();
     for request in requests {
         if !selected.insert(format!("{}-{}", request.name, request.version)) {
             return Err("Registry notice directory has conflicting package identities".into());
         }
     }
-    let mut retained = Index::load(&workspace_root.canonicalize()?.join("ThirdParty"))?;
-    crate::verify_packages(lock_bytes, requests, Some(&mut retained))?;
+    check_relative_path(notice_directory)?;
+    let mut directory = workspace_root.canonicalize()?;
+    for component in notice_directory.split('/') {
+        directory.push(component);
+        if let Some(metadata) = optional_metadata(&directory)? {
+            verify_directory(&directory, &metadata)?;
+        }
+    }
+    let (mut retained, files) = Index::load(&directory)?;
+    let archives = crate::verify_packages(lock_bytes, requests, Some(&mut retained))?;
     if !retained.0.is_empty() {
         return Err("Registry upstream notices name crates outside the selected graph".into());
     }
-    Ok(())
+    Ok((archives, files))
 }
 
 impl Index {
-    fn load(third_party: &Path) -> Result<Self> {
-        if let Some(metadata) = optional_metadata(third_party)? {
-            verify_directory(third_party, &metadata)?;
-        }
+    fn load(third_party: &Path) -> Result<(Self, NoticeFiles)> {
         let manifest = third_party.join(INDEX_NAME);
         let directory = third_party.join(DIRECTORY);
         if optional_metadata(&manifest)?.is_none() {
             if optional_metadata(&directory)?.is_some() {
                 return Err("RegistryUpstream requires its ownership manifest".into());
             }
-            return Ok(Self::default());
+            return Ok((Self::default(), BTreeMap::new()));
         }
-        let index: Self = serde_json::from_reader(open_file(&manifest)?)?;
+        let mut manifest_bytes = Vec::new();
+        open_file(&manifest)?.read_to_end(&mut manifest_bytes)?;
+        let index: Self = serde_json::from_slice(&manifest_bytes)?;
         if index.0.is_empty() {
             return Err("Invalid registry upstream notice manifest".into());
         }
@@ -126,8 +219,9 @@ impl Index {
                 }
             }
         }
-        verify_files(&directory, expected, &directories)?;
-        Ok(index)
+        let mut files = verify_files(&directory, expected, &directories)?;
+        files.insert(INDEX_NAME.into(), manifest_bytes);
+        Ok((index, files))
     }
 
     pub(super) fn verify_package(
@@ -185,10 +279,11 @@ fn verify_files(
     root: &Path,
     mut expected: BTreeMap<&str, &str>,
     directories: &BTreeSet<&str>,
-) -> Result<()> {
+) -> Result<NoticeFiles> {
     const MISMATCH: &str = "Registry upstream notices differ from their owned paths or hashes";
     verify_directory(root, &root.symlink_metadata()?)?;
     let mut pending = vec![(root.to_path_buf(), String::new())];
+    let mut files = BTreeMap::new();
     while let Some((path, prefix)) = pending.pop() {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
@@ -207,13 +302,14 @@ fn verify_files(
                 if bytes.is_empty() || sha256_hex(&bytes) != digest {
                     return Err(MISMATCH.into());
                 }
+                files.insert(format!("{DIRECTORY}/{relative}"), bytes);
             }
         }
     }
     if !expected.is_empty() {
         return Err(MISMATCH.into());
     }
-    Ok(())
+    Ok(files)
 }
 
 fn unique_map<'de, D, T>(deserializer: D) -> std::result::Result<BTreeMap<String, T>, D::Error>

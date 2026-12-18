@@ -15,7 +15,7 @@ use tar::Archive;
 
 mod retained;
 
-pub use retained::verify_retained;
+pub use retained::{CapturedNotices, capture_notices, verify_retained};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -39,6 +39,11 @@ pub struct VerifiedPackage {
     pub name: String,
     pub version: String,
     pub notices: Vec<Notice>,
+}
+
+struct VerifiedArchive {
+    package: VerifiedPackage,
+    checksum: String,
 }
 
 #[derive(Deserialize)]
@@ -74,14 +79,17 @@ struct Package {
 /// captured from the same checksummed archive bytes used to verify its source
 /// tree. The caller can enforce its own policy for packages with no notices.
 pub fn verify(lock_bytes: &[u8], requests: &[PackageRequest<'_>]) -> Result<Vec<VerifiedPackage>> {
-    verify_packages(lock_bytes, requests, None)
+    Ok(verify_packages(lock_bytes, requests, None)?
+        .into_iter()
+        .map(|archive| archive.package)
+        .collect())
 }
 
 fn verify_packages(
     lock_bytes: &[u8],
     requests: &[PackageRequest<'_>],
     mut retained: Option<&mut retained::Index>,
-) -> Result<Vec<VerifiedPackage>> {
+) -> Result<Vec<VerifiedArchive>> {
     let lock: Lock = toml::from_slice(lock_bytes).map_err(|_| "Cannot parse Cargo.lock")?;
     requests
         .iter()
@@ -104,7 +112,7 @@ fn verify_package(
     lock: &Lock,
     request: &PackageRequest<'_>,
     retained: Option<&mut retained::Index>,
-) -> Result<VerifiedPackage> {
+) -> Result<VerifiedArchive> {
     if !request.source.starts_with("registry+") && !request.source.starts_with("sparse+") {
         return Err("Expected a registry source".into());
     }
@@ -151,10 +159,13 @@ fn verify_package(
             archive.vcs_info.as_deref(),
         )?;
     }
-    Ok(VerifiedPackage {
-        name: manifest.package.name,
-        version: manifest.package.version,
-        notices,
+    Ok(VerifiedArchive {
+        package: VerifiedPackage {
+            name: manifest.package.name,
+            version: manifest.package.version,
+            notices,
+        },
+        checksum: checksum.to_owned(),
     })
 }
 
@@ -208,10 +219,7 @@ fn open_file(path: &Path) -> Result<File> {
 type Hashes = BTreeMap<String, [u8; 32]>;
 
 fn sha256_hex(contents: &[u8]) -> String {
-    Sha256::digest(contents)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(contents))
 }
 
 fn hash_file(mut reader: impl Read) -> io::Result<(u64, [u8; 32])> {

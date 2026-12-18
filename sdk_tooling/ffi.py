@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from . import c_abi, cargo_tools, rust_tools
+from . import c_abi, cargo_tools, registry_notices, rust_tools
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
@@ -19,7 +19,6 @@ from .cargo import (
     REGISTRY_UPSTREAM_INDEX,
     CargoDependencies,
     notice_root,
-    registry_notice_files,
     source_environment,
 )
 from .cargo_build import CargoBuildReceipt
@@ -83,15 +82,24 @@ def tool_input_hashes(*platform_sources):
         package / "git_sources.py",
         package / "manifest.py",
         package / "native_plan.py",
+        package / "registry_notices.py",
         package / "registry_sources.py",
         package / "runtime_notices.py",
     )
     return (
         hashes([*shared_sources, *platform_sources], package)
         | hashes(rust_sources, rust_root)
+        | cargo_tools.registry_notice_inputs(package=package)
         | cargo_tools.runtime_notice_inputs(package=package)
         | cargo_tools.c_declaration_inputs(package=package)
     )
+
+
+def _notice_environment(env, *, offline):
+    helper_env = dict(source_environment(env), RUSTUP_AUTO_INSTALL="0", CARGO_ENCODED_RUSTFLAGS="")
+    if offline:
+        helper_env["CARGO_NET_OFFLINE"] = "true"
+    return helper_env
 
 
 class FfiProduct:
@@ -263,13 +271,12 @@ class FfiProduct:
     def capture_runtime_notices(self, env, *, offline=False):
         """Verify the selected compiler and freeze its original runtime notices."""
         relative = self.notice_root.relative_to(self.root).as_posix()
-        helper_env = dict(
-            source_environment(env), RUSTUP_AUTO_INSTALL="0", CARGO_ENCODED_RUSTFLAGS=""
-        )
-        if offline:
-            helper_env["CARGO_NET_OFFLINE"] = "true"
         result = cargo_tools.run(
-            self.root, "rust-runtime", [relative, env["RUSTC"]], env=helper_env, capture_output=True
+            self.root,
+            "rust-runtime",
+            [relative, env["RUSTC"]],
+            env=_notice_environment(env, offline=offline),
+            capture_output=True,
         )
         if result.returncode:
             message = result.stderr.decode(errors="replace").strip()
@@ -280,14 +287,14 @@ class FfiProduct:
         files = {name: bytes.fromhex(data) for name, data in captured["files"].items()}
         return files, RustCompiler(**compiler)
 
-    def capture_notices(self, graph, runtime_files, *, registry_inputs=None):
+    def capture_notices(self, graph, runtime_files, *, env, registry_inputs=None, offline=False):
         """Freeze source originals and the selected registry notices for distribution."""
         relative = self.notice_root.relative_to(self.root).as_posix()
-        retained = {}
-        generated = registry_notice_files(
-            graph.registry_notices(
-                notice_directory=relative, registry_inputs=registry_inputs, retained_files=retained
-            )
+        generated, retained = registry_notices.capture(
+            graph,
+            relative,
+            env=_notice_environment(env, offline=offline),
+            registry_inputs=registry_inputs,
         )
         reserved = {PurePosixPath(name).parts[0].casefold() for name in generated}
         originals = {f"{relative}/Rust/{name}": data for name, data in runtime_files.items()}

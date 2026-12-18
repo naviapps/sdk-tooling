@@ -383,6 +383,7 @@ version = "0.1.0"
 dependencies = [
  "caseless",
  "flate2",
+ "hex",
  "serde",
  "serde_json",
  "sha2",

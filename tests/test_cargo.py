@@ -17,11 +17,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sdk_tooling import cargo as cargo_module
-from sdk_tooling import registry_sources, runtime_notices
+from sdk_tooling import registry_notices, registry_sources, runtime_notices
 from sdk_tooling.cargo import (
     REGISTRY_NOTICE_INDEX,
     CargoDependencies,
-    registry_notice_files,
     retain_runtime_notices,
 )
 from sdk_tooling.ffi import FfiProduct
@@ -79,27 +78,6 @@ class SymlinkFixtureTests(unittest.TestCase):
 
 
 class CargoTests(unittest.TestCase):
-    def test_registry_notice_collection_preserves_exact_bytes_without_writing(self):
-        notices = self.dependencies().registry_notices()
-        output = registry_notice_files(notices)
-        self.assertEqual(set(output), {REGISTRY_NOTICE_INDEX, "public-dep-1.2.3/LICENSE-MIT"})
-        original = b"Exact upstream license\n"
-        self.assertEqual(output["public-dep-1.2.3/LICENSE-MIT"], original)
-        expected_index = (
-            "[\n"
-            "  {\n"
-            f'    "checksum": "{self.locked[-1]["checksum"]}",\n'
-            '    "directory": "public-dep-1.2.3",\n'
-            '    "files": {\n'
-            f'      "LICENSE-MIT": "{sha(original)}"\n'
-            "    },\n"
-            f'    "source": "{SOURCE}"\n'
-            "  }\n"
-            "]\n"
-        ).encode("utf-8")
-        self.assertEqual(output[REGISTRY_NOTICE_INDEX], expected_index)
-        self.assertFalse((self.root / "ThirdParty").exists())
-
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -377,8 +355,8 @@ class CargoTests(unittest.TestCase):
         )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
         registry_inputs = registry_sources.RegistryInputs(archive_index)
-        snapshot = notices.registry_notices(registry_inputs=registry_inputs)
-        self.assertIn("other-only-1.2.3", snapshot)
+        snapshot = notices.registry_packages(registry_inputs=registry_inputs)
+        self.assertEqual({package["name"] for package in snapshot}, {"public-dep", "other-only"})
         self.assertFalse((self.root / "ThirdParty").exists())
         receipt = dependencies.configure_remaps(
             self.env.copy(), sysroot=self.sysroot, registry_inputs=registry_inputs
@@ -400,7 +378,7 @@ class CargoTests(unittest.TestCase):
         current = product.dependency_provenance(
             self.env, targets=TARGETS[:2], registry_inputs=registry_inputs
         )
-        self.assertEqual(notices.registry_notices(registry_inputs=registry_inputs), snapshot)
+        self.assertEqual(notices.registry_packages(registry_inputs=registry_inputs), snapshot)
         tree_reads.assert_not_called()
         registry_inputs.reverify()
         self.assertCountEqual(
@@ -420,7 +398,10 @@ class CargoTests(unittest.TestCase):
         source.write_bytes(source.read_bytes() + b"changed")
         with self.assertRaisesRegex(ValueError, "verified locked archive"):
             registry_inputs.reverify()
-        for check in (dependencies.provenance, notices.registry_notices):
+        for check in (
+            dependencies.provenance,
+            lambda: notices.registry_packages(registry_inputs=registry_sources.RegistryInputs()),
+        ):
             with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
                 check()
 
@@ -704,7 +685,7 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "verified locked archive"):
             dependencies.provenance()
 
-    def test_registry_notices_reject_archive_traversal(self):
+    def test_dependency_provenance_rejects_archive_traversal(self):
         for index, suffix in enumerate(("../../escape", "./alias", "nested//alias")):
             with self.subTest(suffix=suffix):
                 name = f"unsafe-dep-{index}"
@@ -712,7 +693,7 @@ class CargoTests(unittest.TestCase):
                 malicious = self.registry_package(name, extra_member=member)
                 self.select(malicious)
                 with self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
-                    self.dependencies().registry_notices()
+                    self.dependencies().provenance()
         self.assertFalse((self.root / "ThirdParty").exists())
 
     def test_archive_links_are_rejected(self):
@@ -1017,190 +998,98 @@ class CargoTests(unittest.TestCase):
     def test_scoped_notice_root_rejects_parent_paths_and_symlinked_ancestors(self):
         for path in ("../foreign", "/absolute", "ThirdParty/../foreign"):
             with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
-                self.dependencies().registry_notices(notice_directory=path)
+                cargo_module.notice_root(self.root, path)
         foreign = self.base / "foreign"
         foreign.mkdir()
         symlink_or_skip(self, self.root / "ThirdParty", foreign, target_is_directory=True)
         with self.assertRaisesRegex(RuntimeError, "symlink"):
-            self.dependencies().registry_notices(notice_directory="ThirdParty/HostCore")
+            cargo_module.notice_root(self.root, "ThirdParty/HostCore")
         self.assertEqual(list(foreign.iterdir()), [])
 
-    def upstream_notice_fixture(self, *, extra_files=None, dirty=False):
-        revision = "a" * 40
-        package = self.registry_package(
-            "upstream-dep",
-            {
-                "Cargo.toml": b'[package]\nname = "upstream-dep"\nversion = "1.2.3"\n',
-                ".cargo_vcs_info.json": json.dumps(
-                    {"git": {"sha1": revision, "dirty": dirty}}
-                ).encode(),
-                **(extra_files or {}),
-            },
-        )
-        self.select(package)
-        directory = self.root / "ThirdParty/RegistryUpstream"
-        notice = directory / "upstream-dep/LICENSE.md"
+    def test_native_registry_capture_uses_verified_bytes_and_rechecks_offline(self):
+        product = FfiProduct(self.root, symbol_prefix="sample_", notice_directory="legal/Scoped")
+        notice = product.notice_root / "RegistryUpstream/vendor/LICENSE"
         notice.parent.mkdir(parents=True)
         notice.write_bytes(b"Original upstream text\r\n")
-        index = directory.parent / "registry-upstream-notices.json"
-        record = {
-            "source": SOURCE,
-            "checksum": self.locked[-1]["checksum"],
-            "gitSha": revision,
-            "files": {notice.relative_to(directory).as_posix(): sha(notice.read_bytes())},
+        index = product.notice_root / "registry-upstream-notices.json"
+        index.write_bytes(b"original ownership index\n")
+        retained = {
+            path.relative_to(product.notice_root).as_posix(): path.read_bytes()
+            for path in (notice, index)
         }
-        index.write_text(json.dumps({"upstream-dep-1.2.3": record}))
-        return package, notice, index, record
-
-    def test_registry_upstream_original_is_verified_without_becoming_a_generated_file(self):
-        _, notice, index, _ = self.upstream_notice_fixture()
-        original = notice.read_bytes(), index.read_bytes()
-        records = self.dependencies().registry_notices()
-        self.assertEqual(set(records), {"public-dep-1.2.3"})
-        self.assertEqual((notice.read_bytes(), index.read_bytes()), original)
-        self.assertFalse((index.parent / "upstream-dep-1.2.3").exists())
-
-    def test_product_captures_the_verified_upstream_original_and_index(self):
-        _, notice, index, _ = self.upstream_notice_fixture()
-        paths = (notice, index)
-        expected = {path.relative_to(self.root).as_posix(): path.read_bytes() for path in paths}
-        product = FfiProduct(self.root, symbol_prefix="sample_")
-        dependencies = self.dependencies()
-        verify = cargo_module._verify_upstream_notice
-
-        def replace_after_verification(*args):
-            verify(*args)
-            for path in paths:
-                path.write_bytes(b"unverified replacement")
-
-        with patch.object(cargo_module, "_verify_upstream_notice", replace_after_verification):
-            captured = product.capture_notices(dependencies, {})
-
-        self.assertEqual({name: captured[name] for name in expected}, expected)
-
-    def test_registry_upstream_original_requires_exact_package_pin_and_archive_revision(self):
-        _, notice, index, record = self.upstream_notice_fixture()
-        dependencies = self.dependencies()
-        for field, value, diagnostic in (
-            ("source", "registry+https://example.com/index", "locked crate"),
-            ("checksum", "b" * 64, "locked crate"),
-            ("gitSha", "b" * 40, "archive Git revision"),
-        ):
-            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, diagnostic):
-                index.write_text(json.dumps({"upstream-dep-1.2.3": record | {field: value}}))
-                dependencies.registry_notices()
-        index.write_text(json.dumps({"unselected-crate-1.2.3": record}))
-        with self.assertRaisesRegex(
-            RuntimeError, "Missing upstream license notices for upstream-dep"
-        ):
-            dependencies.registry_notices()
-        self.assertFalse((index.parent / "registry-notices.json").exists())
-        self.assertEqual(notice.read_bytes(), b"Original upstream text\r\n")
-
-    def test_registry_upstream_original_rejects_unowned_or_changed_retained_files(self):
-        _, notice, index, record = self.upstream_notice_fixture()
-        dependencies = self.dependencies()
-        extra = notice.with_name("extra")
-        extra.mkdir()
-        with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
-            dependencies.registry_notices()
-        extra.rmdir()
-        extra.write_text("unowned original")
-        with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
-            dependencies.registry_notices()
-        extra.unlink()
-        notice.write_text("modified original")
-        with self.assertRaisesRegex(RuntimeError, "owned paths or hashes"):
-            dependencies.registry_notices()
-        index.write_text(
-            json.dumps({"upstream-dep-1.2.3": record | {"files": {"../LICENSE": "a" * 64}}})
-        )
-        with self.assertRaisesRegex(RuntimeError, "Unsafe relative"):
-            dependencies.registry_notices()
-        self.assertFalse((index.parent / "registry-notices.json").exists())
-
-    def test_registry_upstream_original_cannot_replace_archive_notice(self):
-        self.upstream_notice_fixture(extra_files={"LICENSE-MIT": b"Original packaged license"})
-        with self.assertRaisesRegex(RuntimeError, "archive already contains license notices"):
-            self.dependencies().registry_notices()
-
-    def test_registry_upstream_original_cannot_replace_empty_archive_notice(self):
-        self.upstream_notice_fixture(extra_files={"LICENSE-MIT": b""})
-        with self.assertRaisesRegex(RuntimeError, "Missing upstream license notices"):
-            self.dependencies().registry_notices()
-
-    def test_registry_upstream_original_rejects_dirty_archive_git_provenance(self):
-        self.upstream_notice_fixture(dirty=True)
-        with self.assertRaisesRegex(RuntimeError, "archive Git revision"):
-            self.dependencies().registry_notices()
-
-    def test_registry_upstream_original_rejects_linked_files(self):
-        _, notice, _, _ = self.upstream_notice_fixture()
-        outside = self.base / "LICENSE.md"
-        notice.rename(outside)
-        symlink_or_skip(self, notice, outside)
-        with self.assertRaisesRegex(RuntimeError, "must be a regular file"):
-            self.dependencies().registry_notices()
-
-    def test_registry_upstream_original_rejects_git_metadata_changed_after_archive_verification(
-        self,
-    ):
-        package, _, _, _ = self.upstream_notice_fixture()
-        crate = Path(package["manifest_path"]).parent
-        tree_hashes = registry_sources._tree_hashes
-
-        def replace_metadata(root):
-            digests = tree_hashes(root)
-            if root == crate:
-                (crate / ".cargo_vcs_info.json").write_text("{}")
-            return digests
-
-        dependencies = self.dependencies(archive_index=registry_sources.RegistryArchiveIndex())
-        dependencies.provenance()
-        with (
-            patch.object(registry_sources, "_tree_hashes", side_effect=replace_metadata),
-            self.assertRaisesRegex(
-                RuntimeError, "Git provenance differs from its verified locked archive"
-            ),
-        ):
-            dependencies.registry_notices()
-
-    def test_registry_notice_files_preserve_the_sqlite_disclaimer_and_nested_license(self):
-        disclaimer = b"/* SQLite author disclaims copyright.\r\n * Original bytes. */"
-        files = {
-            "Cargo.toml": b'[package]\nname = "libsqlite3-sys"\nversion = "1.2.3"\nlicense-file = "legal/LICENSE"\n',
-            "legal/LICENSE": b"upstream crate MIT license\r\n",
-            "sqlite3/sqlite3.h": disclaimer + b"\r\nint sqlite_fixture;",
+        generated = {
+            "public-dep-1.2.3/LICENSE-MIT": b"Archive license\r\n",
+            REGISTRY_NOTICE_INDEX: b"generated ownership index\n",
         }
-        sqlite = self.registry_package("libsqlite3-sys", files)
-        self.select(sqlite)
-        output = registry_notice_files(self.dependencies().registry_notices())
-        self.assertEqual(output["libsqlite3-sys-1.2.3/legal/LICENSE"], files["legal/LICENSE"])
-        self.assertEqual(output["libsqlite3-sys-1.2.3/sqlite3/NOTICE.txt"], disclaimer + b"\n")
-        self.assertEqual(
-            [record["directory"] for record in json.loads(output[REGISTRY_NOTICE_INDEX])],
-            ["libsqlite3-sys-1.2.3", "public-dep-1.2.3"],
+        response = json.dumps(
+            {
+                "files": {name: data.hex() for name, data in generated.items()},
+                "retained": {name: data.hex() for name, data in retained.items()},
+            }
+        ).encode()
+
+        def replace_after_verification(*args, **kwargs):
+            notice.write_bytes(b"unverified replacement")
+            index.write_bytes(b"unverified replacement")
+            return subprocess.CompletedProcess([], 0, stdout=response, stderr=b"")
+
+        dependencies = self.dependencies()
+        inputs = registry_sources.RegistryInputs()
+        environment = self.env | {
+            "RUSTC": "selected compiler",
+            "CARGO_ENCODED_RUSTFLAGS": "product flags",
+            "CARGO_REGISTRIES_CRATES_IO_TOKEN": "fixture credential",
+        }
+        with patch.object(
+            registry_notices.cargo_tools, "run", side_effect=replace_after_verification
+        ) as cargo:
+            for offline in (False, True):
+                captured = product.capture_notices(
+                    dependencies, {}, env=environment, registry_inputs=inputs, offline=offline
+                )
+                self.assertEqual(
+                    captured,
+                    {f"legal/Scoped/{name}": data for name, data in (generated | retained).items()},
+                )
+
+        online, offline = cargo.call_args_list
+        for call in (online, offline):
+            self.assertEqual(call.args, (self.root, "cargo-registry", ["capture", "legal/Scoped"]))
+            self.assertEqual(
+                json.loads(call.kwargs["input"]),
+                [
+                    {
+                        "name": "public-dep",
+                        "version": "1.2.3",
+                        "source": SOURCE,
+                        "manifest_path": self.registry["manifest_path"],
+                    }
+                ],
+            )
+            self.assertTrue(call.kwargs["capture_output"])
+            helper_env = call.kwargs["env"]
+            self.assertEqual(helper_env["RUSTC"], "selected compiler")
+            self.assertEqual(helper_env["RUSTUP_AUTO_INSTALL"], "0")
+            self.assertEqual(helper_env["CARGO_ENCODED_RUSTFLAGS"], "")
+            self.assertNotIn("CARGO_REGISTRIES_CRATES_IO_TOKEN", helper_env)
+        self.assertNotIn("CARGO_NET_OFFLINE", online.kwargs["env"])
+        self.assertEqual(offline.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
+        self.assertFalse((product.notice_root / REGISTRY_NOTICE_INDEX).exists())
+        combined = product.notices(captured)
+        self.assertIn(retained["RegistryUpstream/vendor/LICENSE"], combined)
+        self.assertNotIn(retained["registry-upstream-notices.json"], combined)
+        self.assertNotIn(generated[REGISTRY_NOTICE_INDEX], combined)
+
+    def test_native_registry_capture_rejects_failed_verification(self):
+        dependencies = self.dependencies()
+        result = subprocess.CompletedProcess(
+            [], 1, stdout=b"partial output", stderr=b"Registry notices: missing license\n"
         )
-        self.assertFalse((self.root / "ThirdParty").exists())
-
-    def test_notice_reread_rejects_bytes_changed_after_registry_verification(self):
-        crate = Path(self.registry["manifest_path"]).parent
-        tree_hashes = registry_sources._tree_hashes
-
-        def replace_notice(root):
-            digests = tree_hashes(root)
-            if root == crate:
-                (crate / "LICENSE-MIT").write_bytes(b"Unverified notice")
-            return digests
-
-        dependencies = self.dependencies(archive_index=registry_sources.RegistryArchiveIndex())
-        dependencies.provenance()
         with (
-            patch.object(registry_sources, "_tree_hashes", side_effect=replace_notice),
-            self.assertRaisesRegex(RuntimeError, "verified locked archive"),
+            patch.object(registry_notices.cargo_tools, "run", return_value=result),
+            self.assertRaisesRegex(RuntimeError, "Registry notices: missing license"),
         ):
-            dependencies.registry_notices()
-        self.assertFalse((self.root / "ThirdParty").exists())
+            registry_notices.capture(dependencies, "ThirdParty", env={}, registry_inputs=None)
 
     def test_command_failures_report_only_the_operation_and_safe_classification(self):
         private_argv = ["cargo", "fixture-private-argument"]

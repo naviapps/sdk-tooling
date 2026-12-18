@@ -492,7 +492,7 @@ class XcframeworkBuilder(FfiProduct):
         )
         registry_inputs = RegistryInputs(archive_index)
         notice_files = self.capture_notices(
-            notice_graph, runtime_files, registry_inputs=registry_inputs
+            notice_graph, runtime_files, env=env, registry_inputs=registry_inputs
         )
         dependencies = graph.configure_remaps(
             env, sysroot=compiler.sysroot, registry_inputs=registry_inputs
@@ -602,7 +602,11 @@ class XcframeworkBuilder(FfiProduct):
                 )
             if (
                 self.capture_notices(
-                    notice_graph, final_runtime_files, registry_inputs=registry_inputs
+                    notice_graph,
+                    final_runtime_files,
+                    env=env,
+                    registry_inputs=registry_inputs,
+                    offline=True,
                 )
                 != notice_files
             ):

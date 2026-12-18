@@ -1,8 +1,15 @@
 use flate2::{Compression, write::GzEncoder};
-use sdk_cargo_registry::{Notice, PackageRequest, Result, verify, verify_retained};
+use sdk_cargo_registry::{
+    Notice, PackageRequest, Result, capture_notices, verify, verify_retained,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
 use tar::{Builder, EntryType, Header};
 use tempfile::TempDir;
 
@@ -538,6 +545,97 @@ fn binds_retained_originals_to_selected_registry_package_and_archive_git_claim()
 }
 
 #[test]
+fn captures_archive_and_retained_notices_in_distribution_format() {
+    let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
+    let name = "archive-license";
+    let license_path = "legal/©-🔑";
+    let archive = Cache::new(
+        name,
+        &[
+            (
+                "Cargo.toml",
+                format!("[package]\nname = '{name}'\nversion = '{VERSION}'\nlicense-file = '{license_path}'\n")
+                    .as_bytes(),
+            ),
+            (license_path, b"Archive license\n"),
+        ],
+    );
+    let root = retained.cache.home();
+    let notice_directory = "legal/External";
+    fs::create_dir(root.join("legal")).unwrap();
+    fs::rename(retained.third_party(), root.join(notice_directory)).unwrap();
+    let mut original_manifest = serde_json::to_vec_pretty(&retained.index).unwrap();
+    original_manifest.extend_from_slice(b"\r\n");
+    fs::write(
+        root.join(notice_directory)
+            .join("registry-upstream-notices.json"),
+        &original_manifest,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        retained.cache.lock() + &archive.lock(),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sdk-cargo-registry"))
+        .current_dir(root)
+        .args(["capture", notice_directory])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let packages: Vec<_> = [&retained.cache, &archive]
+        .iter()
+        .map(|cache| {
+            json!({
+                "name": cache.name,
+                "version": VERSION,
+                "source": SOURCE,
+                "manifest_path": cache.crate_path().join("Cargo.toml"),
+            })
+        })
+        .collect();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&packages).unwrap())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    let directory = format!("{name}-{VERSION}");
+    let checksum = sha256_hex(&fs::read(archive.archive()).unwrap());
+    let notice_checksum = sha256_hex(b"Archive license\n");
+    let index = format!(
+        r#"[
+  {{
+    "checksum": "{checksum}",
+    "directory": "{directory}",
+    "files": {{
+      "legal/\u00a9-\ud83d\udd11": "{notice_checksum}"
+    }},
+    "source": "{SOURCE}"
+  }}
+]
+"#,
+    );
+    let snapshot: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        snapshot,
+        json!({
+            "files": {
+                format!("{directory}/{license_path}"): hex::encode(b"Archive license\n"),
+                "registry-notices.json": hex::encode(index),
+            },
+            "retained": {
+                format!("RegistryUpstream/{RETAINED_PATH}"): hex::encode(b"Original terms\r\n"),
+                "registry-upstream-notices.json": hex::encode(original_manifest),
+            },
+        })
+    );
+}
+
+#[test]
 fn rejects_unowned_paths_changed_originals_and_duplicate_manifest_fields() {
     let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
     let unresolved = retained.notice().with_file_name("unowned");
@@ -612,4 +710,15 @@ fn rejects_links_in_retained_originals_and_their_parent_directory() {
         fs::rename(&other, &path).unwrap();
     }
     retained.verify().unwrap();
+    symlink(retained.cache.home(), retained.cache.home().join("alias")).unwrap();
+    let manifest = retained.cache.crate_path().join("Cargo.toml");
+    assert!(
+        capture_notices(
+            retained.cache.lock().as_bytes(),
+            &[retained.cache.request(&manifest)],
+            retained.cache.home(),
+            "alias/ThirdParty",
+        )
+        .is_err()
+    );
 }
