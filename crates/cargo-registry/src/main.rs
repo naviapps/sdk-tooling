@@ -96,12 +96,12 @@ fn run() -> Result<()> {
     io::stdin().lock().read_to_end(&mut input)?;
     let mut stdout = io::stdout().lock();
     let cwd = env::current_dir()?;
-    let root = cwd.canonicalize()?;
     if matches!(mode, Mode::ResolveGitCheckouts) {
-        serde_json::to_writer(&mut stdout, &resolve_git_checkouts(&root, &input)?)?;
+        serde_json::to_writer(&mut stdout, &resolve_git_checkouts(&cwd, &input)?)?;
         writeln!(stdout)?;
         return Ok(());
     }
+    let root = cwd.canonicalize()?;
     if let Mode::PrepareNative(directory) = mode {
         let preparation = prepare_native_from_workspace(&input, &root, &cwd, directory)?;
         serde_json::to_writer(&mut stdout, &preparation)?;

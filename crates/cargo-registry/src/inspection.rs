@@ -14,7 +14,11 @@ pub(super) fn capture(
     operation: &str,
     input: Option<Vec<u8>>,
 ) -> Result<Vec<u8>> {
-    capture_with_timeout(command, operation, input, TIMEOUT)
+    capture_with_timeout(command, operation, input, TIMEOUT, None)
+}
+
+pub(super) fn capture_limited(command: Command, operation: &str, limit: u64) -> Result<Vec<u8>> {
+    capture_with_timeout(command, operation, None, TIMEOUT, Some(limit))
 }
 
 fn capture_with_timeout(
@@ -22,6 +26,7 @@ fn capture_with_timeout(
     operation: &str,
     input: Option<Vec<u8>>,
     timeout: Duration,
+    limit: Option<u64>,
 ) -> Result<Vec<u8>> {
     let failed =
         |reason| format!("Offline Cargo dependency inspection failed ({operation}): {reason}");
@@ -48,7 +53,15 @@ fn capture_with_timeout(
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let output = stdout.read_to_end(&mut bytes).and_then(|_| {
+        let read = match limit {
+            Some(limit) => stdout.by_ref().take(limit + 1).read_to_end(&mut bytes),
+            None => stdout.read_to_end(&mut bytes),
+        };
+        drop(stdout);
+        let output = read.and_then(|_| {
+            if limit.is_some_and(|limit| bytes.len() as u64 > limit) {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
             if let Some(writer) = writer {
                 writer
                     .join()
@@ -90,7 +103,12 @@ fn capture_with_timeout(
                     mpsc::RecvTimeoutError::Disconnected => communication,
                 })
             })?
-            .map_err(|_| failed(communication))?
+            .map_err(|error| {
+                failed(match error.kind() {
+                    io::ErrorKind::FileTooLarge => "output limit exceeded",
+                    _ => communication,
+                })
+            })?
     } else {
         Vec::new()
     };
@@ -113,12 +131,30 @@ mod tests {
         command
             .args(["-c", "sleep 1 >/dev/null & exit 9"])
             .stderr(Stdio::piped());
-        let error =
-            capture_with_timeout(command, "Cargo metadata", None, Duration::from_millis(150))
-                .unwrap_err();
+        let error = capture_with_timeout(
+            command,
+            "Cargo metadata",
+            None,
+            Duration::from_millis(150),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
             "Offline Cargo dependency inspection failed (Cargo metadata): timed out"
+        );
+    }
+
+    #[test]
+    fn rejects_metadata_larger_than_the_output_limit() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf '%s' 12345"])
+            .stderr(Stdio::piped());
+        let error = capture_limited(command, "Cargo metadata", 4).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Offline Cargo dependency inspection failed (Cargo metadata): output limit exceeded"
         );
     }
 }

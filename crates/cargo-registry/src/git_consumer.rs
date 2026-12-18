@@ -1,7 +1,9 @@
 use crate::{
     Lock, Result,
     git_build::{check_blob, inventory, tree_name, tree_records},
-    git_checkout, graph, is_link, read_workspace_lock,
+    git_checkout,
+    graph::{self, CargoMetadata},
+    is_link, read_workspace_lock,
     workspace::input_file,
 };
 use serde::Deserialize;
@@ -14,7 +16,9 @@ use std::{
 
 #[derive(Deserialize)]
 struct CheckoutRequest {
-    metadata: String,
+    metadata: Option<String>,
+    cargo_metadata: Option<CargoMetadata>,
+    target: Option<String>,
     dependencies: BTreeMap<String, Pin>,
 }
 
@@ -40,25 +44,26 @@ struct Package {
 
 /// Locate the locked Git sources already available for an installed consumer.
 /// A checkout may be dirty because delivery reads only the verified Git objects.
-pub fn resolve_git_checkouts(root: &Path, input: &[u8]) -> Result<BTreeMap<String, PathBuf>> {
+pub fn resolve_git_checkouts(cwd: &Path, input: &[u8]) -> Result<BTreeMap<String, PathBuf>> {
     let request: CheckoutRequest =
         serde_json::from_slice(input).map_err(|_| "Invalid Cargo Git checkout request")?;
-    resolve_pinned_checkouts(
-        root,
-        &request.metadata,
-        &request.dependencies,
-        Path::new("git"),
-    )
+    let root = cwd.canonicalize()?;
+    let metadata = match (request.metadata, request.cargo_metadata, request.target) {
+        (Some(document), None, None) => document.into_bytes(),
+        (None, Some(cargo), Some(target)) => cargo.output(cwd, &target)?,
+        _ => return Err("Select exactly one source of Cargo Git metadata".into()),
+    };
+    resolve_pinned_checkouts(&root, &metadata, &request.dependencies, Path::new("git"))
 }
 
 pub(super) fn resolve_pinned_checkouts(
     root: &Path,
-    metadata: &str,
+    metadata: &[u8],
     pins: &BTreeMap<String, Pin>,
     git: &Path,
 ) -> Result<BTreeMap<String, PathBuf>> {
     let metadata: Metadata =
-        serde_json::from_str(metadata).map_err(|_| "Invalid Cargo metadata")?;
+        serde_json::from_slice(metadata).map_err(|_| "Invalid Cargo metadata")?;
     graph::require_workspace(root, &metadata.workspace_root)?;
     let lock = Lock::parse(&read_workspace_lock(root)?)?;
     let index = lock.index();

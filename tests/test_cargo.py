@@ -12,13 +12,12 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sdk_tooling import cargo as cargo_module
-from sdk_tooling import registry_notices
+from sdk_tooling import registry_notices, registry_sources
 from sdk_tooling.cargo import (
     REGISTRY_NOTICE_INDEX,
     CargoDependencies,
@@ -244,6 +243,12 @@ class CargoTests(unittest.TestCase):
                 target for selection in request["selections"] for target in selection["targets"]
             )
             request["metadata"] = {target: self.metadata(target).decode() for target in targets}
+            input = json.dumps(request).encode()
+        elif arguments[0] == "resolve-git-checkouts":
+            request = json.loads(input)
+            self.assertNotIn("metadata", request)
+            self.assertTrue(Path(request.pop("cargo_metadata")["cargo"]).is_absolute())
+            request["metadata"] = self.metadata(request.pop("target")).decode()
             input = json.dumps(request).encode()
         self.registry_result = subprocess.run(
             [self.registry_helper, *arguments], cwd=root, env=env, input=input, capture_output=True
@@ -799,22 +804,21 @@ class CargoTests(unittest.TestCase):
         checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
         source = package["source"]
         self.write_lock()
-        with patch.object(subprocess, "check_output", side_effect=self.command):
-            for invalid in (None, source.replace("?rev=", "?branch=")):
-                with (
-                    self.subTest(source=invalid),
-                    self.assertRaisesRegex(ValueError, "metadata must select one immutable"),
-                ):
-                    package["source"] = invalid
-                    cargo_module.locked_git_checkouts(
-                        self.root, checkout, target=TARGETS[0], environment=self.env
-                    )
-            package["source"] = source
-            package["version"] = "9.0.0"
-            with self.assertRaisesRegex(RuntimeError, "no exact Cargo.lock identity"):
+        for invalid in (None, source.replace("?rev=", "?branch=")):
+            with (
+                self.subTest(source=invalid),
+                self.assertRaisesRegex(ValueError, "metadata must select one immutable"),
+            ):
+                package["source"] = invalid
                 cargo_module.locked_git_checkouts(
                     self.root, checkout, target=TARGETS[0], environment=self.env
                 )
+        package["source"] = source
+        package["version"] = "9.0.0"
+        with self.assertRaisesRegex(RuntimeError, "no exact Cargo.lock identity"):
+            cargo_module.locked_git_checkouts(
+                self.root, checkout, target=TARGETS[0], environment=self.env
+            )
 
     def test_locked_git_checkout_rejects_head_at_another_commit(self):
         self.add_git()
@@ -858,13 +862,15 @@ class CargoTests(unittest.TestCase):
         checkout = {"private-dep": {"git": url, "rev": self.git_sha}}
         self.write_lock()
 
-        def report_unrelated_workspace(arguments, **options):
-            metadata = json.loads(self.command(arguments, **options))
+        fixture_metadata = self.metadata
+
+        def report_unrelated_workspace(target):
+            metadata = json.loads(fixture_metadata(target))
             metadata["workspace_root"] = str(self.base)
             return json.dumps(metadata).encode()
 
         with (
-            patch.object(subprocess, "check_output", side_effect=report_unrelated_workspace),
+            patch.object(self, "metadata", side_effect=report_unrelated_workspace),
             self.assertRaisesRegex(RuntimeError, "different workspace root"),
         ):
             cargo_module.locked_git_checkouts(
@@ -1267,41 +1273,17 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Registry notices: missing license"):
             self.prepare(notices=(["sample-ffi"], TARGETS, "ThirdParty"))
 
-    def test_command_failures_report_only_the_operation_and_safe_classification(self):
-        private_argv = ["cargo", "fixture-private-argument"]
-        private_streams = {"output": b"fixture-private-stdout", "stderr": b"fixture-private-stderr"}
-        for failure, classification in (
-            (subprocess.TimeoutExpired(private_argv, 120, **private_streams), "timed out"),
-            (
-                subprocess.CalledProcessError(128, private_argv, **private_streams),
-                "exited with status 128",
-            ),
-            (
-                FileNotFoundError(2, "fixture-private-launch-error", "fixture-private-path"),
-                "could not start or communicate with the subprocess",
-            ),
-            (subprocess.SubprocessError("fixture-private-process-error"), "subprocess failed"),
+    def test_missing_cargo_reports_only_the_operation_and_safe_classification(self):
+        with (
+            patch.object(registry_sources.shutil, "which", return_value=None),
+            self.assertRaises(RuntimeError) as error,
         ):
-            stdout, stderr = io.StringIO(), io.StringIO()
-            with (
-                self.subTest(classification=classification),
-                patch.object(subprocess, "check_output", side_effect=failure) as command,
-                redirect_stdout(stdout),
-                redirect_stderr(stderr),
-                self.assertRaises(RuntimeError) as error,
-            ):
-                cargo_module.locked_git_metadata(self.root, TARGETS[0], self.env)
-            self.assertEqual(
-                str(error.exception),
-                "Offline Cargo dependency inspection failed (Cargo metadata): " + classification,
-            )
-            self.assertIsNone(error.exception.__cause__)
-            self.assertIsNone(error.exception.__context__)
-            self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
-            command.assert_called_once()
-            self.assertEqual(command.call_args.kwargs["cwd"], self.root)
-            self.assertEqual(command.call_args.kwargs["timeout"], 120)
-            self.assertEqual(command.call_args.kwargs["stderr"], subprocess.PIPE)
+            registry_sources.cargo_metadata_request(self.root, {}, self.env)
+        self.assertEqual(
+            str(error.exception),
+            "Offline Cargo dependency inspection failed (Cargo metadata): "
+            "could not start or communicate with the subprocess",
+        )
 
     def test_git_provenance_ignores_inherited_repository_overrides(self):
         self.add_git()

@@ -382,16 +382,48 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         commit = fixture_git(self.root, "rev-parse", "HEAD")
         (self.root / "local-only").touch()
         evidence = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        cargo_source = evidence / "metadata.rs"
+        cargo = evidence / "fixture-cargo.exe"
+        metadata_file = evidence / "metadata.json"
+        metadata_cwd = evidence / "metadata.cwd"
+        cargo_source.write_text(
+            """
+use std::{env, fs, io::{self, Write}};
+
+fn main() {
+    assert_eq!(env::args().skip(1).collect::<Vec<_>>(), [
+        "metadata", "--locked", "--offline", "--format-version", "1",
+        "--filter-platform", "x86_64-pc-windows-msvc",
+    ]);
+    assert_eq!(env::var("PATH").unwrap(), "selected MSVC environment");
+    assert_eq!(env::var("RUSTUP_AUTO_INSTALL").unwrap(), "0");
+    assert_eq!(env::var("CARGO_NET_OFFLINE").unwrap(), "true");
+    assert_eq!(env::var("GIT_CONFIG_GLOBAL").unwrap(), if cfg!(windows) { "nul" } else { "/dev/null" });
+    assert!(env::var_os("GIT_DIR").is_none());
+    assert!(env::var_os("GH_TOKEN").is_none());
+    let metadata = std::path::PathBuf::from(env::var_os("METADATA_FILE").unwrap());
+    fs::write(metadata.with_extension("cwd"), env::current_dir().unwrap().to_str().unwrap()).unwrap();
+    let bytes = fs::read(metadata).unwrap();
+    if bytes == b"cargo failure" {
+        eprintln!("fixture-private-stderr");
+        std::process::exit(17);
+    }
+    io::stdout().write_all(&bytes).unwrap();
+}
+""",
+            encoding="utf-8",
+        )
+        subprocess.run(["rustc", cargo_source, "-o", cargo], check=True)
         environment = {
             "GITHUB_SHA": commit,
             "GIT_CONFIG_GLOBAL": str(evidence / "gitconfig"),
             "GIT_DIR": str(evidence / "unrelated"),
             "GH_TOKEN": "test-token",
+            "METADATA_FILE": str(metadata_file),
             "VM_RUNNER_ARTIFACTS_DIR": str(evidence),
         }
         git = Path(shutil.which("git")).resolve(strict=True)
         real_run = subprocess.run
-        real_check_output = subprocess.check_output
         fixture_bytes = {name: X64_PE + name.encode() for name in (CONTROLLER, CHILD)}
 
         failures = {
@@ -401,10 +433,40 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
             "lock mismatch": "no exact Cargo.lock identity",
             "wrong checkout": "Cargo checkout for sdk differs",
         }
-        for failure in (None, *failures, "changed source"):
+        for failure in (None, *failures, "cargo failure", "changed source"):
             with self.subTest(failure=failure):
                 actions = []
                 tree = None
+                metadata_cwd.unlink(missing_ok=True)
+
+                def write_metadata(cwd):
+                    if failure in ("invalid metadata", "cargo failure"):
+                        metadata_file.write_text(failure, encoding="utf-8")
+                        return
+                    sources = unrelated if failure == "wrong checkout" else checkout
+                    metadata_file.write_text(
+                        json.dumps(
+                            {
+                                "workspace_root": str(
+                                    evidence if failure == "wrong workspace" else cwd
+                                ),
+                                "packages": [
+                                    {
+                                        "name": name,
+                                        "version": "2.0.0"
+                                        if failure == "lock mismatch"
+                                        else "1.0.0",
+                                        "source": source_id.replace("?rev=", "?branch=")
+                                        if failure == "pin mismatch"
+                                        else source_id,
+                                        "manifest_path": str(sources / name / "Cargo.toml"),
+                                    }
+                                    for name in dependencies
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
 
                 def run(command, *, cwd, env, check, **options):
                     nonlocal tree
@@ -417,6 +479,13 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                         self.assertNotEqual(cwd, self.root)
                         self.assertFalse((cwd / "local-only").exists())
                         self.assertEqual(env["GIT_CONFIG_GLOBAL"], environment["GIT_CONFIG_GLOBAL"])
+                        if command[1] == "fetch":
+                            self.assertFalse(metadata_cwd.exists())
+                            write_metadata(cwd)
+                        else:
+                            self.assertEqual(
+                                Path(metadata_cwd.read_text(encoding="utf-8")).resolve(), cwd
+                            )
                         actions.append(command[1])
                     if command[:2] == ("cargo", "build"):
                         build = (
@@ -440,68 +509,30 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                         report.mkdir()
                         (report / "result.json").write_bytes(REPORT)
 
-                def metadata(command, *, cwd, env, **options):
-                    if command[0] == "git":
-                        return real_check_output(command, cwd=cwd, env=env, **options)
-                    actions.append("metadata")
-                    self.assertEqual(cwd, tree)
-                    self.assertEqual(
-                        command,
-                        [
-                            "cargo",
-                            "metadata",
-                            "--locked",
-                            "--offline",
-                            "--format-version",
-                            "1",
-                            "--filter-platform",
-                            TARGET,
-                        ],
-                    )
-                    self.assertEqual(env["PATH"], "selected MSVC environment")
-                    self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
-                    self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
-                    self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
-                    self.assertNotIn("GIT_DIR", env)
-                    self.assertNotIn("GH_TOKEN", env)
-                    self.assertEqual(options, {"stderr": subprocess.PIPE, "timeout": 120})
-                    if failure == "invalid metadata":
-                        return b"not JSON"
-                    sources = unrelated if failure == "wrong checkout" else checkout
-                    return json.dumps(
-                        {
-                            "workspace_root": str(
-                                evidence if failure == "wrong workspace" else cwd
-                            ),
-                            "packages": [
-                                {
-                                    "name": name,
-                                    "version": "2.0.0" if failure == "lock mismatch" else "1.0.0",
-                                    "source": source_id.replace("?rev=", "?branch=")
-                                    if failure == "pin mismatch"
-                                    else source_id,
-                                    "manifest_path": str(sources / name / "Cargo.toml"),
-                                }
-                                for name in dependencies
-                            ],
-                        }
-                    ).encode()
-
                 previous_receipts = set(evidence.rglob("fixture-windows.json"))
                 with (
                     patch.object(driver.subprocess, "run", side_effect=run),
                     patch.object(driver.platform, "platform", return_value="Windows-fixture"),
-                    patch.object(driver.subprocess, "check_output", side_effect=metadata),
+                    patch(
+                        "sdk_tooling.registry_sources.shutil.which", return_value=str(cargo)
+                    ) as find_cargo,
                     patch.object(driver, "first_developer_file", return_value=git) as find_git,
                     patch.object(driver.subprocess, "Popen", wraps=subprocess.Popen) as spawn,
                     patch.dict(
                         os.environ, {"GIT_DIR": "/elsewhere", "Git_Work_Tree": "/elsewhere"}
                     ),
                 ):
-                    expected = ["fetch", "metadata"]
+                    expected = ["fetch"]
                     if failure in failures:
                         with self.assertRaisesRegex(ValueError, failures[failure]):
                             driver.accept_manifest(self.root, environment, desktop=True)
+                    elif failure == "cargo failure":
+                        with self.assertRaises(RuntimeError) as error:
+                            driver.accept_manifest(self.root, environment, desktop=True)
+                        self.assertEqual(
+                            str(error.exception),
+                            "Offline Cargo dependency inspection failed (Cargo metadata): exited with status 17",
+                        )
                     else:
                         expected.extend(("clippy", "test", "build"))
                         if failure:
@@ -525,6 +556,10 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                             )
                             expected.append("desktop")
                 find_git.assert_called_once_with("selected MSVC environment", "git.exe")
+                find_cargo.assert_called_once_with(
+                    "cargo", path=str(tree / "selected MSVC environment")
+                )
+                self.assertEqual(Path(metadata_cwd.read_text(encoding="utf-8")).resolve(), tree)
                 self.assertEqual(
                     [
                         args[0][1]

@@ -19,7 +19,7 @@ from . import registry_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .registry_sources import (
-    locked_metadata_output,
+    cargo_metadata_request,
     run_git_inspection,
 )
 
@@ -115,10 +115,9 @@ def workspace_git_pins(root, names):
     return pins
 
 
-def locked_git_metadata(root, target, environment):
-    """Read locked metadata without inheriting credentials or Git checkout overrides."""
-    env = dict(_offline_environment(repository_environment(environment)), RUSTUP_AUTO_INSTALL="0")
-    return locked_metadata_output(root, target, env).decode("utf-8")
+def git_metadata_environment(environment):
+    """Select the offline environment for inspecting already fetched Git sources."""
+    return dict(_offline_environment(repository_environment(environment)), RUSTUP_AUTO_INSTALL="0")
 
 
 def locked_git_checkouts(
@@ -132,15 +131,17 @@ def locked_git_checkouts(
         name: {"git": source_url(pin["git"]), "rev": pin["rev"]}
         for name, pin in dependencies.items()
     }
-    metadata = locked_git_metadata(root, target, environment)
-    request = json.dumps({"metadata": metadata, "dependencies": pins}).encode()
+    metadata_env = git_metadata_environment(environment)
+    env = _notice_environment(metadata_env, offline=True)
+    metadata = cargo_metadata_request(root, None, metadata_env)
+    request = json.dumps({"cargo_metadata": metadata, "target": target, "dependencies": pins})
     result = run_git_inspection(
         root,
         ["resolve-git-checkouts"],
-        env=_notice_environment(repository_environment(environment), offline=True),
+        env=env,
         target=target if os.name == "nt" and target.endswith("-pc-windows-msvc") else "host-tuple",
         target_dir=target_dir,
-        input_bytes=request,
+        input_bytes=request.encode(),
     )
     return {url: Path(path) for url, path in json.loads(result).items()}
 

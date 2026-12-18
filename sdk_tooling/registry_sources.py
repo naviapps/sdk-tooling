@@ -1,44 +1,32 @@
-"""Read locked Cargo metadata and run the Rust Git source inspector."""
+"""Configure locked Cargo metadata and run the Rust Git source inspector."""
 
-import subprocess
+import os
+import shutil
 from contextlib import nullcontext
+from pathlib import Path
 
 from . import cargo_tools
 from .workspaces import temporary_workspace
 
+CARGO_METADATA_FAILURE = "Offline Cargo dependency inspection failed (Cargo metadata): "
 
-def offline_command(arguments, root, env, *, operation):
-    try:
-        return subprocess.check_output(
-            arguments, cwd=root, env=env, stderr=subprocess.PIPE, timeout=120
+
+def cargo_metadata_request(root, env, metadata_env):
+    """Select Cargo and its build environment for one Rust inspection request."""
+    search_path = os.pathsep.join(str(root / path) for path in os.get_exec_path(metadata_env))
+    cargo = shutil.which("cargo", path=search_path)
+    if cargo is None:
+        raise RuntimeError(
+            CARGO_METADATA_FAILURE + "could not start or communicate with the subprocess"
         )
-    except subprocess.TimeoutExpired:
-        failure = "timed out"
-    except subprocess.CalledProcessError as error:
-        failure = f"exited with status {error.returncode}"
-    except OSError:
-        failure = "could not start or communicate with the subprocess"
-    except subprocess.SubprocessError:
-        failure = "subprocess failed"
-    # Only the fixed operation label is safe to retain from this inspection.
-    raise RuntimeError(
-        f"Offline Cargo dependency inspection failed ({operation}): {failure}"
-    ) from None
-
-
-def locked_metadata_output(root, target, env):
-    """Run Cargo's locked offline metadata command for an explicit target."""
-    command = [
-        "cargo",
-        "metadata",
-        "--locked",
-        "--offline",
-        "--format-version",
-        "1",
-        "--filter-platform",
-        target,
-    ]
-    return offline_command(command, root, env, operation="Cargo metadata")
+    executable = {"cargo": str(Path(cargo).absolute())}
+    if env is None:
+        # Cargo run may already have adjusted the inspector's search paths.
+        return executable | {"clear_env": True, "set": metadata_env, "remove": []}
+    return executable | {
+        "set": {key: value for key, value in metadata_env.items() if env.get(key) != value},
+        "remove": sorted(env.keys() - metadata_env.keys()),
+    }
 
 
 def run_git_inspection(root, arguments, *, env, target, target_dir, input_bytes=b""):
@@ -65,7 +53,7 @@ def run_git_inspection(root, arguments, *, env, target, target_dir, input_bytes=
         prefix = "Registry notices: "
         if lines and lines[-1].startswith(prefix):
             message = lines[-1].removeprefix(prefix)
-            if message in (
+            if message.startswith(CARGO_METADATA_FAILURE) or message in (
                 "Selected dependency has no exact Cargo.lock identity",
                 "Cargo resolved a different workspace root",
             ):

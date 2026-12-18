@@ -3,6 +3,7 @@
 use crate::{
     Result, check_relative_path, git_checkout,
     git_consumer::{Pin, resolve_pinned_checkouts},
+    graph::CargoMetadata,
     is_link,
     remote::require_canonical_git_url,
     sha256_hex,
@@ -37,7 +38,7 @@ enum Request {
         root: PathBuf,
     },
     VerifyGitSources {
-        metadata: String,
+        cargo_metadata: CargoMetadata,
         git: PathBuf,
     },
     CaptureFixtures {},
@@ -221,7 +222,10 @@ impl Acceptance {
                 Ok(response)
             }
             Request::CaptureSource { root } => self.capture_source(root),
-            Request::VerifyGitSources { metadata, git } => self.verify_git_sources(&metadata, &git),
+            Request::VerifyGitSources {
+                cargo_metadata,
+                git,
+            } => self.verify_git_sources(&cargo_metadata, &git),
             Request::CaptureFixtures {} => self.capture_fixtures(),
             Request::NextFixture { output } => self.next_fixture(output.as_deref()),
             Request::Finish {} => self.finish(),
@@ -255,7 +259,7 @@ impl Acceptance {
         Ok(json!({ "needs_metadata": needs_metadata }))
     }
 
-    fn verify_git_sources(&mut self, metadata: &str, git: &Path) -> Result<Value> {
+    fn verify_git_sources(&mut self, cargo: &CargoMetadata, git: &Path) -> Result<Value> {
         let source = self
             .source
             .as_mut()
@@ -267,7 +271,7 @@ impl Acceptance {
         }
         resolve_pinned_checkouts(
             &source.root.canonicalize()?,
-            metadata,
+            &cargo.output(&source.root, TARGET)?,
             &source.pending_git_pins,
             git,
         )?;

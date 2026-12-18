@@ -12,11 +12,12 @@ from tempfile import mkdtemp
 
 from . import artifacts, cargo_tools, sdk_checks, vm_environment, windows
 from .adapters import support_inputs
-from .cargo import _notice_environment, locked_git_metadata
+from .cargo import _notice_environment, git_metadata_environment
 from .cargo_build import rustflags
 from .distribution import ordinary_file
 from .git_context import detached_checkout, verify_checkout_revision
 from .manifest import MANIFEST
+from .registry_sources import CARGO_METADATA_FAILURE, cargo_metadata_request
 from .windows_acceptance import RID, TARGET, acceptance_source, x64_environment
 from .windows_msvc import first_developer_file
 from .workspaces import temporary_workspace
@@ -189,8 +190,15 @@ class _NativeAcceptance:
             raise RuntimeError("Windows Rust source or artifact inspection failed")
         response = json.loads(line)
         if "error" in response:
-            raise ValueError(response["error"])
+            error = response["error"]
+            if error.startswith(CARGO_METADATA_FAILURE):
+                raise RuntimeError(error)
+            raise ValueError(error)
         return response["result"]
+
+    def verify_git_sources(self, root, environment, git):
+        metadata = cargo_metadata_request(root, self._env, git_metadata_environment(environment))
+        return self.request("verify-git-sources", cargo_metadata=metadata, git=git)
 
 
 def _run_scheduled(acceptance, command):
@@ -264,8 +272,7 @@ def _accept_plan(root, environment, workspace, native, plan):
         git = first_developer_file(acceptance.env["PATH"], "git.exe")
         if git is None:
             raise ValueError("The selected MSVC developer environment must provide Git")
-        metadata = locked_git_metadata(source, TARGET, acceptance.env)
-        fields["gitSources"] = native.request("verify-git-sources", metadata=metadata, git=git)
+        fields["gitSources"] = native.verify_git_sources(source, acceptance.env, git)
     acceptance.check(*plan["check"], cwd=source)
     consumer_files = None
     consumer_directory = workspace / "rust-consumer"

@@ -2,12 +2,12 @@
 
 import json
 import os
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import cargo_tools
+from .registry_sources import cargo_metadata_request
 
 PackageKey = tuple[str, str, str, str]
 
@@ -52,21 +52,10 @@ def _verify(args, *, root):
 
 
 def run_graph(root, arguments, request, *, env, metadata_env, capture_output=False):
-    search_path = os.pathsep.join(str(root / path) for path in os.get_exec_path(metadata_env))
-    cargo = shutil.which("cargo", path=search_path)
-    if cargo is None:
-        raise RuntimeError(
-            "Offline Cargo dependency inspection failed (Cargo metadata): "
-            "could not start or communicate with the subprocess"
-        )
-    executable = cargo_tools.build_executable(root, "cargo-registry", "sdk-cargo-registry", env=env)
     # Cargo resolves the SDK's graph in its own build environment. The helper can
     # use different Rust flags and linking tools, such as native MSVC on ARM64.
-    metadata = {
-        "cargo": str(Path(cargo).absolute()),
-        "set": {key: value for key, value in metadata_env.items() if env.get(key) != value},
-        "remove": sorted(env.keys() - metadata_env.keys()),
-    }
+    metadata = cargo_metadata_request(root, env, metadata_env)
+    executable = cargo_tools.build_executable(root, "cargo-registry", "sdk-cargo-registry", env=env)
     return subprocess.run(
         [executable, *arguments],
         cwd=root,

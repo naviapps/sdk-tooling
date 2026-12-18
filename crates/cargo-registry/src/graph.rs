@@ -1,4 +1,4 @@
-use crate::{Lock, Result, inspection::capture};
+use crate::{Lock, Result, inspection::capture_limited};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -98,40 +98,50 @@ pub(super) struct Request {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CargoMetadata {
+pub(super) struct CargoMetadata {
     cargo: PathBuf,
+    #[serde(default)]
+    clear_env: bool,
     set: BTreeMap<String, String>,
     remove: Vec<String>,
 }
 
 impl CargoMetadata {
+    pub(super) fn output(&self, cwd: &Path, target: &str) -> Result<Vec<u8>> {
+        const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+        if !self.cargo.is_absolute() {
+            return Err("Cargo metadata requires an absolute executable path".into());
+        }
+        let mut command = Command::new(&self.cargo);
+        command.current_dir(cwd).stderr(Stdio::piped());
+        if self.clear_env {
+            command.env_clear();
+        }
+        for name in &self.remove {
+            command.env_remove(name);
+        }
+        command.envs(&self.set).args([
+            "metadata",
+            "--locked",
+            "--offline",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            target,
+        ]);
+        capture_limited(command, "Cargo metadata", MAX_METADATA_BYTES)
+    }
+
     fn read(
         self,
         root: &Path,
         cwd: &Path,
         selections: &[Selection],
     ) -> Result<BTreeMap<String, Metadata>> {
-        if !self.cargo.is_absolute() {
-            return Err("Cargo metadata requires an absolute executable path".into());
-        }
         let mut metadata = BTreeMap::new();
         for target in selections.iter().flat_map(|selection| &selection.targets) {
             if let Entry::Vacant(entry) = metadata.entry(target.clone()) {
-                let mut command = Command::new(&self.cargo);
-                command.current_dir(cwd).stderr(Stdio::piped());
-                for name in &self.remove {
-                    command.env_remove(name);
-                }
-                command.envs(&self.set).args([
-                    "metadata",
-                    "--locked",
-                    "--offline",
-                    "--format-version",
-                    "1",
-                    "--filter-platform",
-                    target,
-                ]);
-                let output = capture(command, "Cargo metadata", None)?;
+                let output = self.output(cwd, target)?;
                 entry.insert(parse_metadata(root, &output)?);
             }
         }

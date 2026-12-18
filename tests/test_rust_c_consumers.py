@@ -172,29 +172,6 @@ class InstalledConsumersTests(unittest.TestCase):
         original = rust_git._run_rust
         producer_metadata = []
 
-        def inspect_producer(arguments, cwd, env, *, operation):
-            self.assertEqual(arguments[0], "cargo")
-            self.assertEqual(operation, "Cargo metadata")
-            self.assertEqual(cwd, root)
-            self.assertEqual(env["CARGO_HOME"], str(producer_cache))
-            self.assertNotIn("GH_TOKEN", env)
-            self.assertIn("--locked", arguments)
-            self.assertIn("--offline", arguments)
-            producer_metadata.append(arguments)
-            return json.dumps(
-                {
-                    "workspace_root": str(root),
-                    "packages": [
-                        {
-                            "name": "dependency",
-                            "version": "0.1.0",
-                            "source": extra,
-                            "manifest_path": str(manifest),
-                        }
-                    ],
-                }
-            ).encode()
-
         def inspect_git(cwd, crate, arguments, *, env, input, target, target_dir, capture_output):
             self.assertEqual((cwd, crate, target), (root, "cargo-registry", "host-tuple"))
             self.assertFalse(target_dir.is_relative_to(root))
@@ -209,7 +186,18 @@ class InstalledConsumersTests(unittest.TestCase):
             if arguments == ["resolve-git-checkouts"]:
                 request = json.loads(input)
                 self.assertEqual(request["dependencies"], {"dependency": pin})
-                self.assertEqual(json.loads(request["metadata"])["workspace_root"], str(root))
+                self.assertNotIn("metadata", request)
+                self.assertEqual(request["target"], "host-tuple")
+                settings = request["cargo_metadata"]
+                self.assertTrue(Path(settings["cargo"]).is_absolute())
+                self.assertTrue(settings["clear_env"])
+                self.assertEqual(settings["remove"], [])
+                metadata_env = settings["set"]
+                self.assertEqual(metadata_env["CARGO_HOME"], str(producer_cache))
+                self.assertEqual(metadata_env["CARGO_NET_OFFLINE"], "true")
+                self.assertEqual(metadata_env["RUSTUP_AUTO_INSTALL"], "0")
+                self.assertNotIn("GH_TOKEN", metadata_env)
+                producer_metadata.append(settings)
                 return subprocess.CompletedProcess(
                     [], 0, json.dumps({DEPENDENCY_URL: str(source)}).encode()
                 )
@@ -288,7 +276,6 @@ class InstalledConsumersTests(unittest.TestCase):
                     side_effect=lambda *args, **kw: original(*args, runner=cargo, **kw),
                 ),
                 patch.object(shutil, "which", return_value="prepared-cargo"),
-                patch.object(registry_sources, "offline_command", side_effect=inspect_producer),
                 patch.object(
                     registry_sources.cargo_tools, "run", side_effect=inspect_git
                 ) as helper,
