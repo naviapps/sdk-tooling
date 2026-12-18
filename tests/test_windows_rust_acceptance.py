@@ -773,6 +773,30 @@ fn main() {
             )
         self.assertNotIn("crates/fixture/target/debug/cache.bin", evidence["rustInputs"])
 
+    def test_consumer_sidecar_changes_during_desktop_probes_prevent_publication(self):
+        self.declare_probe_workspace()
+        lock = None
+
+        def run_consumer(*, root, argv, _msvc_environment):
+            nonlocal lock
+            report = Path(argv[argv.index("--evidence") + 1])
+            report.parent.mkdir()
+            report.write_text('{"state":"passed"}', encoding="utf-8")
+            lock = report.with_suffix(".Cargo.lock")
+            lock.write_bytes(b"accepted lock")
+
+        def change_lock(_):
+            lock.write_bytes(b"changed lock")
+
+        commands, _ = self.simulate_probes(after_probe=change_lock)
+        with (
+            patch.object(driver.sdk_checks, "_check_rust_consumer", side_effect=run_consumer),
+            self.assertRaisesRegex(ValueError, "consumer evidence changed during acceptance"),
+        ):
+            driver.accept_manifest(self.root, self.environment, desktop=True)
+        self.assertEqual(len(commands), 6)
+        self.assertEqual(list((self.root / ".native-build").rglob("*.json")), [])
+
     def test_workspace_only_requires_a_declared_consumer_and_vm_source(self):
         self.declare_probe_workspace(rust_consumer=False)
         with self.assertRaisesRegex(ValueError, "[Ww]orkspace-only"):

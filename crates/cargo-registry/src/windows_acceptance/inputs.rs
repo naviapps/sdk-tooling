@@ -1,15 +1,72 @@
 use super::relative_path;
-use crate::{Result, hash_file, is_link, sha256_hex, workspace};
+use crate::{Result, hash_file, is_link, native_output_inventory, sha256_hex, workspace};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Cursor, Write},
+    io::{self, Cursor, Seek, Write},
     path::{Path, PathBuf},
 };
 
 const X64_MACHINE: u16 = 0x8664;
 const FIXTURES_CHANGED: &str = "Windows Rust fixture executables changed during acceptance";
+const CONSUMER_DIRECTORY: &str = "rust-consumer";
+const CONSUMER_REPORT: &str = "rust-consumer.json";
+const CONSUMER_CHANGED: &str = "Windows Rust consumer evidence changed during acceptance";
+
+pub(super) fn consumer_report(workspace: &Path) -> PathBuf {
+    workspace.join(CONSUMER_DIRECTORY).join(CONSUMER_REPORT)
+}
+
+pub(super) struct ConsumerEvidence {
+    directory: PathBuf,
+    hashes: BTreeMap<String, String>,
+}
+
+impl ConsumerEvidence {
+    pub(super) fn capture(workspace: &Path) -> Result<Self> {
+        let directory = workspace.join(CONSUMER_DIRECTORY);
+        let hashes = consumer_hashes(&ordinary_directory(&directory)?)?;
+        if !hashes.contains_key(CONSUMER_REPORT) {
+            return Err("Expected a Windows Rust consumer report".into());
+        }
+        Ok(Self { directory, hashes })
+    }
+
+    pub(super) fn stage(&self, output: &Path, receipt: &str) -> Result<&BTreeMap<String, String>> {
+        let directory = ordinary_directory(&self.directory).map_err(|_| CONSUMER_CHANGED)?;
+        if !consumer_hashes(&directory).is_ok_and(|hashes| hashes == self.hashes) {
+            return Err(CONSUMER_CHANGED.into());
+        }
+        let output = ordinary_directory(output)?;
+        for name in self.hashes.keys() {
+            if name.eq_ignore_ascii_case(receipt) || output.join(name).symlink_metadata().is_ok() {
+                return Err("Windows Rust consumer evidence requires distinct output files".into());
+            }
+        }
+        for (name, digest) in &self.hashes {
+            let source = ordinary_file(&directory, Path::new(name))?;
+            stage_file(&output, Path::new(name), digest, |copy| {
+                io::copy(&mut File::open(source)?, copy)?;
+                Ok(())
+            })?;
+        }
+        Ok(&self.hashes)
+    }
+}
+
+fn consumer_hashes(directory: &Path) -> Result<BTreeMap<String, String>> {
+    let inventory = native_output_inventory(directory)?;
+    if !inventory.links.is_empty()
+        || inventory
+            .files
+            .keys()
+            .any(|name| name.contains('/') || relative_path(name).is_err())
+    {
+        return Err("Windows Rust consumer evidence requires ordinary sidecar files".into());
+    }
+    Ok(inventory.files)
+}
 
 pub(super) struct FixtureInventory {
     pub(super) paths: Vec<PathBuf>,
@@ -135,13 +192,10 @@ pub(super) fn fixture_inventory(
         let bytes = fixture_bytes(&build, relative)?;
         let digest = sha256_hex(&bytes);
         if let Some((staging, _)) = &staging {
-            let mut copy = tempfile::NamedTempFile::new_in(staging)?;
-            copy.write_all(&bytes)?;
-            drop(bytes);
-            copy.persist_noclobber(staging.join(name))?;
-            if sha256_hex(&fixture_bytes(staging, Path::new(name))?) != digest
-                || sha256_hex(&fixture_bytes(&build, relative)?) != digest
-            {
+            stage_file(staging, Path::new(name), &digest, |copy| {
+                copy.write_all(&bytes)
+            })?;
+            if sha256_hex(&fixture_bytes(&build, relative)?) != digest {
                 return Err("Native staging changed the accepted artifact bytes".into());
             }
         }
@@ -151,6 +205,22 @@ pub(super) fn fixture_inventory(
             .insert(workspace::portable(Path::new(name))?, digest);
     }
     Ok(inventory)
+}
+
+fn stage_file(
+    directory: &Path,
+    name: &Path,
+    digest: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<()> {
+    let mut copy = tempfile::NamedTempFile::new_in(directory)?;
+    write(copy.as_file_mut())?;
+    copy.as_file_mut().rewind()?;
+    if hex::encode(hash_file(copy.as_file_mut())?.1) != digest {
+        return Err("Native staging changed the accepted artifact bytes".into());
+    }
+    copy.persist_noclobber(directory.join(name))?;
+    Ok(())
 }
 
 pub(super) fn desktop_report(evidence: &Path) -> Result<Value> {
@@ -291,6 +361,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn consumer_sidecars_keep_their_inventory_bytes_and_distinct_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let report = consumer_report(&root);
+        let directory = report.parent().unwrap();
+        let output = root.join("output");
+        fs::create_dir(directory).unwrap();
+        fs::create_dir(&output).unwrap();
+        let files = [
+            (CONSUMER_REPORT, r#"{"state":"passed"}"#),
+            ("rust-consumer.Cargo.lock", "retained lock"),
+            ("rust-consumer.geometry.cargo-metadata.json", "geometry"),
+            ("rust-consumer.raster.cargo-metadata.json", "raster"),
+        ];
+        for (name, contents) in files {
+            fs::write(directory.join(name), contents).unwrap();
+        }
+        let evidence = ConsumerEvidence::capture(&root).unwrap();
+        let extra = directory.join("rust-consumer.extra.cargo-metadata.json");
+        fs::write(&extra, b"extra metadata").unwrap();
+        assert_eq!(
+            evidence
+                .stage(&output, "fixture.json")
+                .unwrap_err()
+                .to_string(),
+            CONSUMER_CHANGED
+        );
+        fs::remove_file(extra).unwrap();
+        assert!(evidence.stage(&output, CONSUMER_REPORT).is_err());
+        assert_eq!(output.read_dir().unwrap().count(), 0);
+        let saved_lock = output.join("rust-consumer.Cargo.lock");
+        fs::write(&saved_lock, b"previous lock").unwrap();
+        assert!(evidence.stage(&output, "fixture.json").is_err());
+        assert_eq!(fs::read(&saved_lock).unwrap(), b"previous lock");
+        fs::remove_file(saved_lock).unwrap();
+        let hashes = evidence.stage(&output, "fixture.json").unwrap();
+        assert_eq!(hashes.len(), files.len());
+        for (name, contents) in files {
+            assert_eq!(hashes[name], sha256_hex(contents.as_bytes()));
+            assert_eq!(fs::read(output.join(name)).unwrap(), contents.as_bytes());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_links_in_source_trees_and_beneath_fixture_and_report_paths() {
@@ -307,6 +421,11 @@ mod tests {
         assert!(fixture_inventory(&linked.join("child"), &["fixture.exe".into()], None).is_err());
         assert!(fixture_inventory(&root, &["linked/child/fixture.exe".into()], None).is_err());
         assert!(desktop_report(&linked.join("child")).is_err());
+        assert!(ConsumerEvidence::capture(&linked).is_err());
+        let report = consumer_report(&root);
+        fs::create_dir(report.parent().unwrap()).unwrap();
+        symlink(actual.join("child/result.json"), report).unwrap();
+        assert!(ConsumerEvidence::capture(&root).is_err());
         symlink(&linked, actual.join("target")).unwrap();
         let error = rust_inputs(&root, &["actual".into()]).unwrap_err();
         assert_eq!(

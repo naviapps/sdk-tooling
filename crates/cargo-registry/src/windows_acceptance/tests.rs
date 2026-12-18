@@ -243,7 +243,10 @@ fn verifies_declared_git_pins_before_fixtures_or_receipt() {
         .unwrap(),
         json!({ "needs_metadata": true })
     );
-    for request in [Request::CaptureFixtures {}, Request::Finish {}] {
+    for request in [
+        Request::CaptureFixtures {},
+        Request::Finish { output: None },
+    ] {
         assert_eq!(
             acceptance.request(request).unwrap_err().to_string(),
             "Verify the Windows Rust Git sources first"

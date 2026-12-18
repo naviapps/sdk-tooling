@@ -8,8 +8,8 @@ use std::{
 
 #[derive(Default, Serialize)]
 pub struct NativeOutputs {
-    files: BTreeMap<String, String>,
-    links: BTreeSet<String>,
+    pub(crate) files: BTreeMap<String, String>,
+    pub(crate) links: BTreeSet<String>,
 }
 
 /// Inventory native files while leaving the caller to preserve its literal link spelling.

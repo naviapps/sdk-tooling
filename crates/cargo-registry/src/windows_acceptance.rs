@@ -41,11 +41,14 @@ enum Request {
         cargo_metadata: CargoMetadata,
         git: PathBuf,
     },
+    CaptureConsumer {},
     CaptureFixtures {},
     NextFixture {
         output: Option<PathBuf>,
     },
-    Finish {},
+    Finish {
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(Default, Deserialize)]
@@ -146,6 +149,7 @@ struct Workspace {
 struct Acceptance {
     admitted: Option<AdmittedPlan>,
     source: Option<SourceInputs>,
+    consumer: Option<inputs::ConsumerEvidence>,
     fixtures: Option<inputs::FixtureInventory>,
     next_fixture: Option<usize>,
     fixture_output: Option<PathBuf>,
@@ -156,6 +160,7 @@ struct SourceInputs {
     root: PathBuf,
     hashes: BTreeMap<String, String>,
     pending_git_pins: BTreeMap<String, Pin>,
+    git_sources: BTreeMap<String, String>,
 }
 
 #[doc(hidden)]
@@ -206,8 +211,7 @@ impl Acceptance {
                     "manifest_sha256": sha256_hex(&manifest),
                     "disable_incremental": plan.disable_incremental,
                     "detached_source": plan.detached_source,
-                    "rust_consumer": plan.rust_consumer,
-                    "run_consumer": plan.run_consumer,
+                    "consumer_report": plan.run_consumer.then(|| inputs::consumer_report(&workspace)),
                 });
                 let admitted = AdmittedPlan {
                     plan,
@@ -226,9 +230,10 @@ impl Acceptance {
                 cargo_metadata,
                 git,
             } => self.verify_git_sources(&cargo_metadata, &git),
+            Request::CaptureConsumer {} => self.capture_consumer(),
             Request::CaptureFixtures {} => self.capture_fixtures(),
             Request::NextFixture { output } => self.next_fixture(output.as_deref()),
-            Request::Finish {} => self.finish(),
+            Request::Finish { output } => self.finish(output.as_deref()),
         }
     }
 
@@ -255,6 +260,7 @@ impl Acceptance {
             root,
             hashes,
             pending_git_pins,
+            git_sources: BTreeMap::new(),
         });
         Ok(json!({ "needs_metadata": needs_metadata }))
     }
@@ -275,11 +281,11 @@ impl Acceptance {
             &source.pending_git_pins,
             git,
         )?;
-        let revisions = std::mem::take(&mut source.pending_git_pins)
+        source.git_sources = std::mem::take(&mut source.pending_git_pins)
             .into_iter()
             .map(|(name, pin)| (name, pin.rev))
-            .collect::<BTreeMap<_, _>>();
-        Ok(json!(revisions))
+            .collect();
+        Ok(Value::Null)
     }
 
     fn verified_source(&self) -> Result<&SourceInputs> {
@@ -293,18 +299,39 @@ impl Acceptance {
         Ok(source)
     }
 
-    fn verify_inputs(&self, plan: &Plan) -> Result<&BTreeMap<String, String>> {
+    fn verify_inputs(&self, plan: &Plan) -> Result<&SourceInputs> {
         let source = self.verified_source()?;
         if source_hashes(&source.root, plan)? != source.hashes {
             return Err(SOURCE_CHANGED.into());
         }
-        Ok(&source.hashes)
+        Ok(source)
+    }
+
+    fn capture_consumer(&mut self) -> Result<Value> {
+        let admitted = self.admitted()?;
+        self.verified_source()?;
+        if !admitted.plan.run_consumer || self.consumer.is_some() {
+            return Err("Expected a pending Windows Rust consumer check".into());
+        }
+        self.consumer = Some(inputs::ConsumerEvidence::capture(&admitted.workspace)?);
+        Ok(Value::Null)
+    }
+
+    fn consumer_evidence(&self, plan: &Plan) -> Result<Option<&inputs::ConsumerEvidence>> {
+        plan.run_consumer
+            .then(|| {
+                self.consumer
+                    .as_ref()
+                    .ok_or_else(|| "Capture the Windows Rust consumer evidence first".into())
+            })
+            .transpose()
     }
 
     fn capture_fixtures(&mut self) -> Result<Value> {
         let admitted = self.admitted()?;
         self.verified_source()?;
         let plan = &admitted.plan;
+        self.consumer_evidence(plan)?;
         let workspace = &admitted.workspace;
         let names = match &plan.fixtures {
             Fixtures::Single { executable, .. } => vec![executable.clone()],
@@ -362,15 +389,21 @@ impl Acceptance {
             .ok_or("Capture the Windows Rust fixture executables first".into())
     }
 
-    fn finish(&self) -> Result<Value> {
+    fn finish(&self, output: Option<&Path>) -> Result<Value> {
         if self.next_fixture.is_some() {
             return Err("Complete the Windows Rust fixtures first".into());
+        }
+        if self.fixture_output.is_some() && self.fixture_output.as_deref() != output {
+            return Err("Windows Rust fixture output changed during acceptance".into());
         }
         let plan = &self.admitted()?.plan;
         let mut fields = Map::new();
         let source = self.verify_inputs(plan)?;
-        if !source.is_empty() {
-            fields.insert("rustInputs".into(), json!(source));
+        if !source.hashes.is_empty() {
+            fields.insert("rustInputs".into(), json!(source.hashes));
+        }
+        if !source.git_sources.is_empty() {
+            fields.insert("gitSources".into(), json!(source.git_sources));
         }
         if let Some(acceptance) = &plan.acceptance {
             fields.insert("acceptance".into(), json!(acceptance));
@@ -419,6 +452,13 @@ impl Acceptance {
                 fields.insert("desktopProbes".into(), json!(probes));
             }
             _ => {}
+        }
+        if let Some(evidence) = self.consumer_evidence(plan)? {
+            let output = output.ok_or("Expected a Windows Rust consumer evidence directory")?;
+            let hashes = evidence.stage(output, &format!("{}.json", plan.name))?;
+            fields.insert("rustConsumer".into(), json!(hashes));
+        } else if plan.rust_consumer {
+            fields.insert("rustConsumer".into(), Value::Null);
         }
         Ok(Value::Object(fields))
     }

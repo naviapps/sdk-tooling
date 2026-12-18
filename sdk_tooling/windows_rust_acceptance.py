@@ -198,7 +198,7 @@ class _NativeAcceptance:
 
     def verify_git_sources(self, root, environment, git):
         metadata = cargo_metadata_request(root, self._env, git_metadata_environment(environment))
-        return self.request("verify-git-sources", cargo_metadata=metadata, git=git)
+        self.request("verify-git-sources", cargo_metadata=metadata, git=git)
 
 
 def _run_scheduled(acceptance, command):
@@ -265,20 +265,16 @@ def _accept_plan(root, environment, workspace, native, plan):
         if detached:
             verify_checkout_revision(source, acceptance.commit)
 
-    fields = {}
     source_inputs = native.request("capture-source", root=source)
     acceptance.fetch(cwd=source)
     if source_inputs["needs_metadata"]:
         git = first_developer_file(acceptance.env["PATH"], "git.exe")
         if git is None:
             raise ValueError("The selected MSVC developer environment must provide Git")
-        fields["gitSources"] = native.verify_git_sources(source, acceptance.env, git)
+        native.verify_git_sources(source, acceptance.env, git)
     acceptance.check(*plan["check"], cwd=source)
-    consumer_files = None
-    consumer_directory = workspace / "rust-consumer"
-    if plan["run_consumer"]:
+    if (consumer_report := plan["consumer_report"]) is not None:
         verify_original()
-        evidence = consumer_directory / "rust-consumer.json"
         sdk_checks._check_rust_consumer(
             root=root,
             argv=[
@@ -287,14 +283,11 @@ def _accept_plan(root, environment, workspace, native, plan):
                 "--revision",
                 acceptance.commit,
                 "--evidence",
-                str(evidence),
+                consumer_report,
             ],
             _msvc_environment=acceptance.env,
         )
-        ordinary_file(consumer_directory, evidence.name)
-        consumer_files = artifacts.hashes(artifacts.files(consumer_directory), consumer_directory)
-    if plan["rust_consumer"]:
-        fields["rustConsumer"] = consumer_files
+        native.request("capture-consumer")
     name = plan["name"]
     output = None
     if (build := plan["build"]) is not None:
@@ -315,12 +308,10 @@ def _accept_plan(root, environment, workspace, native, plan):
             while (command := native.request("next-fixture", output=output)) is not None:
                 _run_scheduled(acceptance, command)
     verify_checkouts()
-    fields.update(native.request("finish"))
+    if consumer_report is not None and output is None:
+        output = acceptance.output(f"{name}-")
+    fields = native.request("finish", output=output)
     output = output or acceptance.output(f"{name}-")
-    for relative, digest in (consumer_files or {}).items():
-        artifacts.stage_file(
-            consumer_directory / relative, output / relative, expected_sha256=digest
-        )
     return output / f"{name}.json", acceptance, fields
 
 
