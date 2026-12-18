@@ -163,7 +163,14 @@ class NativeInputsTests(unittest.TestCase):
         inspector.inspect_c_header.return_value = 1
         source_inspector = self.enterContext(xcframework.framework_inspector())
         inspector.build_script_inputs.side_effect = source_inspector.build_script_inputs
+        inspector.native_inputs.side_effect = source_inspector.native_inputs
         return inspector
+
+    def fixture_compiled_inputs(self, inspector, roots, *, tool_inputs):
+        inputs, directories = self.builder._input_snapshot(
+            self.production, build_script_roots=roots, inspector=inspector, tool_inputs=tool_inputs
+        )
+        return self.production, inputs, directories
 
     @staticmethod
     def fixture_remaps(env, *, sysroot, registry_snapshot):
@@ -982,7 +989,7 @@ class NativeInputsTests(unittest.TestCase):
                 verify_windows()
 
     @unittest.skipUnless(sys.platform == "darwin", "Native framework producers require macOS")
-    def test_production_sources_filter_the_real_parser_batch(self):
+    def test_compiled_inputs_match_separate_source_and_script_inventories(self):
         first, second = self.production
         alias = self.root / "alias.rs"
         symlink_or_skip(self, alias, second.relative_to(self.root))
@@ -998,19 +1005,27 @@ class NativeInputsTests(unittest.TestCase):
             words = " ".join(str(source).replace(" ", r"\ ") for source in rule)
             path.write_text(f"output: {words}\n")
         tool_inputs = self.builder.tool_inputs()
-        digests = {
-            "expected_sha256": tool_inputs[MACHO_INSPECTOR.as_posix()],
-            "expected_header_sha256": tool_inputs[C_HEADER_SOURCE.as_posix()],
-        }
+        self.write("crates/core/data/日本語 file.txt", "script data")
+        (self.root / "crates/core/empty").mkdir()
         with xcframework.framework_inspector(cwd=self.root) as inspector:
-            self.assertEqual(
-                self.builder._production_sources(inspector, **digests),
-                sorted(self.production),
-            )
+            for roots in ([], ["crates/core"]):
+                with self.subTest(roots=roots):
+                    production, inputs, directories = self.builder._compiled_inputs(
+                        inspector, roots, tool_inputs=tool_inputs
+                    )
+                    self.assertEqual(production, sorted(self.production))
+                    self.assertEqual(
+                        (inputs, directories),
+                        self.builder._input_snapshot(
+                            production, build_script_roots=roots, inspector=inspector
+                        ),
+                    )
+            with self.assertRaisesRegex(ValueError, "overlaps repository metadata or output"):
+                self.builder._compiled_inputs(inspector, ["target"], tool_inputs=tool_inputs)
             for path in rule_paths:
                 path.write_text(f"output: {second.relative_to(self.root)}\n")
             with self.assertRaisesRegex(ValueError, "omits the FFI"):
-                self.builder._production_sources(inspector, **digests)
+                self.builder._compiled_inputs(inspector, ["crates/core"], tool_inputs=tool_inputs)
 
     def test_local_build_script_keeps_directory_inputs_conservative(self):
         self.write("crates/core/build.rs", "fn main() {}")
@@ -1111,6 +1126,13 @@ class NativeInputsTests(unittest.TestCase):
 
         def cached_build(*args, **kwargs):
             added.mkdir(exist_ok=True)
+            for target in self.builder.targets:
+                self.write(
+                    (self.builder.target_directory / target / "release/libfixture.d").relative_to(
+                        self.root
+                    ),
+                    "output: crates/ffi/src/lib.rs crates/core/src/lib.rs\n",
+                )
             return [], {}
 
         with (
@@ -1119,7 +1141,6 @@ class NativeInputsTests(unittest.TestCase):
             patch(
                 "sdk_tooling.xcframework.compile_darwin_slices", side_effect=cached_build
             ) as cargo,
-            patch.object(self.builder, "_production_sources", return_value=self.production),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
             with self.assertRaisesRegex(ValueError, "directories changed during build"):
@@ -1145,7 +1166,9 @@ class NativeInputsTests(unittest.TestCase):
             patch("sdk_tooling.xcframework.sys.platform", "darwin"),
             patch.object(self.builder, "tool_inputs", side_effect=[before, after]),
             patch.object(self.builder, "prepare_dependencies", return_value=(graph, self.registry)),
-            patch.object(self.builder, "_production_sources", return_value=self.production),
+            patch.object(
+                self.builder, "_compiled_inputs", side_effect=self.fixture_compiled_inputs
+            ),
             patch("sdk_tooling.xcframework.compile_darwin_slices", return_value=([], {})),
             patch("sdk_tooling.xcframework.publish") as publish,
         ):
@@ -1162,7 +1185,9 @@ class NativeInputsTests(unittest.TestCase):
         with (
             patch.object(xcframework.sys, "platform", "darwin"),
             patch.object(self.builder, "prepare_dependencies", return_value=(graph, self.registry)),
-            patch.object(self.builder, "_production_sources", return_value=self.production),
+            patch.object(
+                self.builder, "_compiled_inputs", side_effect=self.fixture_compiled_inputs
+            ),
             patch.object(xcframework, "compile_darwin_slices", return_value=([], units)),
             patch.object(macos_framework, "create_xcframework") as create,
             self.assertRaisesRegex(ValueError, "unexpected Cargo artifact"),
@@ -1227,7 +1252,9 @@ class NativeInputsTests(unittest.TestCase):
                 patch.object(
                     self.builder, "prepare_dependencies", side_effect=prepare_dependencies
                 ) as prepare,
-                patch.object(self.builder, "_production_sources", return_value=self.production),
+                patch.object(
+                    self.builder, "_compiled_inputs", side_effect=self.fixture_compiled_inputs
+                ),
                 patch.object(
                     self.builder, "_verify_framework", side_effect=verify_staged
                 ) as verify,
@@ -1283,7 +1310,9 @@ class NativeInputsTests(unittest.TestCase):
                 xcframework, "framework_inspector", return_value=nullcontext(Mock())
             ) as inspector,
             patch.object(self.builder, "prepare_dependencies", return_value=(graph, self.registry)),
-            patch.object(self.builder, "_production_sources", return_value=self.production),
+            patch.object(
+                self.builder, "_compiled_inputs", side_effect=self.fixture_compiled_inputs
+            ),
             patch.object(self.builder, "_verify_framework", side_effect=verify_staged_framework),
             patch.object(xcframework, "compile_darwin_slices", return_value=([], {})) as cargo,
             patch.object(xcframework, "abi_probe_architecture", return_value="arm64"),
@@ -1387,7 +1416,9 @@ class NativeInputsTests(unittest.TestCase):
                 patch.object(
                     self.builder, "prepare_dependencies", return_value=(graph, self.registry)
                 ),
-                patch.object(self.builder, "_production_sources", return_value=self.production),
+                patch.object(
+                    self.builder, "_compiled_inputs", side_effect=self.fixture_compiled_inputs
+                ),
                 patch.object(
                     xcframework, "compile_darwin_slices", return_value=([], baseline["cargoBuild"])
                 ) as compile_slices,

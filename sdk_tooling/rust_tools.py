@@ -250,15 +250,53 @@ class _MacOSInspector:
             expected_sha256=expected_sha256,
             expected_header_sha256=expected_header_sha256,
         )
-        members = {b"f": [], b"d": []}
+        files, directories = self._source_members(output, b"f", b"d")
+        return sorted(Path(root) / name for name in files), sorted(
+            name.as_posix() for name in directories
+        )
+
+    def native_inputs(
+        self,
+        paths,
+        roots,
+        *,
+        root,
+        target_directory,
+        required,
+        expected_sha256,
+        expected_header_sha256,
+    ):
+        """Select compiler sources and build-script inputs in one inspection."""
+        output = self._read_dependencies(
+            "--native-inputs",
+            root,
+            target_directory,
+            required,
+            *paths,
+            "--",
+            *roots,
+            expected_sha256=expected_sha256,
+            expected_header_sha256=expected_header_sha256,
+        )
+        sources, files, directories = self._source_members(output, b"s", b"f", b"d")
+        if not sources:
+            raise ValueError("Native input inventory omits production sources")
+        root = Path(root)
+        return (
+            [root / name for name in sources],
+            sorted(root / name for name in files),
+            sorted(name.as_posix() for name in directories),
+        )
+
+    @staticmethod
+    def _source_members(output, *kinds):
+        members = {kind: [] for kind in kinds}
         for entry in output.removesuffix(b"\0").split(b"\0"):
             kind, name = entry[:1], Path(os.fsdecode(entry[1:]))
             if kind not in members or not name.parts or name.is_absolute() or ".." in name.parts:
                 raise ValueError("Unexpected response from the build-script input verifier")
             members[kind].append(name)
-        return sorted(Path(root) / name for name in members[b"f"]), sorted(
-            name.as_posix() for name in members[b"d"]
-        )
+        return [members[kind] for kind in kinds]
 
     def verify_clang_dependencies(
         self, text, target, *, client, checkout, header, expected_sha256, expected_header_sha256

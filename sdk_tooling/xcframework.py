@@ -157,19 +157,21 @@ class XcframeworkBuilder(FfiProduct):
             Path(__file__), Path(rust_tools.__file__), Path(macos_framework.__file__)
         ) | hashes([root / MACHO_INSPECTOR, root / rust_tools.C_HEADER_SOURCE], root)
 
-    def _production_sources(self, inspector, *, expected_sha256, expected_header_sha256):
+    def _compiled_inputs(self, inspector, roots, *, tool_inputs):
         deps = [
             self.target_directory / target / "release" / ("lib" + self.library + ".d")
             for target in self.targets
         ]
-        return inspector.production_sources(
+        production, script_files, directories = inspector.native_inputs(
             deps,
+            roots,
             root=self.root,
             target_directory=self.target_directory,
             required=self.ffi.relative_to(self.root) / "src/lib.rs",
-            expected_sha256=expected_sha256,
-            expected_header_sha256=expected_header_sha256,
+            expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
+            expected_header_sha256=tool_inputs[rust_tools.C_HEADER_SOURCE.as_posix()],
         )
+        return production, self._source_input_hashes(production, script_files), directories
 
     def _build_script_inventory(self, roots, *, inspector=None, tool_inputs=None):
         if not isinstance(roots, list):
@@ -210,18 +212,16 @@ class XcframeworkBuilder(FfiProduct):
             build_script_roots = receipt["buildScriptInputRoots"]
         elif build_script_roots is None:
             raise ValueError("Explicit production sources require build-script input roots")
-        for path in production_sources:
-            if not path.resolve().is_relative_to(self.root):
-                raise ValueError("Production source escapes the SDK")
         script_files, directories = self._build_script_inventory(
             build_script_roots, inspector=inspector, tool_inputs=tool_inputs
         )
-        return (
-            self._source_hashes(
-                self._mandatory_sources() + list(production_sources) + script_files
-            ),
-            directories,
-        )
+        return self._source_input_hashes(production_sources, script_files), directories
+
+    def _source_input_hashes(self, production, script_files):
+        for path in production:
+            if not path.resolve().is_relative_to(self.root):
+                raise ValueError("Production source escapes the SDK")
+        return self._source_hashes(self._mandatory_sources() + list(production) + script_files)
 
     def inputs(self, production_sources=None, *, build_script_roots=None):
         return self._input_snapshot(production_sources, build_script_roots=build_script_roots)[0]
@@ -477,13 +477,8 @@ class XcframeworkBuilder(FfiProduct):
             env=env,
             receipt_tool=receipt_tool,
         )
-        production = self._production_sources(
-            inspector,
-            expected_sha256=tool_inputs[MACHO_INSPECTOR.as_posix()],
-            expected_header_sha256=tool_inputs[rust_tools.C_HEADER_SOURCE.as_posix()],
-        )
-        source_inputs, script_directories = self._input_snapshot(
-            production, build_script_roots=script_roots, **script_inputs
+        production, source_inputs, script_directories = self._compiled_inputs(
+            inspector, script_roots, tool_inputs=tool_inputs
         )
         if script_directories != before_directories:
             raise ValueError("Build-script input directories changed during build")

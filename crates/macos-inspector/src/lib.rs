@@ -550,7 +550,7 @@ fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
             inspect_c_header(library, minimum_macos(minimum)?, install, prefix, abi_macro)
         }
         [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO".into()),
-        _ => Err("Expected --inspect-c-header, --production-sources, --build-script-inputs or --verify-clang-dependencies".into()),
+        _ => Err("Expected --inspect-c-header, --production-sources, --build-script-inputs, --native-inputs or --verify-clang-dependencies".into()),
     }
 }
 
@@ -761,23 +761,30 @@ fn write_build_script_inputs(
             files.insert(relative.to_path_buf());
         }
     }
-    for (kind, paths) in [(b"f", files), (b"d", directories)] {
-        for path in paths {
-            output.write_all(kind)?;
-            output.write_all(path.as_os_str().as_encoded_bytes())?;
-            output.write_all(b"\0")?;
-        }
+    write_input_members(b"f", files, &mut output)?;
+    write_input_members(b"d", directories, &mut output)?;
+    Ok(())
+}
+
+fn write_input_members(
+    kind: &[u8],
+    paths: BTreeSet<PathBuf>,
+    mut output: impl Write,
+) -> io::Result<()> {
+    for path in paths {
+        output.write_all(kind)?;
+        output.write_all(path.as_os_str().as_encoded_bytes())?;
+        output.write_all(b"\0")?;
     }
     Ok(())
 }
 
-fn write_production_sources(
+fn production_sources(
     root: &Path,
     target: &Path,
     required: &Path,
     rules: &[OsString],
-    mut output: impl Write,
-) -> Result<(), SourceError> {
+) -> Result<BTreeSet<PathBuf>, SourceError> {
     if rules.is_empty() {
         return Err(SourceError::Invalid(
             "Production dependency information requires rules",
@@ -802,13 +809,51 @@ fn write_production_sources(
             "Production dependency information omits the FFI root",
         ));
     }
-    let mut paths = selected.iter().peekable();
+    Ok(selected)
+}
+
+fn write_production_sources(
+    root: &Path,
+    target: &Path,
+    required: &Path,
+    rules: &[OsString],
+    mut output: impl Write,
+) -> Result<(), SourceError> {
+    let mut paths = production_sources(root, target, required, rules)?
+        .into_iter()
+        .peekable();
     while let Some(path) = paths.next() {
         output.write_all(path.as_os_str().as_encoded_bytes())?;
         if paths.peek().is_some() {
             output.write_all(b"\0")?;
         }
     }
+    Ok(())
+}
+
+fn write_native_inputs(
+    root: &Path,
+    target: &Path,
+    required: &Path,
+    inputs: &[OsString],
+    mut output: impl Write,
+) -> Result<(), SourceError> {
+    let separator =
+        inputs
+            .iter()
+            .position(|argument| argument == "--")
+            .ok_or(SourceError::Invalid(
+                "Separate production dependency rules and build-script roots with --",
+            ))?;
+    let (rules, roots) = inputs.split_at(separator);
+    let sources = production_sources(root, target, required, rules)?;
+    // Emit a complete inventory only after both selectors have succeeded.
+    let mut scripts = Vec::new();
+    if !roots[1..].is_empty() {
+        write_build_script_inputs(root, target, &roots[1..], &mut scripts)?;
+    }
+    write_input_members(b"s", sources, &mut output)?;
+    output.write_all(&scripts)?;
     Ok(())
 }
 
@@ -869,6 +914,15 @@ pub fn main() -> ExitCode {
                 Path::new(root),
                 Path::new(target),
                 roots,
+                io::stdout().lock(),
+            )
+        }
+        [mode, root, target, required, inputs @ ..] if mode == "--native-inputs" => {
+            write_native_inputs(
+                Path::new(root),
+                Path::new(target),
+                Path::new(required),
+                inputs,
                 io::stdout().lock(),
             )
         }
