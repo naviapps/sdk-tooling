@@ -607,7 +607,11 @@ The library notice is in the archive's `rustc/share/doc/rust` directory.
 The catalog keeps the original bytes once in the pinned Tooling source and wheel.
 Rust producers can use `sdk-rust-runtime` to read the pinned originals and
 verify the installed library notice against the selected `rustc`. The returned
-compiler identity includes the reported sysroot for build path remapping.
+compiler identity preserves the normalized verbose report and the reported
+sysroot for build path remapping and native receipts. Consumers that already
+hold authenticated original bytes can pass them to `read_retained_manifest`
+with their repository-relative provenance path. Verify captured library
+notice bytes with `verify_library_notice` without invoking the compiler.
 For a local snapshot, retain the three originals and `ThirdParty/Rust/provenance.json`.
 During packaging, the builder reads `COPYRIGHT-library.html` from the
 selected compiler's `share/doc/rust` directory and verifies its version, commit,

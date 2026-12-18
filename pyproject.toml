@@ -40,6 +40,7 @@ include = ["/sdk_tooling"]
 ".dprint.json" = "sdk_tooling/rust-source/.dprint.json"
 ".swiftlint.yml" = "sdk_tooling/rust-source/.swiftlint.yml"
 "sdk_tooling/source-excludes.txt" = "sdk_tooling/rust-source/sdk_tooling/source-excludes.txt"
+"sdk_tooling/rust-notices" = "sdk_tooling/rust-source/sdk_tooling/rust-notices"
 "Cargo.toml" = "sdk_tooling/rust-source/Cargo.toml"
 "Cargo.lock" = "sdk_tooling/rust-source/Cargo.lock"
 "crates" = "sdk_tooling/rust-source/crates"

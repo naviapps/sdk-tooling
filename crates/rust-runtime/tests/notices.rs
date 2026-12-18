@@ -1,4 +1,6 @@
-use sdk_rust_runtime::{LIBRARY_NOTICE, read_retained};
+use sdk_rust_runtime::{
+    LIBRARY_NOTICE, read_retained, read_retained_in, read_retained_manifest, verify_library_notice,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -90,6 +92,45 @@ fn rejects_a_duplicate_notice_record() {
     )
     .unwrap();
     assert!(read_retained(workspace.path()).is_err());
+
+    let repeated_proof = provenance.replace(
+        "\"provenance\": {",
+        "\"provenance\": { \"audit\": [{\"kind\": 1, \"kind\": 2}],",
+    );
+    fs::write(
+        workspace.path().join("ThirdParty/Rust/provenance.json"),
+        repeated_proof,
+    )
+    .unwrap();
+    assert!(read_retained(workspace.path()).is_err());
+}
+
+#[test]
+fn verifies_a_scoped_manifest_with_catalog_originals_and_artifact_html() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let provenance = stage(root);
+    fs::create_dir(root.join("ThirdParty/Product")).unwrap();
+    fs::rename(
+        root.join("ThirdParty/Rust"),
+        root.join("ThirdParty/Product/Rust"),
+    )
+    .unwrap();
+    let parent = Path::new("ThirdParty/Product");
+    let manifest = parent.join("Rust/provenance.json");
+    let mut originals = read_retained_in(root, parent).unwrap().files;
+    originals.remove("provenance.json");
+    for name in originals.keys() {
+        fs::remove_file(root.join(parent).join("Rust").join(name)).unwrap();
+    }
+    let retained = read_retained_manifest(root, &manifest, &originals).unwrap();
+    assert_eq!(retained.files["provenance.json"], provenance.as_bytes());
+    assert_eq!(retained.files["LICENSE-APACHE"], b"Apache example\r\n");
+    verify_library_notice(&retained, LIBRARY_BYTES).unwrap();
+    assert!(verify_library_notice(&retained, b"Altered artifact notice").is_err());
+    assert!(read_retained_manifest(root, &root.join(&manifest), &originals).is_err());
+    originals.insert("LICENSE-MIT".into(), b"Altered original".to_vec());
+    assert!(read_retained_manifest(root, &manifest, &originals).is_err());
 }
 
 #[cfg(unix)]
@@ -109,7 +150,7 @@ fn verifies_compiler_commit_and_library_notice_without_following_links() {
     let compiler = root.join("rustc");
     let script = |revision: &str| {
         format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n  '--version --verbose') printf '%s\\n' 'rustc {VERSION} (test)' 'release: {VERSION}' 'commit-hash: {revision}' ;;\n  '--print sysroot') printf '%s\\n' \"${{0%/*}}/sysroot\" ;;\n  *) exit 2 ;;\nesac\n"
+            "#!/bin/sh\ncase \"$1 $2\" in\n  '--version --verbose') printf '%s\\r\\n' 'rustc {VERSION} (test)' 'release: {VERSION}' 'commit-hash: {revision}' ;;\n  '--print sysroot') printf '%s\\n' \"${{0%/*}}/sysroot\" ;;\n  *) exit 2 ;;\nesac\n"
         )
     };
     fs::write(&compiler, script(REVISION)).unwrap();
@@ -119,6 +160,10 @@ fn verifies_compiler_commit_and_library_notice_without_following_links() {
     assert_eq!(verified.revision, REVISION);
     assert_eq!(verified.sysroot, root.join("sysroot"));
     assert_eq!(verified.library_notice, LIBRARY_BYTES);
+    assert_eq!(
+        verified.report,
+        format!("rustc {VERSION} (test)\nrelease: {VERSION}\ncommit-hash: {REVISION}\n")
+    );
 
     fs::write(&compiler, script(&"a".repeat(40))).unwrap();
     assert!(read_compiler(&root, &retained, compiler.as_os_str()).is_err());

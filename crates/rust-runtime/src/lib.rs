@@ -1,13 +1,16 @@
 //! Admit exact retained Rust notices and bind them to the compiler used for a build.
 
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, SeqAccess, Visitor},
+};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::OpenOptions,
     io::{self, Read, Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -54,6 +57,59 @@ pub struct CompilerNotice {
     pub revision: String,
     pub sysroot: PathBuf,
     pub library_notice: Vec<u8>,
+    /// Verbatim verbose compiler output with normalized line endings.
+    pub report: String,
+}
+
+struct UniqueKeys;
+
+impl<'de> Deserialize<'de> for UniqueKeys {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        input.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueKeys {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON without duplicate object keys")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self, M::Error> {
+        let mut keys = BTreeSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(de::Error::custom("Duplicate Rust notice manifest field"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut items: S) -> std::result::Result<Self, S::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self, E> {
+        Ok(self)
+    }
 }
 
 #[derive(Deserialize)]
@@ -179,19 +235,14 @@ fn read_file(path: &Path, maximum: u64) -> Result<Vec<u8>> {
 /// Read the pinned retained originals or the SDK Tooling snapshot for that release.
 /// No compiler or network operation is performed by this step.
 pub fn read_retained(root: &Path) -> Result<Retained> {
+    read_retained_in(root, Path::new("ThirdParty"))
+}
+
+/// Read the retained set under a repository-relative notice directory.
+pub fn read_retained_in(root: &Path, notice_directory: &Path) -> Result<Retained> {
     let root = root.canonicalize()?;
     let version = stable_pin(&root)?;
-    let third_party = root.join("ThirdParty");
-    let directory = third_party.join("Rust");
-    let present = |path: &Path| -> Result<bool> {
-        match path.symlink_metadata() {
-            Ok(metadata) if metadata.is_dir() && path.canonicalize()? == path => Ok(true),
-            Ok(_) => Err("Rust notice directory must be an ordinary directory".into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    };
-    if present(&third_party)? && present(&directory)? {
+    if let Some(directory) = ordinary_directory(&root, &notice_directory.join("Rust"))? {
         retained(version, |name, maximum| {
             read_file(&directory.join(name), maximum)
         })
@@ -208,8 +259,62 @@ pub fn read_retained(root: &Path) -> Result<Retained> {
     }
 }
 
+fn ordinary_directory(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err("Rust notice directory must be inside its repository".into());
+    }
+    let mut directory = root.to_path_buf();
+    for part in relative.components() {
+        directory.push(part);
+        match directory.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() && directory.canonicalize()? == directory => {}
+            Ok(_) => return Err("Rust notice directory must be an ordinary directory".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(directory))
+}
+
+/// Verify original catalog bytes against a repository-relative retained manifest.
+pub fn read_retained_manifest(
+    root: &Path,
+    manifest: &Path,
+    originals: &BTreeMap<String, Vec<u8>>,
+) -> Result<Retained> {
+    let root = root.canonicalize()?;
+    let parent = manifest
+        .parent()
+        .ok_or("Expected a retained Rust notice manifest")?;
+    if manifest.file_name() != Some(OsStr::new(PROVENANCE)) {
+        return Err("Expected a retained Rust notice manifest".into());
+    }
+    if originals.len() != ORIGINALS.len()
+        || ORIGINALS.iter().any(|name| !originals.contains_key(*name))
+    {
+        return Err("Rust source catalog must supply the three original notices".into());
+    }
+    let directory =
+        ordinary_directory(&root, parent)?.ok_or("Missing retained Rust provenance.json")?;
+    retained(stable_pin(&root)?, |name, maximum| {
+        if name == PROVENANCE {
+            read_file(&directory.join(name), maximum)
+        } else {
+            originals
+                .get(name)
+                .filter(|bytes| bytes.len() as u64 <= maximum)
+                .cloned()
+                .ok_or_else(|| "Rust runtime notice differs from retained provenance".into())
+        }
+    })
+}
+
 fn retained(version: String, read: impl Fn(&str, u64) -> Result<Vec<u8>>) -> Result<Retained> {
     let provenance = read(PROVENANCE, MAX_METADATA)?;
+    serde_json::from_slice::<UniqueKeys>(&provenance)?;
     let manifest: Manifest = serde_json::from_slice(&provenance)?;
     if manifest.version != version {
         return Err("Retained Rust runtime provenance differs from the pinned compiler".into());
@@ -285,7 +390,9 @@ fn compiler_text(root: &Path, compiler: &OsStr, args: [&str; 2]) -> Result<Strin
 
 /// Verify the selected rustc's release, commit, installed sysroot and library notice.
 pub fn read_compiler(root: &Path, retained: &Retained, compiler: &OsStr) -> Result<CompilerNotice> {
-    let report = compiler_text(root, compiler, ["--version", "--verbose"])?;
+    let report = compiler_text(root, compiler, ["--version", "--verbose"])?
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let releases = report
         .lines()
         .filter_map(|line| line.strip_prefix("release: "));
@@ -296,6 +403,7 @@ pub fn read_compiler(root: &Path, retained: &Retained, compiler: &OsStr) -> Resu
         return Err("Rust compiler differs from the retained notice release and commit".into());
     }
     let banner = report
+        .trim()
         .lines()
         .next()
         .ok_or("Rust compiler did not report its identity")?;
@@ -311,11 +419,17 @@ pub fn read_compiler(root: &Path, retained: &Retained, compiler: &OsStr) -> Resu
         return Err("Rust compiler library notice contains a symlink".into());
     }
     let library_notice = read_file(&path, retained.library.bytes)?;
-    retained.library.verify(&library_notice)?;
+    verify_library_notice(retained, &library_notice)?;
     Ok(CompilerNotice {
         banner: banner.into(),
         revision: retained.revision.clone(),
         sysroot,
         library_notice,
+        report,
     })
+}
+
+/// Verify retained artifact bytes without querying or installing a compiler.
+pub fn verify_library_notice(retained: &Retained, bytes: &[u8]) -> Result<()> {
+    retained.library.verify(bytes)
 }
