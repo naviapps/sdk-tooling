@@ -1,5 +1,6 @@
 use sdk_rust_runtime::{
-    LIBRARY_NOTICE, read_retained, read_retained_in, read_retained_manifest, verify_library_notice,
+    LIBRARY_NOTICE, read_bundled_manifest, read_retained, read_retained_in, read_retained_manifest,
+    verify_library_notice,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -60,6 +61,32 @@ fn reads_the_pinned_bundle_without_a_compiler() {
     assert!(read_retained(workspace.path()).is_err());
     pin(workspace.path(), "1.99.1");
     assert!(read_retained(workspace.path()).is_err());
+}
+
+#[test]
+fn uses_only_bundled_originals_with_a_scoped_manifest() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    pin(root, VERSION);
+    let bundled = read_retained(root).unwrap();
+    let local_provenance = stage(root);
+    let manifest = Path::new("ThirdParty/Product/Rust/provenance.json");
+    let directory = root.join(manifest.parent().unwrap());
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("LICENSE-MIT"), b"Unrelated local original").unwrap();
+    fs::write(root.join(manifest), &bundled.files["provenance.json"]).unwrap();
+
+    let retained = read_bundled_manifest(root, manifest).unwrap();
+    assert_eq!(retained.files, bundled.files);
+    assert_ne!(
+        retained.files["LICENSE-MIT"],
+        read_retained(root).unwrap().files["LICENSE-MIT"]
+    );
+
+    fs::write(root.join(manifest), local_provenance).unwrap();
+    assert!(read_bundled_manifest(root, manifest).is_err());
+    pin(root, "1.99.1");
+    assert!(read_bundled_manifest(root, manifest).is_err());
 }
 
 #[test]

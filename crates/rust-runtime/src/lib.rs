@@ -29,7 +29,9 @@ const RUST_REPOSITORY: &str = "https://github.com/rust-lang/rust";
 const MAX_METADATA: u64 = 1024 * 1024;
 const COMPILER_TIMEOUT: Duration = Duration::from_secs(30);
 
-const BUNDLED_1_100_0: [(&str, &[u8]); 4] = [
+type NoticeCatalog = &'static [(&'static str, &'static [u8])];
+
+const BUNDLED_1_100_0: NoticeCatalog = &[
     (
         PROVENANCE,
         include_bytes!("../../../sdk_tooling/rust-notices/1.100.0/provenance.json"),
@@ -253,17 +255,25 @@ pub fn read_retained_in(root: &Path, notice_directory: &Path) -> Result<Retained
         retained(version, |name, maximum| {
             read_file(&directory.join(name), maximum)
         })
-    } else if version == "1.100.0" {
+    } else if let Some(catalog) = bundled_catalog(&version) {
         retained(version, |name, maximum| {
-            BUNDLED_1_100_0
-                .iter()
-                .find(|(entry, data)| *entry == name && data.len() as u64 <= maximum)
-                .map(|(_, data)| data.to_vec())
-                .ok_or_else(|| "Missing bundled Rust notice".into())
+            read_catalog(catalog, name, maximum)
         })
     } else {
         Err("Missing retained Rust provenance.json; retain the pinned release notices".into())
     }
+}
+
+fn bundled_catalog(version: &str) -> Option<NoticeCatalog> {
+    (version == "1.100.0").then_some(BUNDLED_1_100_0)
+}
+
+fn read_catalog(catalog: NoticeCatalog, name: &str, maximum: u64) -> Result<Vec<u8>> {
+    catalog
+        .iter()
+        .find(|(entry, data)| *entry == name && data.len() as u64 <= maximum)
+        .map(|(_, data)| data.to_vec())
+        .ok_or_else(|| "Missing bundled Rust notice".into())
 }
 
 fn ordinary_directory(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
@@ -292,29 +302,54 @@ pub fn read_retained_manifest(
     manifest: &Path,
     originals: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Retained> {
+    if originals.len() != ORIGINALS.len()
+        || ORIGINALS.iter().any(|name| !originals.contains_key(*name))
+    {
+        return Err("Rust source catalog must supply the three original notices".into());
+    }
     let root = root.canonicalize()?;
+    let directory = manifest_directory(&root, manifest)?;
+    retained_from_manifest(stable_pin(&root)?, &directory, |name, maximum| {
+        originals
+            .get(name)
+            .filter(|bytes| bytes.len() as u64 <= maximum)
+            .cloned()
+            .ok_or_else(|| "Rust runtime notice differs from retained provenance".into())
+    })
+}
+
+/// Verify a repository-relative manifest using the pinned release's bundled originals.
+pub fn read_bundled_manifest(root: &Path, manifest: &Path) -> Result<Retained> {
+    let root = root.canonicalize()?;
+    let directory = manifest_directory(&root, manifest)?;
+    let version = stable_pin(&root)?;
+    let catalog = bundled_catalog(&version)
+        .ok_or("SDK Tooling does not bundle notices for the pinned Rust release")?;
+    retained_from_manifest(version, &directory, |name, maximum| {
+        read_catalog(catalog, name, maximum)
+    })
+}
+
+fn manifest_directory(root: &Path, manifest: &Path) -> Result<PathBuf> {
     let parent = manifest
         .parent()
         .ok_or("Expected a retained Rust notice manifest")?;
     if manifest.file_name() != Some(OsStr::new(PROVENANCE)) {
         return Err("Expected a retained Rust notice manifest".into());
     }
-    if originals.len() != ORIGINALS.len()
-        || ORIGINALS.iter().any(|name| !originals.contains_key(*name))
-    {
-        return Err("Rust source catalog must supply the three original notices".into());
-    }
-    let directory =
-        ordinary_directory(&root, parent)?.ok_or("Missing retained Rust provenance.json")?;
-    retained(stable_pin(&root)?, |name, maximum| {
+    ordinary_directory(root, parent)?.ok_or_else(|| "Missing retained Rust provenance.json".into())
+}
+
+fn retained_from_manifest(
+    version: String,
+    directory: &Path,
+    read_original: impl Fn(&str, u64) -> Result<Vec<u8>>,
+) -> Result<Retained> {
+    retained(version, |name, maximum| {
         if name == PROVENANCE {
             read_file(&directory.join(name), maximum)
         } else {
-            originals
-                .get(name)
-                .filter(|bytes| bytes.len() as u64 <= maximum)
-                .cloned()
-                .ok_or_else(|| "Rust runtime notice differs from retained provenance".into())
+            read_original(name, maximum)
         }
     })
 }
