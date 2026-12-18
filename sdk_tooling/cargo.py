@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from . import runtime_notices
+from . import cargo_tools, runtime_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .git_sources import pinned_checkout_root, verify_checkout
@@ -38,7 +38,7 @@ _SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "_
 REGISTRY_NOTICE_INDEX = "registry-notices.json"
 REGISTRY_UPSTREAM_INDEX = "registry-upstream-notices.json"
 REGISTRY_UPSTREAM_DIRECTORY = "RegistryUpstream"
-BUNDLED_RUST_NOTICES = Path(__file__).resolve().with_name("rust-notices")
+BUNDLED_RUST_NOTICES = cargo_tools.source_root() / "sdk_tooling/rust-notices"
 
 
 def build_script_targets(package):
@@ -203,7 +203,8 @@ def _source(value):
     return value
 
 
-def _offline_environment(environment):
+def source_environment(environment):
+    """Remove credentials and Git overrides from Cargo source inspection."""
     env = {
         key: value
         for key, value in environment.items()
@@ -211,12 +212,15 @@ def _offline_environment(environment):
         and key not in ("SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS")
     }
     env.update(
-        CARGO_NET_OFFLINE="true",
         GIT_TERMINAL_PROMPT="0",
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CONFIG_NOSYSTEM="1",
     )
     return env
+
+
+def _offline_environment(environment):
+    return dict(source_environment(environment), CARGO_NET_OFFLINE="true")
 
 
 def git_package_identity(url, revision):

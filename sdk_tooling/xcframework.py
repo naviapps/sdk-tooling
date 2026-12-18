@@ -595,7 +595,7 @@ class XcframeworkBuilder(FfiProduct):
                 raise ValueError(
                     "SDK source or artifact changed during build; staged output was not installed"
                 )
-            final_runtime_files, final_compiler = self.capture_runtime_notices(env)
+            final_runtime_files, final_compiler = self.capture_runtime_notices(env, offline=True)
             if final_compiler != compiler:
                 raise ValueError(
                     "Rust compiler changed during build; staged output was not installed"

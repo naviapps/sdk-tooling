@@ -19,7 +19,8 @@ from sdk_tooling import (
     workspaces,
 )
 from sdk_tooling.artifacts import file_sha256, files, hashes, publish, stage_native
-from sdk_tooling.ffi import CARGO_BUILD_RECEIPT, FfiProduct
+from sdk_tooling.cargo import runtime_notice_files_with_compiler
+from sdk_tooling.ffi import CARGO_BUILD_RECEIPT
 from sdk_tooling.registry_sources import RegistryInputs
 from sdk_tooling.windows import (
     MSVC_TARGETS,
@@ -498,7 +499,7 @@ class WindowsPublicationTests(unittest.TestCase):
             ),
         )
         builder.capture_runtime_notices = Mock(
-            side_effect=lambda env: FfiProduct.capture_runtime_notices(builder, env)
+            side_effect=lambda env, **_: runtime_notice_files_with_compiler(root, env)
         )
         return builder
 
@@ -815,7 +816,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 ),
                 "arm64",
             )
-            self.assertEqual(select_msvc.call_count, 2)
+            self.assertEqual(select_msvc.call_count, 4)
             helper = next(path for path, _ in events if path.stem == "sdk-cargo-build-receipt")
             scanner = next(path for path, _ in events if path.stem == "sdk-windows-pe")
             self.assertEqual(
@@ -1078,6 +1079,9 @@ class WindowsPublicationTests(unittest.TestCase):
         self.assertEqual(builder.capture_runtime_notices.call_count, 2)
         for call in builder.capture_runtime_notices.call_args_list:
             self.assertEqual(call.args[0]["CARGO_TARGET_DIR"], str(result.parent / "target"))
+        self.assertEqual(
+            builder.capture_runtime_notices.call_args_list[-1].kwargs, {"offline": True}
+        )
         notices = builder.capture_notices.return_value
         for call in (initial, recheck):
             self.assertIs(call.args[0], notice_graph)
@@ -1260,6 +1264,7 @@ class WindowsPublicationTests(unittest.TestCase):
                 ) as evidence,
             ):
                 builder.prepare_dependencies.reset_mock()
+                builder.capture_runtime_notices.reset_mock()
                 graph, _ = builder.prepare_dependencies.return_value
                 graph.configure_remaps.return_value = fixture_dependencies(x64)
 
@@ -1279,10 +1284,12 @@ class WindowsPublicationTests(unittest.TestCase):
                         build()
                     builder.prepare_dependencies.assert_not_called()
                     run.assert_not_called()
-                    native_msvc.assert_not_called()
                     evidence.assert_not_called()
                     if host == "x64" or selected_tools != tools:
+                        native_msvc.assert_not_called()
                         probe.assert_not_called()
+                    else:
+                        native_msvc.assert_called_once()
                 else:
                     result = build()
                     self.assertEqual(result.name, "win-x64")
@@ -1318,6 +1325,9 @@ class WindowsPublicationTests(unittest.TestCase):
                         "fixture",
                     )
                     self.assertEqual(native_msvc.call_count, 2)
+                    for call in builder.capture_runtime_notices.call_args_list:
+                        self.assertEqual(call.args[0]["LIB"], "native ARM64 libs")
+                        self.assertEqual(Path(call.args[0]["RUSTC"]), rustc)
                     for call in evidence.call_args_list:
                         self.assertEqual(call.kwargs["cwd"], root)
                         self.assertEqual(call.kwargs["target"], arm64)

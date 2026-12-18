@@ -250,17 +250,23 @@ def _output(builder, architecture, output_root):
     return parent / ("win-" + architecture), target
 
 
-def _cargo_receipt(cwd, environment, expected_sha256, *, target=None):
+def _native_tool_environment(environment):
     if sys.platform == "win32" and environment:
         host = environment.get("VSCMD_ARG_HOST_ARCH", "").lower()
         selected = environment.get("VSCMD_ARG_TGT_ARCH", "").lower()
         if host in MSVC_TARGETS and selected in MSVC_TARGETS and selected != host:
-            # The helper links against host libraries, even for a cross-built DLL.
+            # Host tools link against host libraries, even for a cross-built DLL.
             environment, _ = native_msvc_environment(host, environment)
-            target = MSVC_TARGETS[host]
+    return environment
+
+
+def _cargo_receipt(cwd, environment, expected_sha256, *, target=None):
+    host_environment = _native_tool_environment(environment)
+    if host_environment is not environment:
+        target = MSVC_TARGETS[host_environment["VSCMD_ARG_HOST_ARCH"].lower()]
     return cargo_build_receipt(
         cwd=cwd,
-        env=environment or None,
+        env=host_environment or None,
         target=target,
         expected_sha256=expected_sha256,
     )
@@ -538,7 +544,8 @@ def _built_artifact(
             if expected_tool_inputs is not None and tools_before != expected_tool_inputs:
                 raise ValueError("Native build tooling changed during Windows acceptance")
             toolchain = {"backend": "msvc"}
-            runtime_files, compiler = builder.capture_runtime_notices(env)
+            notice_env = _native_tool_environment(env)
+            runtime_files, compiler = builder.capture_runtime_notices(notice_env)
             if not compiler.report.startswith("rustc " + builder.compiler + " ") or (
                 [line for line in compiler.report.splitlines() if line.startswith("host:")]
                 != [f"host: {compiler_host}"]
@@ -576,7 +583,7 @@ def _built_artifact(
                 receipt_tool = resources.enter_context(
                     _cargo_receipt(
                         builder.root,
-                        env,
+                        notice_env,
                         tools_before[CARGO_BUILD_RECEIPT.as_posix()],
                         target=compiler_host,
                     )
@@ -667,7 +674,9 @@ def _built_artifact(
                     expected_sha256=expected,
                     abi_versions=contract.abi_versions,
                 )
-                runtime_after, compiler_after = builder.capture_runtime_notices(env)
+                runtime_after, compiler_after = builder.capture_runtime_notices(
+                    notice_env, offline=True
+                )
                 if (
                     inputs_for() != inputs
                     or builder.dependency_provenance(

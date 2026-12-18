@@ -164,9 +164,41 @@ fn verifies_compiler_commit_and_library_notice_without_following_links() {
         verified.report,
         format!("rustc {VERSION} (test)\nrelease: {VERSION}\ncommit-hash: {REVISION}\n")
     );
+    fs::create_dir(root.join("legal")).unwrap();
+    fs::rename(root.join("ThirdParty"), root.join("legal/Scoped")).unwrap();
+    let capture = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sdk-rust-runtime"))
+            .arg("legal/Scoped")
+            .arg(&compiler)
+            .current_dir(&root)
+            .output()
+            .unwrap()
+    };
+    let output = capture();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let captured: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files = captured["files"].as_object().unwrap();
+    assert_eq!(files.len(), 5);
+    for (name, bytes) in retained.files.iter() {
+        assert_eq!(files[name], hex::encode(bytes));
+    }
+    assert_eq!(files[LIBRARY_NOTICE], hex::encode(LIBRARY_BYTES));
+    assert_eq!(
+        captured["compiler"],
+        json!({
+            "banner": verified.banner,
+            "version": VERSION,
+            "revision": verified.revision,
+            "sysroot": verified.sysroot,
+            "report": verified.report,
+        })
+    );
 
     fs::write(&compiler, script(&"a".repeat(40))).unwrap();
     assert!(read_compiler(&root, &retained, compiler.as_os_str()).is_err());
+    let output = capture();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
     fs::write(&compiler, script(REVISION)).unwrap();
     let original = root.join("linked-notice");
     fs::rename(&notice, &original).unwrap();

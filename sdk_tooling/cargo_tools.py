@@ -5,7 +5,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .artifacts import file_sha256
+from .artifacts import file_sha256, files
 
 
 def source_root(*, package=None):
@@ -35,9 +35,36 @@ def c_declaration_inputs(*, package=None):
         *((path.relative_to(root).as_posix(), path) for path in (manifest, *sources)),
         ("crates/pinned_tools.rs", root / "crates/pinned_tools.rs"),
     ]
+    return _ordinary_input_hashes(inputs)
+
+
+def runtime_notice_inputs(*, package=None):
+    """Hash the Rust inputs and the catalog actually included in the helper."""
+    root = source_root(package=package)
+    runtime = root / "crates/rust-runtime"
+    bundle_package = root / "sdk_tooling"
+    sources = {
+        root / "Cargo.toml",
+        root / "Cargo.lock",
+        runtime / "Cargo.toml",
+        runtime / "src/lib.rs",
+        runtime / "src/main.rs",
+        *files(runtime / "src"),
+    }
+    inputs = [
+        *((path.relative_to(root).as_posix(), path) for path in sorted(sources)),
+        *(
+            (path.relative_to(bundle_package).as_posix(), path)
+            for path in files(bundle_package / "rust-notices")
+        ),
+    ]
+    return _ordinary_input_hashes(inputs)
+
+
+def _ordinary_input_hashes(inputs):
     result = {}
     for name, path in inputs:
-        if path.resolve(strict=True) != path or not path.is_file():
+        if not path.is_file() or path.resolve(strict=True) != path:
             raise ValueError(f"Rust helper requires ordinary input files: {path}")
         result[name] = file_sha256(path)
     return result

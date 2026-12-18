@@ -1,5 +1,6 @@
 """Shared Rust C ABI product metadata, dependencies and build input provenance."""
 
+import json
 import os
 import re
 import subprocess
@@ -12,14 +13,13 @@ from . import c_abi, cargo_tools, rust_tools
 from .artifacts import files, hashes
 from .c_compiler import compile_c
 from .cargo import (
-    BUNDLED_RUST_NOTICES,
     REGISTRY_NOTICE_INDEX,
     REGISTRY_UPSTREAM_DIRECTORY,
     REGISTRY_UPSTREAM_INDEX,
     CargoDependencies,
     notice_root,
     registry_notice_files,
-    runtime_notice_files_with_compiler,
+    source_environment,
 )
 from .cargo_build import CargoBuildReceipt
 from .git_context import REPOSITORY_VARIABLES_SOURCE
@@ -30,6 +30,7 @@ from .manifest import (
     macos_module,
     native_section_sha256,
 )
+from .runtime_notices import RustCompiler
 
 DARWIN_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 WINDOWS_X64_TARGET = "x86_64-pc-windows-msvc"
@@ -78,8 +79,9 @@ def tool_input_hashes(*platform_sources):
         package / "runtime_notices.py",
     )
     return (
-        hashes([*shared_sources, *files(BUNDLED_RUST_NOTICES), *platform_sources], package)
+        hashes([*shared_sources, *platform_sources], package)
         | hashes(rust_sources, rust_root)
+        | cargo_tools.runtime_notice_inputs(package=package)
         | cargo_tools.c_declaration_inputs(package=package)
     )
 
@@ -250,10 +252,25 @@ class FfiProduct:
             inputs[NATIVE_SECTION_INPUT] = native_section_sha256(self.root)
         return inputs
 
-    def capture_runtime_notices(self, env):
+    def capture_runtime_notices(self, env, *, offline=False):
         """Verify the selected compiler and freeze its original runtime notices."""
         relative = self.notice_root.relative_to(self.root).as_posix()
-        return runtime_notice_files_with_compiler(self.root, env, notice_directory=relative)
+        helper_env = dict(
+            source_environment(env), RUSTUP_AUTO_INSTALL="0", CARGO_ENCODED_RUSTFLAGS=""
+        )
+        if offline:
+            helper_env["CARGO_NET_OFFLINE"] = "true"
+        result = cargo_tools.run(
+            self.root, "rust-runtime", [relative, env["RUSTC"]], env=helper_env, capture_output=True
+        )
+        if result.returncode:
+            message = result.stderr.decode(errors="replace").strip()
+            raise RuntimeError(message or "Rust runtime notice verification failed")
+        captured = json.loads(result.stdout)
+        compiler = captured["compiler"]
+        compiler["sysroot"] = Path(compiler["sysroot"])
+        files = {name: bytes.fromhex(data) for name, data in captured["files"].items()}
+        return files, RustCompiler(**compiler)
 
     def capture_notices(self, graph, runtime_files, *, registry_inputs=None):
         """Freeze source originals and the selected registry notices for distribution."""

@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sdk_tooling import ffi, macos_framework, rust_tools, windows, xcframework
@@ -27,6 +28,53 @@ XCFRAMEWORK_METADATA = (
     '[package.metadata.xcframework]\nbundle-identifier="org.example.fixture"\n'
     '[package.metadata.c-bindings]\nmodule="CFixture"\ngenerated=true\n'
 )
+
+
+class RuntimeCaptureTests(unittest.TestCase):
+    def test_capture_provisions_once_and_rechecks_offline_with_the_same_compiler(self):
+        root = Path.cwd()
+        product = SimpleNamespace(root=root, notice_root=root / "legal/Fixture")
+        compiler = RustCompiler("rustc 1.100.0", "1.100.0", "f" * 40, root, "fixture report\n")
+        files = {"COPYRIGHT-library.html": b"exact bytes\r\n\xff"}
+        result = subprocess.CompletedProcess(
+            [],
+            0,
+            json.dumps(
+                {
+                    "compiler": dict(compiler._asdict(), sysroot=str(root)),
+                    "files": {name: data.hex() for name, data in files.items()},
+                }
+            ).encode(),
+            b"",
+        )
+        environment = {
+            "RUSTC": "selected compiler",
+            "RUSTUP_AUTO_INSTALL": "1",
+            "CARGO_ENCODED_RUSTFLAGS": "fixture flags",
+            "CARGO_REGISTRIES_CRATES_IO_TOKEN": "fixture credential",
+            "SSH_AUTH_SOCK": "fixture socket",
+        }
+        with patch.object(ffi.cargo_tools, "run", return_value=result) as cargo:
+            self.assertEqual(
+                ffi.FfiProduct.capture_runtime_notices(product, environment), (files, compiler)
+            )
+            self.assertEqual(
+                ffi.FfiProduct.capture_runtime_notices(product, environment, offline=True),
+                (files, compiler),
+            )
+        online, offline = cargo.call_args_list
+        for call in (online, offline):
+            self.assertEqual(
+                call.args, (root, "rust-runtime", ["legal/Fixture", "selected compiler"])
+            )
+            helper_env = call.kwargs["env"]
+            self.assertEqual(helper_env["RUSTUP_AUTO_INSTALL"], "0")
+            self.assertEqual(helper_env["CARGO_ENCODED_RUSTFLAGS"], "")
+            self.assertEqual(helper_env["GIT_TERMINAL_PROMPT"], "0")
+            self.assertNotIn("CARGO_REGISTRIES_CRATES_IO_TOKEN", helper_env)
+            self.assertNotIn("SSH_AUTH_SOCK", helper_env)
+        self.assertNotIn("CARGO_NET_OFFLINE", online.kwargs["env"])
+        self.assertEqual(offline.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
 
 
 class NativeInputsTests(unittest.TestCase):
@@ -55,7 +103,7 @@ class NativeInputsTests(unittest.TestCase):
         )
         self.runtime_notices = self.enterContext(
             patch(
-                "sdk_tooling.ffi.runtime_notice_files_with_compiler",
+                "sdk_tooling.ffi.FfiProduct.capture_runtime_notices",
                 return_value=(self.runtime_files, self.compiler),
             )
         )
@@ -896,6 +944,22 @@ class NativeInputsTests(unittest.TestCase):
         for key, path in declaration_sources.items():
             path.write_text(key, encoding="utf-8")
         expected_shared.update(declaration_sources)
+        runtime = tooling / "crates/rust-runtime"
+        (runtime / "src").mkdir(parents=True)
+        runtime_sources = {
+            path.relative_to(tooling).as_posix(): path
+            for path in (
+                tooling / "Cargo.toml",
+                tooling / "Cargo.lock",
+                runtime / "Cargo.toml",
+                runtime / "src/lib.rs",
+                runtime / "src/main.rs",
+            )
+        }
+        for key, path in runtime_sources.items():
+            if not path.exists():
+                path.write_text(key, encoding="utf-8")
+        expected_shared.update(runtime_sources)
         header_source = tooling / C_HEADER_SOURCE
         header_source.write_text("C header parser", encoding="utf-8")
         expected_shared.add(C_HEADER_SOURCE.as_posix())
@@ -916,7 +980,6 @@ class NativeInputsTests(unittest.TestCase):
 
         with (
             patch.object(ffi, "__file__", str(package / "ffi.py")),
-            patch.object(ffi, "BUNDLED_RUST_NOTICES", catalog),
             patch.object(windows, "__file__", str(package / "windows.py")),
             patch.object(windows, "verify_units"),
             patch.object(xcframework, "__file__", str(package / "xcframework.py")),
@@ -1016,12 +1079,20 @@ class NativeInputsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):
                     verify_windows()
                 (package / name).write_text(name, encoding="utf-8")
-            for key, path in declaration_sources.items():
-                path.write_text("new C declarations tool", encoding="utf-8")
+            for key, path in (declaration_sources | runtime_sources).items():
+                value = path.read_bytes()
+                path.write_text("new Rust helper input", encoding="utf-8")
                 self.assertNotEqual(self.builder.tool_inputs()[key], mac_inputs[key])
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):
                     verify_windows()
-                path.write_text(key, encoding="utf-8")
+                path.write_bytes(value)
+            runtime_main = runtime / "src/main.rs"
+            runtime_main.rename(runtime / "main.rs")
+            symlink_or_skip(self, runtime_main, runtime / "main.rs")
+            with self.assertRaisesRegex(ValueError, "Rust helper requires ordinary input files"):
+                self.builder.tool_inputs()
+            runtime_main.unlink()
+            (runtime / "main.rs").rename(runtime_main)
             git_variables.write_text("GIT_WORK_TREE\n", encoding="utf-8")
             self.assertNotEqual(self.builder.tool_inputs(), mac_inputs)
             with self.assertRaisesRegex(ValueError, "sources or build contract"):
@@ -1314,7 +1385,8 @@ class NativeInputsTests(unittest.TestCase):
         self.assertEqual(graph.configure_remaps.call_args.kwargs["sysroot"], self.compiler.sysroot)
         self.assertEqual(self.runtime_notices.call_count, 2)
         for capture in self.runtime_notices.call_args_list:
-            self.assertIs(capture.args[1], build_env)
+            self.assertIs(capture.args[0], build_env)
+        self.assertEqual(self.runtime_notices.call_args_list[-1].kwargs, {"offline": True})
         publish.assert_not_called()
         self.assertEqual(accepted, hashes(files(self.root / "Artifacts"), self.root))
 

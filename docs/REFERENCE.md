@@ -616,8 +616,16 @@ For a local snapshot, retain the three originals and `ThirdParty/Rust/provenance
 During packaging, the builder reads `COPYRIGHT-library.html` from the
 selected compiler's `share/doc/rust` directory and verifies its version, commit,
 size and SHA-256 against the retained provenance. The `rustc` component provides
-this file in a minimal toolchain. Artifact verification uses the receipt without
-running the compiler or downloading Rust source.
+this file in a minimal toolchain. The native macOS and Windows producers run the
+host `sdk-rust-runtime` helper with the SDK's pinned Rust release (1.99 or newer)
+and locked Cargo dependencies before compiling the SDK. This first invocation
+prepares the helper in `target/sdk-tooling` and fills the Cargo dependency cache
+when network access is enabled. The notice recheck before publication uses Cargo
+offline. A fully offline build needs the cached helper dependencies from an
+earlier preparation. Receipts record the
+helper sources, Cargo manifests and lockfile, and the embedded notice catalog.
+Artifact verification uses the receipt without compiling the helper or
+downloading Rust source.
 
 Consumers with their own packaging workflow can reuse the standalone
 `sdk_tooling/runtime_notices.py` module at a pinned revision. Use
