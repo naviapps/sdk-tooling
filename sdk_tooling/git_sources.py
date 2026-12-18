@@ -6,10 +6,11 @@ import re
 import stat
 import tomllib
 from collections.abc import Iterable
-from functools import partial
+from functools import cache, partial
 from pathlib import Path, PurePosixPath
 
 _CARGO_MARKER = PurePosixPath(".cargo-ok")
+_NOTICE_PREFIXES = ("license", "copying", "notice", "copyright")
 
 
 def _relative(name):
@@ -103,20 +104,24 @@ def verify_checkouts(
     ``git(directory, operation, *args)``. Each result contains the verified
     checkout root and only the verified files selected by that request.
     """
-    groups = {}
-    for index, (crate, revision, extras) in enumerate(requests):
-        repository = _checkout_root(crate, revision, partial(git, crate))
-        groups.setdefault((repository, revision), []).append((index, crate, extras))
-
     verified = {}
-    for (repository, revision), group in groups.items():
-        run = partial(git, repository)
-        _require_clean_checkout(run)
+    for repository, revision, run, group in _checkout_groups(requests, git):
         scopes = [(crate, extras) for _, crate, extras in group]
         files, _ = _verify_scopes(repository, revision, run, scopes)
         for (index, _, _), selection in zip(group, files, strict=True):
             verified[index] = (repository, selection)
     return [verified[index] for index in range(len(verified))]
+
+
+def _checkout_groups(requests, git):
+    groups = {}
+    for index, (crate, revision, selection) in enumerate(requests):
+        repository = _checkout_root(crate, revision, partial(git, crate))
+        groups.setdefault((repository, revision), []).append((index, crate, selection))
+    for (repository, revision), group in groups.items():
+        run = partial(git, repository)
+        _require_clean_checkout(run)
+        yield repository, revision, run, group
 
 
 def _checkout_root(crate, revision, git):
@@ -299,66 +304,104 @@ def git_notice_files(
     Paths in the result are relative to the containing workspace. The caller
     supplies Cargo's license-file field and decides whether a notice is required.
     """
-    prefixes = ("license", "copying", "notice", "copyright")
-    workspace = crate
-    workspace_notices = set()
-    observed_manifests = {}
-    explicit_notice = None
+    (notices,) = git_notice_files_batch(
+        [(crate, revision, license_file)], git=lambda _, operation, *args: git(operation, *args)
+    )
+    return notices
 
-    def extra_paths(repository):
-        nonlocal workspace, explicit_notice
-        manifests = [
-            PurePosixPath(parent.relative_to(repository).as_posix()) / "Cargo.toml"
-            for parent in crate.parents
-            if parent.is_relative_to(repository)
-        ]
-        for relative in manifests:
-            path = _ordinary_file(repository, relative, missing_ok=True)
-            data = path.read_bytes() if path is not None else None
-            observed_manifests[relative.as_posix()] = data
-            if data is not None and "workspace" in tomllib.loads(data.decode("utf-8")):
-                workspace = path.parent
-                break
 
-        relative_workspace = workspace.relative_to(repository)
-        tree = (
-            revision if workspace == repository else f"{revision}:{relative_workspace.as_posix()}"
-        )
+def git_notice_files_batch(
+    requests: Iterable[tuple[Path, str, str | None]], *, git
+) -> list[dict[str, bytes]]:
+    """Select Git notices in request order using one verification per checkout.
+
+    Requests contain a crate directory, its locked revision and Cargo's optional
+    license-file field. The caller supplies an isolated ``git(directory,
+    operation, *args)``. Each result uses the same workspace-relative paths as
+    ``git_notice_files``.
+    """
+    notices = {}
+    for repository, revision, run, group in _checkout_groups(requests, git):
+        files = _verify_notice_group(repository, revision, run, group)
+        for (index, _, _), selection in zip(group, files, strict=True):
+            notices[index] = selection
+    return [notices[index] for index in range(len(notices))]
+
+
+def _verify_notice_group(repository, revision, git, group):
+    @cache
+    def manifest(relative):
+        path = _ordinary_file(repository, relative, missing_ok=True)
+        if path is None:
+            return None, False
+        data = path.read_bytes()
+        return data, "workspace" in tomllib.loads(data.decode("utf-8"))
+
+    @cache
+    def workspace_notices(workspace):
+        tree = revision if workspace == PurePosixPath(".") else f"{revision}:{workspace.as_posix()}"
         entries = git("Git workspace notices", "ls-tree", "-z", "--full-tree", tree)
+        notices = set()
         for entry in filter(None, entries.split(b"\0")):
             fields, raw_name = entry.split(b"\t", 1)
             name = raw_name.decode("utf-8")
-            if fields.split()[1] == b"blob" and name.lower().startswith(prefixes):
-                workspace_notices.add((relative_workspace / name).as_posix())
+            if fields.split()[1] == b"blob" and name.lower().startswith(_NOTICE_PREFIXES):
+                notices.add((workspace / name).as_posix())
+        return notices
 
-        if license_file:
-            path = crate / license_file
-            normalized = Path(os.path.abspath(path))
-            if not normalized.is_relative_to(workspace) or path.resolve() != normalized:
-                raise ValueError("Unsafe upstream notice")
-            explicit_notice = normalized.relative_to(repository).as_posix()
-
-        return (
-            workspace_notices
-            | {manifest.as_posix() for manifest in manifests}
-            | ({explicit_notice} if explicit_notice is not None else set())
+    scopes = []
+    project_notices = []
+    for _, crate, license_file in group:
+        extras, project = _notice_scope(
+            repository, crate, license_file, manifest, workspace_notices
         )
+        scopes.append((crate, extras))
+        project_notices.append(project)
+    files, _ = _verify_scopes(repository, revision, git, scopes)
+    return [project(selection) for project, selection in zip(project_notices, files, strict=True)]
 
-    repository, verified = verify_checkout(crate, revision, git, extra_paths=extra_paths)
-    if any(verified.get(name) != data for name, data in observed_manifests.items()):
-        raise ValueError("Git source bytes differ from the manifest used to select notices")
-    if explicit_notice is not None and explicit_notice not in verified:
-        raise ValueError("Upstream license-file is missing from its verified Git source")
 
+def _notice_scope(repository, crate, license_file, manifest, workspace_notices):
     crate_prefix = PurePosixPath(crate.relative_to(repository).as_posix())
-    workspace_prefix = PurePosixPath(workspace.relative_to(repository).as_posix())
-    files = {}
-    for name, data in sorted(verified.items()):
-        path = PurePosixPath(name)
-        if (
-            name == explicit_notice
-            or name in workspace_notices
-            or (path.is_relative_to(crate_prefix) and path.name.lower().startswith(prefixes))
-        ):
-            files[path.relative_to(workspace_prefix).as_posix()] = data
-    return files
+    workspace = crate_prefix
+    manifests = [parent / "Cargo.toml" for parent in crate_prefix.parents]
+    observed = {}
+    for relative in manifests:
+        data, is_workspace = manifest(relative)
+        observed[relative.as_posix()] = data
+        if is_workspace:
+            workspace = relative.parent
+            break
+
+    notices = workspace_notices(workspace)
+    explicit = None
+    if license_file:
+        path = crate / license_file
+        normalized = Path(os.path.abspath(path))
+        if not normalized.is_relative_to(repository / workspace) or path.resolve() != normalized:
+            raise ValueError("Unsafe upstream notice")
+        explicit = normalized.relative_to(repository).as_posix()
+
+    def project(verified):
+        if any(verified.get(name) != data for name, data in observed.items()):
+            raise ValueError("Git source bytes differ from the manifest used to select notices")
+        if explicit is not None and explicit not in verified:
+            raise ValueError("Upstream license-file is missing from its verified Git source")
+        files = {}
+        for name, data in sorted(verified.items()):
+            path = PurePosixPath(name)
+            if (
+                name == explicit
+                or name in notices
+                or (
+                    path.is_relative_to(crate_prefix)
+                    and path.name.lower().startswith(_NOTICE_PREFIXES)
+                )
+            ):
+                files[path.relative_to(workspace).as_posix()] = data
+        return files
+
+    extras = notices | {name.as_posix() for name in manifests}
+    if explicit is not None:
+        extras.add(explicit)
+    return extras, project

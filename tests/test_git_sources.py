@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from sdk_tooling.git_sources import (
     git_notice_files,
+    git_notice_files_batch,
     pinned_checkout_root,
     verify_checkout,
     verify_checkouts,
@@ -159,6 +160,15 @@ class BatchedCheckoutTests(unittest.TestCase):
         self.commands.append((cwd, arguments))
         return inspection_runner(cwd, os.environ)(operation, *arguments)
 
+    def commit_files(self, files):
+        for name, data in files.items():
+            path = self.repository / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        fixture_git(self.repository, "add", "--", *files)
+        fixture_git(self.repository, "commit", "--quiet", "-m", "Notices")
+        return fixture_git(self.repository, "rev-parse", "HEAD")
+
     def test_reads_the_union_once_and_returns_only_each_crates_selection(self):
         reads = Counter()
         read_bytes = Path.read_bytes
@@ -238,6 +248,122 @@ class BatchedCheckoutTests(unittest.TestCase):
         second, _, extras = self.requests[1]
         with self.assertRaisesRegex(ValueError, "differs from its locked revision"):
             verify_checkouts([self.requests[0], (second, wrong_pin, extras)], self.git)
+
+    def test_notice_batch_shares_discovery_and_reads_but_preserves_crate_ownership(self):
+        originals = {
+            "LICENSE": b"Workspace license\r\n",
+            "crates/first/NOTICE": b"First crate notice\r\n",
+            "crates/second/vendor/COPYRIGHT": b"Second crate copyright\r\n",
+            "sibling/NOTICE": b"Unselected notice\n",
+        }
+        revision = self.commit_files(originals)
+        first = self.repository / "crates/first"
+        second = self.repository / "crates/second"
+        requests = [
+            (first, revision, "../../legal/NOTICE"),
+            (second, revision, "../../LICENSE"),
+            (first, revision, None),
+        ]
+        reads = Counter()
+        read_bytes = Path.read_bytes
+
+        def read(path):
+            reads[path.relative_to(self.repository).as_posix()] += 1
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", read):
+            notices = git_notice_files_batch(requests, git=self.git)
+        self.assertEqual(
+            Counter((cwd, args[0]) for cwd, args in self.commands),
+            {
+                (first, "rev-parse"): 2,
+                (second, "rev-parse"): 1,
+                (self.repository, "status"): 1,
+                (self.repository, "ls-tree"): 1,
+                (self.repository, "--literal-pathspecs"): 1,
+            },
+        )
+        expected_paths = [
+            ["LICENSE", "crates/first/NOTICE", "legal/NOTICE"],
+            ["LICENSE", "crates/second/vendor/COPYRIGHT"],
+            ["LICENSE", "crates/first/NOTICE"],
+        ]
+        self.assertEqual([list(files) for files in notices], expected_paths)
+        self.assertEqual(
+            notices,
+            [
+                {path: (self.originals | originals)[path] for path in paths}
+                for paths in expected_paths
+            ],
+        )
+        self.assertEqual(
+            notices,
+            [
+                git_notice_files(crate, pin, license_file, git=inspection_runner(crate, os.environ))
+                for crate, pin, license_file in requests
+            ],
+        )
+        self.assertEqual(reads["Cargo.toml"], 2)  # Once for discovery, once for verification.
+        self.assertEqual(reads["LICENSE"], 1)
+        self.assertEqual(reads["crates/first/NOTICE"], 1)
+        self.assertEqual(reads["legal/NOTICE"], 1)
+        self.assertNotIn("sibling/NOTICE", reads)
+
+    def test_nearest_workspace_controls_paths_and_explicit_license(self):
+        originals = {
+            "LICENSE": b"Outer license\n",
+            "nested/Cargo.toml": b'[workspace]\nmembers = ["member"]\n',
+            "nested/member/NOTICE": b"Nested notice\n",
+        }
+        revision = self.commit_files(originals)
+        outer = self.repository / "crates/first"
+        nested = self.repository / "nested/member"
+        notices = git_notice_files_batch(
+            [(outer, revision, None), (nested, revision, "NOTICE")], git=self.git
+        )
+        self.assertEqual(
+            notices, [{"LICENSE": b"Outer license\n"}, {"member/NOTICE": b"Nested notice\n"}]
+        )
+        self.assertEqual(
+            [args[-1] for _, args in self.commands if args[0] == "ls-tree"],
+            [revision, f"{revision}:nested"],
+        )
+        for path, message in (
+            ("../../LICENSE", "Unsafe upstream notice"),
+            ("MISSING", "license-file is missing"),
+        ):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, message):
+                git_notice_files_batch(
+                    [(outer, revision, None), (nested, revision, path)], git=self.git
+                )
+
+    def test_no_ancestor_workspace_keeps_notice_paths_relative_to_crate(self):
+        revision = self.commit_files(
+            {
+                "Cargo.toml": b'[package]\nname = "outer"\n',
+                "LICENSE": b"Unrelated outer license\n",
+                "crates/first/NOTICE": b"Crate notice\n",
+            }
+        )
+        crate = self.repository / "crates/first"
+        self.assertEqual(
+            git_notice_files_batch([(crate, revision, None)], git=self.git),
+            [{"NOTICE": b"Crate notice\n"}],
+        )
+
+    def test_notice_batch_rejects_manifest_bytes_that_changed_after_discovery(self):
+        path = self.repository / "Cargo.toml"
+        fixture_git(self.repository, "update-index", "--assume-unchanged", path.name)
+        path.write_bytes(b'[package]\nname = "fixture"\n')
+
+        def git(cwd, operation, *arguments):
+            if operation == "Git source tree":
+                path.write_bytes(self.originals[path.name])
+            return self.git(cwd, operation, *arguments)
+
+        requests = [(crate, pin, None) for crate, pin, _ in self.requests]
+        with self.assertRaisesRegex(ValueError, "manifest used to select notices"):
+            git_notice_files_batch(requests, git=git)
 
 
 class InheritedNoticeTests(unittest.TestCase):
