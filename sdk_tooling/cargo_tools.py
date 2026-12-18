@@ -1,5 +1,6 @@
 """Run locked Rust development commands from the checkout or packaged sources."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -45,6 +46,11 @@ def registry_inputs(*, package=None):
     sources = {
         root / "Cargo.toml",
         root / "Cargo.lock",
+        root / "rust-toolchain.toml",
+        root / "crates/c_header.rs",
+        root / "crates/pe_header.rs",
+        root / "crates/windows-pe/Cargo.toml",
+        root / "crates/windows-pe/src/lib.rs",
         directory / "Cargo.toml",
         directory / "src/lib.rs",
         directory / "src/main.rs",
@@ -87,27 +93,49 @@ def _ordinary_input_hashes(inputs):
     return result
 
 
-def run(root, crate, arguments, *, env=None, target="host-tuple", target_dir=None, **process):
-    environment = os.environ if env is None else env
-    cargo = shutil.which("cargo", path=environment.get("PATH"))
+def _command(root, crate, command, *, env, target, target_dir):
+    cargo = shutil.which("cargo", path=env.get("PATH"))
     if cargo is None:
         raise ValueError("Put the SDK's pinned Cargo on PATH")
-    return subprocess.run(
-        [
-            Path(cargo).absolute(),
-            "run",
-            "--quiet",
-            "--locked",
-            "--target",
-            target,
-            "--target-dir",
-            root / "target" / "sdk-tooling" if target_dir is None else target_dir,
-            "--manifest-path",
-            manifest_path(crate),
-            "--",
-            *arguments,
-        ],
+    return [
+        Path(cargo).absolute(),
+        command,
+        "--quiet",
+        "--locked",
+        *(("--target", target) if target is not None else ()),
+        "--target-dir",
+        root / "target" / "sdk-tooling" if target_dir is None else target_dir,
+        "--manifest-path",
+        manifest_path(crate),
+    ]
+
+
+def run(root, crate, arguments, *, env=None, target="host-tuple", target_dir=None, **process):
+    environment = os.environ if env is None else env
+    command = _command(root, crate, "run", env=environment, target=target, target_dir=target_dir)
+    return subprocess.run([*command, "--", *arguments], cwd=root, env=environment, **process)
+
+
+def build_executable(root, crate, binary, *, env, target="host-tuple", target_dir=None):
+    """Build a locked host tool once and return its executable for direct requests."""
+    command = _command(root, crate, "build", env=env, target=target, target_dir=target_dir)
+    result = subprocess.run(
+        [*command, "--bin", binary, "--message-format=json"],
         cwd=root,
-        env=environment,
-        **process,
+        env=env,
+        capture_output=True,
     )
+    if result.returncode:
+        raise RuntimeError(f"Could not build the SDK Tooling helper {binary}")
+    paths = []
+    for line in result.stdout.splitlines():
+        message = json.loads(line)
+        if (
+            message.get("reason") == "compiler-artifact"
+            and message["target"]["name"] == binary
+            and message["executable"]
+        ):
+            paths.append(Path(message["executable"]))
+    if len(paths) != 1 or not paths[0].is_absolute() or not paths[0].is_file():
+        raise ValueError(f"Cargo did not produce one SDK Tooling executable for {binary}")
+    return paths[0]

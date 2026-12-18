@@ -1,7 +1,7 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_notices, capture_snapshot, native_output_inventory,
-    prepare_native, read_workspace_lock, require_remote_source, resolve_git_checkouts,
-    verify_inherited_notice, verify_retained, verify_selected_notices,
+    PackageRequest, Result, admit_windows_rust, capture_notices, capture_snapshot,
+    native_output_inventory, prepare_native, read_workspace_lock, require_remote_source,
+    resolve_git_checkouts, verify_inherited_notice, verify_retained, verify_selected_notices,
 };
 use serde::Deserialize;
 use std::{
@@ -61,6 +61,15 @@ fn run() -> Result<()> {
             notice_directory(directory)?,
         );
     }
+    if matches!(args.as_slice(), [command] if command == "windows-rust") {
+        let mut input = Vec::new();
+        io::stdin().lock().read_to_end(&mut input)?;
+        let admitted = admit_windows_rust(&input)?;
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &admitted)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
     let mode = match args.as_slice() {
         [] => Mode::Verify,
         [command] if command == "verify-selected-notices" => Mode::VerifySelectedNotices,
@@ -81,7 +90,8 @@ fn run() -> Result<()> {
                     "[verify-selected-notices | resolve-git-checkouts | capture notice-directory | ",
                     "snapshot [notice-directory] | ",
                     "prepare-native [notice-directory]] < request.json\n",
-                    "       sdk-cargo-registry verify-inherited-notice revision upstream upstream-revision notice-directory",
+                    "       sdk-cargo-registry verify-inherited-notice revision upstream upstream-revision notice-directory\n",
+                    "       sdk-cargo-registry windows-rust < request.json",
                 )
                     .into(),
             );

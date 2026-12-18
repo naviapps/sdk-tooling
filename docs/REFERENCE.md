@@ -764,8 +764,10 @@ Run `sdk-tooling windows-rust` from a clean SDK checkout or an exact source
 capture on an owned Windows worker. The `[checks.windows_rust]` declaration in
 `sdk-tooling.toml` gives the receipt `name`, Cargo `check` and `build` argument
 arrays, and executable paths relative to Cargo's x64 target directory. The
-gate fetches the locked graph and runs offline Clippy and tests. It builds
-the selected fixtures in a fresh target directory and verifies their x64 binaries.
+gate builds SDK Tooling's locked Rust helper once, using the host Rust target.
+The helper validates the declaration, captures source and fixture hashes, and
+checks x64 PE machines. The gate fetches the SDK's locked graph, runs offline
+Clippy and tests, and builds the selected fixtures in a fresh target directory.
 
 The gate stages a single executable in a directory of its own and runs it
 without arguments. Set `static_crt = true` to add the static CRT flag to the
@@ -974,8 +976,9 @@ following argument array to the distribution plan after Rust setup.
 
 For a standalone run, point `cargo fetch --locked --manifest-path` at
 `crates/cargo-registry/Cargo.toml` in a checkout of the selected Tooling revision.
-The Windows `windows-rust` command also needs this preparation when its
-`git_dependencies` list is set.
+The Windows `windows-rust` command builds the same helper before reading its
+declaration. Prepare the helper's locked dependencies before running the gate
+with network access disabled.
 
 An SDK that retains a notice directory from one of those same Git packages can
 declare `rust_inherited_notice = {package = "support-crate", directory = "ThirdParty/Example"}`

@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
+from sdk_tooling import cargo_tools
 from sdk_tooling import windows_rust_acceptance as driver
 from sdk_tooling.__main__ import main
 from sdk_tooling.adapters import support_inputs
@@ -25,8 +26,24 @@ X64_PE = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0\x64\x86"
 REPORT = b'{"status":"passed","steps":["geometry","lifecycle"]}'
 
 
+def setUpModule():
+    root = cargo_tools.source_root()
+    global native_validator
+    native_validator = cargo_tools.build_executable(
+        root,
+        "cargo-registry",
+        "sdk-cargo-registry",
+        env=os.environ,
+        target=None,
+        target_dir=root / "target",
+    )
+
+
 class WindowsRustAcceptanceTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(
+            patch.object(driver.cargo_tools, "build_executable", return_value=native_validator)
+        )
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.environment = {
             "GITHUB_SHA": COMMIT,
@@ -388,12 +405,13 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                         report.mkdir()
                         (report / "result.json").write_bytes(REPORT)
 
-                def verify_pins(root, pins, *, target, environment):
+                def verify_pins(root, pins, *, target, environment, inspect):
                     actions.append("git pins")
                     self.assertEqual(root, tree)
                     self.assertEqual(pins, {"sdk": pin, "sdk-windows": pin})
                     self.assertEqual(target, TARGET)
                     self.assertEqual(environment["RUSTUP_AUTO_INSTALL"], "0")
+                    self.assertTrue(callable(inspect))
                     if failure == "pin mismatch":
                         raise ValueError(failure)
 
@@ -402,9 +420,6 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                     patch.object(driver.subprocess, "run", side_effect=run),
                     patch.object(driver.platform, "platform", return_value="Windows-fixture"),
                     patch.object(driver, "locked_git_checkouts", side_effect=verify_pins),
-                    patch.object(
-                        driver.artifacts, "file_sha256", wraps=driver.artifacts.file_sha256
-                    ) as hash_file,
                     patch.dict(
                         os.environ, {"GIT_DIR": "/elsewhere", "Git_Work_Tree": "/elsewhere"}
                     ),
@@ -433,14 +448,6 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                                     name: hashlib.sha256(data).hexdigest()
                                     for name, data in fixture_bytes.items()
                                 },
-                            )
-                            self.assertCountEqual(
-                                [
-                                    entry.args[0].name
-                                    for entry in hash_file.call_args_list
-                                    if entry.args[0].parent.name == "consumer"
-                                ],
-                                [CONTROLLER, CHILD],
                             )
                             expected.append("desktop")
                 self.assertEqual(actions, expected)
@@ -675,18 +682,6 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                 driver.accept_manifest(self.root, environment, desktop=True)
         self.select_environment.assert_not_called()
 
-    def test_rejects_unsafe_or_untyped_probe_declarations(self):
-        self.declare_probe_workspace(rust_consumer=False)
-        settings = (self.root / "sdk-tooling.toml").read_text(encoding="utf-8")
-        for declaration in (
-            settings.replace(INPUT_PROBE, "../input_probe.exe"),
-            settings.replace(INPUT_PROBE, "release/examples/input_probe.cmd"),
-            settings.replace('["--owned-desktop"]', '"--owned-desktop"'),
-            settings.replace('["--owned-desktop"]', "[false]"),
-        ):
-            with self.subTest(declaration=declaration), self.assertRaises(ValueError):
-                driver._config(self.root, declaration)
-
     def test_declared_probes_reject_other_pe_architectures_before_execution(self):
         self.declare_probe_workspace(rust_consumer=False)
         commands, _ = self.simulate_probes(bad_abi=True)
@@ -775,22 +770,15 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
                     self.environment.update(
                         GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted"
                     )
-                with patch.object(
-                    driver.artifacts, "file_sha256", wraps=driver.artifacts.file_sha256
-                ) as hash_file:
-                    receipt = driver.accept_manifest(
-                        self.root, self.environment, packaged_desktop=packaged
-                    )
+                receipt = driver.accept_manifest(
+                    self.root, self.environment, packaged_desktop=packaged
+                )
                 self.assertEqual(
                     [command[1] for command in commands[:4]], ["fetch", "clippy", "test", "build"]
                 )
                 (executable,) = commands[4]
                 self.assertFalse(executable.parent.parent.exists())
                 self.assertEqual(commands[5:], [(executable, "--verify-msix")] if packaged else [])
-                self.assertEqual(
-                    hash_file.call_args_list.count(call(executable)),
-                    2 if packaged else 1,
-                )
                 evidence = json.loads(receipt.read_bytes())
                 self.assertEqual(evidence["source"], COMMIT)
                 self.assertEqual(evidence["workspaceFingerprint"], FINGERPRINT)
@@ -805,16 +793,17 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
     def test_single_fixture_rejects_a_staged_non_x64_pe_before_execution(self):
         self.declare_single_fixture()
         commands = self.simulate_single_fixture()
-        stage_file = driver.artifacts.stage_file
+        request = driver._NativeAcceptance.request
 
-        def replace_staged_pe(source, destination, **options):
-            digest = stage_file(source, destination, **options)
-            destination.write_bytes(X64_PE[:-2] + struct.pack("<H", 0xAA64))
-            return digest
+        def corrupt_staged_pe(native, operation, **arguments):
+            result = request(native, operation, **arguments)
+            if operation == "fixtures":
+                Path(result["paths"][0]).write_bytes(X64_PE[:-2] + struct.pack("<H", 0xAA64))
+            return result
 
         with (
-            patch.object(driver.artifacts, "stage_file", side_effect=replace_staged_pe),
-            self.assertRaisesRegex(ValueError, "Expected target-native x64"),
+            patch.object(driver._NativeAcceptance, "request", corrupt_staged_pe),
+            self.assertRaisesRegex(ValueError, "fixture executables changed"),
         ):
             driver.accept_manifest(self.root, self.environment)
         self.assertEqual(len(commands), 4)
@@ -872,23 +861,6 @@ class WindowsRustAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--packaged-desktop requires"):
             driver.accept_manifest(self.root, self.environment, packaged_desktop=True)
         self.select_environment.assert_not_called()
-
-    def test_single_fixture_rejects_mixed_or_unsafe_declarations(self):
-        manifest = self.declare_single_fixture()
-        settings = manifest.read_text(encoding="utf-8")
-        for invalid, error in (
-            (
-                settings + 'controller = "release/other.exe"\n',
-                "Declare one Windows Rust executable",
-            ),
-            (
-                settings + "desktop_report = true\n",
-                "desktop report requires a controller and target",
-            ),
-            (settings.replace(f"release/examples/{SINGLE}", f"../{SINGLE}"), "relative .exe path"),
-        ):
-            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, error):
-                driver._config(self.root, invalid)
 
     def test_cli_selects_packaged_desktop_acceptance(self):
         with (

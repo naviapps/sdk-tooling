@@ -28,6 +28,7 @@ include = [
   "/ci/run_sdk_tooling.py",
   "/Cargo.toml",
   "/Cargo.lock",
+  "/rust-toolchain.toml",
   "/crates",
   "/.dprint.json",
   "/.swiftlint.yml",
@@ -43,4 +44,5 @@ include = ["/sdk_tooling"]
 "sdk_tooling/rust-notices" = "sdk_tooling/rust-source/sdk_tooling/rust-notices"
 "Cargo.toml" = "sdk_tooling/rust-source/Cargo.toml"
 "Cargo.lock" = "sdk_tooling/rust-source/Cargo.lock"
+"rust-toolchain.toml" = "sdk_tooling/rust-source/rust-toolchain.toml"
 "crates" = "sdk_tooling/rust-source/crates"

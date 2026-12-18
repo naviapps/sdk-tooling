@@ -10,12 +10,15 @@ rust-version = "1.99"
 caseless = "0.2.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
+sdk-windows-pe = { path = "../windows-pe" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.11"
 tar = { version = "0.4.47", default-features = false }
-toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
-
-[dev-dependencies]
 tempfile = "3.27"
+toml = { version = "1.2", default-features = false, features = [
+  "parse",
+  "preserve_order",
+  "serde",
+] }

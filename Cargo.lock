@@ -384,6 +384,7 @@ dependencies = [
  "caseless",
  "flate2",
  "hex",
+ "sdk-windows-pe",
  "serde",
  "serde_json",
  "sha1",

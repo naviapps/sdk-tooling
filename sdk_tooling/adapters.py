@@ -133,6 +133,7 @@ def support_inputs(root=None):
             hashes(tooling, _TOOLING_ROOT)
             | hashes((rust_root / name for name in rust_helpers), rust_root)
             | cargo_tools.c_declaration_inputs(package=package)
+            | cargo_tools.registry_inputs(package=package)
         ).items()
     }
     declarations = [root / name for name in (MANIFEST, "mise.toml") if (root / name).is_file()]

@@ -21,6 +21,7 @@ mod native_outputs;
 mod remote;
 mod retained;
 mod snapshot;
+mod windows_acceptance;
 mod workspace;
 
 pub use git_build::{
@@ -41,6 +42,8 @@ pub use retained::{
 };
 #[doc(hidden)]
 pub use snapshot::{capture_snapshot, prepare_native, verify_selected_notices};
+#[doc(hidden)]
+pub use windows_acceptance::admit_windows_rust;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
