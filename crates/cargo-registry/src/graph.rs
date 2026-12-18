@@ -1,4 +1,4 @@
-use crate::{Result, inspection::capture};
+use crate::{Lock, Result, inspection::capture};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -219,6 +219,41 @@ pub fn select_graphs(root: &Path, input: &[u8]) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&select(root, root, request)?)?)
 }
 
+/// Select one normal and build graph and admit its workspace and Git lock identities.
+/// Provide the canonical workspace root and the output of locked, platform-filtered Cargo
+/// metadata for each target. Registry archive admission belongs to the notice renderer.
+pub fn select_locked_graph_from_metadata<'a>(
+    root: &Path,
+    lock: &[u8],
+    roots: &[&str],
+    documents: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+) -> Result<Vec<u8>> {
+    let mut metadata = BTreeMap::new();
+    for (target, document) in documents {
+        let Entry::Vacant(entry) = metadata.entry(target.to_owned()) else {
+            return Err("Duplicate Cargo metadata target".into());
+        };
+        entry.insert(parse_metadata(root, document)?);
+    }
+    let selection = Selection {
+        roots: roots.iter().map(|root| (*root).to_owned()).collect(),
+        targets: metadata.keys().cloned().collect(),
+    };
+    let graph = select_graph(selection, &index_targets(&metadata))?;
+    let lock = Lock::parse(lock)?;
+    let index = lock.index();
+    for package in &graph.packages {
+        let source = match package.descriptor.get("source") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(source)) if source.starts_with("git+") => Some(source.as_str()),
+            Some(Value::String(_)) => continue,
+            _ => return Err("Invalid Cargo package source".into()),
+        };
+        index.package((&package.name, &package.version, source))?;
+    }
+    Ok(serde_json::to_vec(&graph)?)
+}
+
 pub(super) fn select(
     root: &Path,
     cwd: &Path,
@@ -236,34 +271,41 @@ pub(super) fn select(
         (None, Some(cargo)) => cargo.read(root, cwd, &selections)?,
         _ => return Err("Select exactly one source of Cargo metadata".into()),
     };
-    let targets: BTreeMap<_, _> = metadata
+    let targets = index_targets(&metadata);
+    selections
+        .into_iter()
+        .map(|selection| select_graph(selection, &targets))
+        .collect()
+}
+
+fn index_targets(metadata: &BTreeMap<String, Metadata>) -> BTreeMap<&str, Target<'_>> {
+    metadata
         .iter()
         .map(|(name, metadata)| (name.as_str(), Target::from(metadata)))
-        .collect();
-    let mut graphs = Vec::new();
-    for selection in selections {
-        if selection.roots.is_empty() || selection.targets.is_empty() {
-            return Err("Select package names and at least one target".into());
-        }
-        let mut graph = Graph {
-            selection,
-            packages: Vec::new(),
-            workspace: BTreeSet::new(),
-            features: BTreeMap::new(),
-        };
-        let mut selected = HashMap::new();
-        for name in graph.selection.targets.clone() {
-            let (&name, target) = targets
-                .get_key_value(name.as_str())
-                .ok_or("Missing Cargo metadata for selected target")?;
-            graph.add_target(&mut selected, name, target)?;
-        }
-        graph
-            .packages
-            .sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
-        graphs.push(graph);
+        .collect()
+}
+
+fn select_graph(selection: Selection, targets: &BTreeMap<&str, Target<'_>>) -> Result<Graph> {
+    if selection.roots.is_empty() || selection.targets.is_empty() {
+        return Err("Select package names and at least one target".into());
     }
-    Ok(graphs)
+    let mut graph = Graph {
+        selection,
+        packages: Vec::new(),
+        workspace: BTreeSet::new(),
+        features: BTreeMap::new(),
+    };
+    let mut selected = HashMap::new();
+    for name in graph.selection.targets.clone() {
+        let (&name, target) = targets
+            .get_key_value(name.as_str())
+            .ok_or("Missing Cargo metadata for selected target")?;
+        graph.add_target(&mut selected, name, target)?;
+    }
+    graph
+        .packages
+        .sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
+    Ok(graph)
 }
 
 fn parse_metadata(root: &Path, document: &[u8]) -> std::result::Result<Metadata, &'static str> {

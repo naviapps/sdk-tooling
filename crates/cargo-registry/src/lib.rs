@@ -32,7 +32,7 @@ pub use git_build::{
 #[doc(hidden)]
 pub use git_consumer::{resolve_git_checkouts, verify_inherited_notice};
 #[doc(hidden)]
-pub use graph::select_graphs;
+pub use graph::{select_graphs, select_locked_graph_from_metadata};
 #[doc(hidden)]
 pub use native_outputs::native_output_inventory;
 #[doc(hidden)]

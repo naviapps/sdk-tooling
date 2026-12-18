@@ -1,7 +1,8 @@
 use flate2::{Compression, write::GzEncoder};
 use sdk_cargo_registry::{
-    Notice, NoticeScope, PackageRequest, Result, RetainedNoticeDocument, verify, verify_retained,
-    verify_with_notice_scope, verify_with_retained_notices,
+    Notice, NoticeScope, PackageRequest, Result, RetainedNoticeDocument, select_graphs,
+    select_locked_graph_from_metadata, verify, verify_retained, verify_with_notice_scope,
+    verify_with_retained_notices,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -148,6 +149,52 @@ fn selects_native_and_notice_graphs_from_locked_local_cargo_metadata() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(!root.join("target").exists());
+}
+
+#[test]
+fn selects_the_same_graph_from_raw_and_embedded_metadata() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let metadata = |feature: &str| {
+        json!({
+            "workspace_root": root,
+            "workspace_members": ["fixture"],
+            "packages": [{"id": "fixture", "name": "fixture", "version": "0.1.0"}],
+            "resolve": {"nodes": [{"id": "fixture", "deps": [], "features": [feature]}]},
+        })
+        .to_string()
+    };
+    let macos = metadata("macos");
+    let windows = metadata("windows");
+    let documents = [("macos", macos.as_bytes()), ("windows", windows.as_bytes())];
+    let selected = select_locked_graph_from_metadata(
+        &root,
+        b"[[package]]\nname = 'fixture'\nversion = '0.1.0'\n",
+        &["fixture"],
+        documents,
+    )
+    .unwrap();
+    let embedded = json!({
+        "metadata": {"macos": macos, "windows": windows},
+        "selections": [{"roots": ["fixture"], "targets": ["macos", "windows"]}],
+    });
+    let embedded = select_graphs(&root, &serde_json::to_vec(&embedded).unwrap()).unwrap();
+    let selected: Value = serde_json::from_slice(&selected).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&embedded).unwrap(),
+        json!([selected])
+    );
+    assert_eq!(
+        selected["features"]["fixture"],
+        json!({"macos": ["macos"], "windows": ["windows"]}),
+    );
+    let duplicate = [documents[0], documents[0]];
+    assert_eq!(
+        select_locked_graph_from_metadata(&root, b"", &["fixture"], duplicate)
+            .unwrap_err()
+            .to_string(),
+        "Duplicate Cargo metadata target",
+    );
 }
 
 fn json_output(output: Output) -> Value {
