@@ -471,8 +471,12 @@ def _run_rust(
             ).stdout.strip(),
             target,
         )
+    # Check producer cleanliness with its host Git ignores. The client's Cargo cache
+    # and Git configuration continue to use the isolated workspace.
     inspection_env = dict(os.environ) | {
-        key: value for key, value in env.items() if not key.startswith("GIT_")
+        key: value
+        for key, value in env.items()
+        if not key.startswith("GIT_") and key != "XDG_CONFIG_HOME"
     }
     inspection_build = work / "inspection-target"
     if require_dependency_head and git_dependencies_from_lock:

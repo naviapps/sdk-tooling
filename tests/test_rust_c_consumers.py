@@ -154,6 +154,11 @@ class InstalledConsumersTests(unittest.TestCase):
         )
         self.rust_fixture(root)
         producer, tree = workspace._source_revision(root, None)
+        host_config = self.directory("host-config")
+        (host_config / "git").mkdir()
+        (host_config / "git" / "ignore").write_text("/local-editor/\n", encoding="utf-8")
+        (root / "local-editor").mkdir()
+        (root / "local-editor" / "session").touch()
         sources = {
             "configuration-storage": f"git+{GIT_URL}?rev={producer}#{producer}",
             "dependency": extra,
@@ -195,6 +200,10 @@ class InstalledConsumersTests(unittest.TestCase):
             self.assertFalse(target_dir.is_relative_to(root))
             self.assertEqual(env["CARGO_HOME"], str(producer_cache))
             self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            self.assertEqual(env.get("XDG_CONFIG_HOME"), str(host_config))
+            self.assertEqual(
+                workspace._git(root, "status", "--porcelain", "--untracked-files=all", env=env), ""
+            )
             self.assertNotIn("GH_TOKEN", env)
             self.assertTrue(capture_output)
             if arguments == ["resolve-git-checkouts"]:
@@ -216,6 +225,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
             cache = Path(env["CARGO_HOME"])
             self.assertNotEqual(cache, producer_cache)
+            self.assertNotEqual(env["XDG_CONFIG_HOME"], str(host_config))
             if command[1] == "metadata":
                 self.assertFalse(cwd.is_relative_to(root))
                 self.assertEqual(list(cache.iterdir()), [])
@@ -258,7 +268,12 @@ class InstalledConsumersTests(unittest.TestCase):
         for delivery in ("controller", "explicit", "lock"):
             report = self.work / f"evidence-{delivery}.json"
             producer_metadata.clear()
-            selected = dict(os.environ, CARGO_HOME=str(producer_cache), GH_TOKEN="fixture")
+            selected = dict(
+                os.environ,
+                CARGO_HOME=str(producer_cache),
+                XDG_CONFIG_HOME=str(host_config),
+                GH_TOKEN="fixture",
+            )
             selected["GIT_CONFIG_GLOBAL"] = str(config) if delivery == "controller" else os.devnull
             # A missing controller rewrite must not affect an explicit caller-provided source.
             if delivery == "lock":
@@ -311,6 +326,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 os.environ,
                 GIT_CONFIG_GLOBAL=os.devnull,
                 VM_RUNNER_SOURCE_MANIFEST=str(self.work / "manifest.json"),
+                XDG_CONFIG_HOME=str(host_config),
             ),
             patch.object(rust_git, "locked_git_checkouts") as fallback,
             self.assertRaisesRegex(
