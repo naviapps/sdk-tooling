@@ -1,10 +1,9 @@
-"""Resolve locked Cargo inputs and inspect candidate sources offline."""
+"""Read locked Cargo metadata and inspect local Git sources offline."""
 
 import json
 import os
 import subprocess
 import tomllib
-from functools import cache
 from pathlib import Path
 
 _GIT_INSPECTION_OPTIONS = (
@@ -85,8 +84,8 @@ def inspection_runner(crate, env):
     return git
 
 
-def locked_metadata(root, target, env, *, read=None):
-    """Resolve an explicit target offline, using the caller's runner if supplied."""
+def locked_metadata(root, target, env):
+    """Resolve locked Cargo metadata for an explicit target offline."""
     command = [
         "cargo",
         "metadata",
@@ -97,67 +96,8 @@ def locked_metadata(root, target, env, *, read=None):
         "--filter-platform",
         target,
     ]
-    output = (
-        offline_command(command, root, env, operation="Cargo metadata")
-        if read is None
-        else read(command)
-    )
+    output = offline_command(command, root, env, operation="Cargo metadata")
     metadata = json.loads(output)
     if Path(metadata["workspace_root"]).resolve() != Path(root).resolve():
         raise RuntimeError("Cargo resolved a different workspace root")
     return metadata
-
-
-def cached_metadata(root, env):
-    """Resolve one locked workspace graph per target in the current operation."""
-
-    @cache
-    def load(target):
-        return locked_metadata(root, target, env)
-
-    return load
-
-
-def selected_packages(metadata, names):
-    """Return selected descriptors, workspace members, and features from Cargo metadata."""
-    packages = {package["id"]: package for package in metadata["packages"]}
-    members = set(metadata["workspace_members"])
-    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    pending = []
-    for name in names:
-        roots = [
-            identity
-            for identity in metadata["workspace_members"]
-            if packages[identity]["name"] == name
-        ]
-        if len(roots) != 1:
-            raise ValueError("Missing unambiguous selected workspace package: " + name)
-        pending.extend(roots)
-
-    selected, features = {}, {}
-    while pending:
-        identity = pending.pop()
-        if identity in selected:
-            continue
-        node = nodes[identity]
-        selected[identity] = packages[identity]
-        features[identity] = sorted(node.get("features", []))
-        pending.extend(
-            dependency["pkg"]
-            for dependency in node["deps"]
-            if any(kind["kind"] in (None, "build") for kind in dependency["dep_kinds"])
-        )
-    return selected, members.intersection(selected), features
-
-
-def select_targets(metadata, names, targets):
-    """Merge selected packages and track each target's selected features."""
-    selected, workspace, features = {}, set(), {}
-    for target in targets:
-        packages, members, target_features = selected_packages(metadata(target), names)
-        workspace.update(members)
-        for identity, package in packages.items():
-            if selected.setdefault(identity, package) != package:
-                raise RuntimeError("Cargo package descriptor changed between targets")
-            features.setdefault(identity, {})[target] = target_features[identity]
-    return selected, workspace, features

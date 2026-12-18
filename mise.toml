@@ -15,6 +15,7 @@ depends = ["lint"]
 run = [
   "python -B -m unittest discover -s tests",
   "cargo clippy --locked --workspace --all-targets -- -D warnings",
+  "cargo clippy --locked --manifest-path crates/xcframework-archive/Cargo.toml --target-dir target/xcframework-archive --all-targets -- -D warnings",
   "cargo test --locked --workspace",
 ]
 
@@ -22,12 +23,14 @@ run = [
 run = [
   "cargo run --quiet --locked -p sdk-quality -- check --language python --language data",
   "cargo fmt --all -- --check",
+  "cargo fmt --manifest-path crates/xcframework-archive/Cargo.toml -- --check",
 ]
 
 [tasks.format]
 run = [
   "cargo run --quiet --locked -p sdk-quality -- format --language python --language data",
   "cargo fmt --all",
+  "cargo fmt --manifest-path crates/xcframework-archive/Cargo.toml",
 ]
 
 [tasks.clean]

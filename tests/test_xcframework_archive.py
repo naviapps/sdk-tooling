@@ -11,9 +11,9 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from sdk_tooling import c_headers
-from sdk_tooling.artifacts import copy_sha256, files, hashes
+from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.macos_framework import framework_inventory
-from sdk_tooling.xcframework_archive import archive_xcframeworks
+from sdk_tooling.xcframework_archive import _write_archive, archive_xcframeworks
 from tests.git_fixtures import fixture_git
 
 
@@ -27,7 +27,7 @@ class XcframeworkArchiveTests(unittest.TestCase):
         self.sdk.mkdir()
         fixture_git(self.sdk, "init", "--quiet")
         (self.sdk / ".gitignore").write_text(
-            "/.native-build/\n"
+            "/.native-build/native.lock\n"
             "/Artifacts/CFixture.xcframework/\n/Artifacts/native-build.json\n"
             "/Artifacts/CSecond.xcframework/\n/Artifacts/second-native-build.json\n",
             encoding="utf-8",
@@ -129,11 +129,16 @@ class XcframeworkArchiveTests(unittest.TestCase):
 
     def test_archives_ignore_timestamps_and_preserve_links_and_modes(self):
         fixture_git(self.sdk, "checkout", "--quiet", "--detach", self.revision)
+        with (self.sdk / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
+            exclude.write("\n/target/\n")
         self.library.write_bytes(b"regenerated framework binary")
+        nested_link = self.alias.with_name("Réseau")
+        nested_link.symlink_to("Versions/../Versions/A/CFixture")
         self.record()
         first = archive_xcframeworks(self.sdk, self.workspace / "first", revision=self.revision)
         os.utime(self.library, (1, 1))
         second = archive_xcframeworks(self.sdk, self.workspace / "second")
+        self.assertTrue((self.sdk / "target/sdk-tooling").is_dir())
         self.assertEqual(first.read_bytes(), second.read_bytes())
         record = json.loads(first.read_bytes())
         self.assertEqual((record["schema"], record["revision"]), (1, self.revision))
@@ -149,8 +154,16 @@ class XcframeworkArchiveTests(unittest.TestCase):
             link = archive.getinfo(self.alias.relative_to(self.artifact.parent).as_posix())
             executable = archive.getinfo(self.library.relative_to(self.artifact.parent).as_posix())
             self.assertEqual(archive.namelist()[0], "CFixture.xcframework/")
+            root = archive.getinfo("CFixture.xcframework/")
+            self.assertTrue(stat.S_ISDIR(root.external_attr >> 16))
+            self.assertTrue(root.external_attr & 0x10)
+            self.assertEqual(root.date_time, (1980, 1, 1, 0, 0, 0))
             self.assertTrue(stat.S_ISLNK(link.external_attr >> 16))
             self.assertEqual(archive.read(link), b"Versions/A/CFixture")
+            self.assertEqual(
+                archive.read(nested_link.relative_to(self.artifact.parent).as_posix()),
+                b"Versions/../Versions/A/CFixture",
+            )
             self.assertEqual(stat.S_IMODE(executable.external_attr >> 16), 0o755)
             self.assertEqual(archive.read(executable), self.library.read_bytes())
         self.assertEqual(self.product._verify_receipt.call_count, 2)
@@ -163,6 +176,7 @@ class XcframeworkArchiveTests(unittest.TestCase):
 
         index = archive_xcframeworks(self.sdk, self.workspace / "archive")
 
+        self.assertFalse((self.sdk / "target").exists())
         self.assertEqual(set(json.loads(index.read_bytes())["artifacts"]), {"CFixture", "CSecond"})
         self.open_inspector.assert_called_once()
         first_call = self.product._verify_receipt.call_args
@@ -325,14 +339,15 @@ class XcframeworkArchiveTests(unittest.TestCase):
         destination = self.workspace / "archive"
         self.artifact.chmod(0o755)
 
-        def change_root_permissions(source, target):
-            digest = copy_sha256(source, target)
+        def change_root_permissions(root, bundle, output, *, target_directory):
+            evidence = _write_archive(root, bundle, output, target_directory=target_directory)
             self.artifact.chmod(0o700)
-            return digest
+            return evidence
 
         with (
             patch(
-                "sdk_tooling.xcframework_archive.copy_sha256", side_effect=change_root_permissions
+                "sdk_tooling.xcframework_archive._write_archive",
+                side_effect=change_root_permissions,
             ),
             self.assertRaisesRegex(ValueError, "changed during archive: CFixture"),
         ):

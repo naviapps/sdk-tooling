@@ -352,13 +352,14 @@ class CargoTests(unittest.TestCase):
             {TARGETS[2]: ["selected"]},
         )
 
-    def test_metadata_from_a_caller_runner_still_requires_the_expected_workspace(self):
+    def test_locked_metadata_requires_the_expected_workspace(self):
+        env = {"CARGO_NET_OFFLINE": "true"}
         metadata = {"workspace_root": str(self.root)}
-        read = Mock(side_effect=lambda _: json.dumps(metadata).encode())
-        self.assertEqual(
-            registry_sources.locked_metadata(self.root, TARGETS[0], self.env, read=read), metadata
+        check_output = self.enterContext(
+            patch.object(subprocess, "check_output", return_value=json.dumps(metadata).encode())
         )
-        read.assert_called_once_with(
+        self.assertEqual(registry_sources.locked_metadata(self.root, TARGETS[0], env), metadata)
+        check_output.assert_called_once_with(
             [
                 "cargo",
                 "metadata",
@@ -368,11 +369,15 @@ class CargoTests(unittest.TestCase):
                 "1",
                 "--filter-platform",
                 TARGETS[0],
-            ]
+            ],
+            cwd=self.root,
+            env=env,
+            stderr=subprocess.PIPE,
+            timeout=120,
         )
-        metadata["workspace_root"] = str(self.base)
+        check_output.return_value = json.dumps({"workspace_root": str(self.base)}).encode()
         with self.assertRaisesRegex(RuntimeError, "different workspace root"):
-            registry_sources.locked_metadata(self.root, TARGETS[0], self.env, read=read)
+            registry_sources.locked_metadata(self.root, TARGETS[0], env)
 
     def test_selected_graph_rejects_changed_cargo_descriptors_across_targets(self):
         def command(arguments, **options):

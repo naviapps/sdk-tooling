@@ -350,10 +350,6 @@ It returns the selected absolute compiler launcher, sets `RUSTC` and removes
 `CARGO_BUILD_RUSTC` in the supplied environment. Paths relative to the checkout
 are resolved against `root`. An explicit `compiler` overrides the environment.
 
-`cached_metadata(root, env)` from `registry-sources` returns a reader for one
-operation. It resolves locked, offline Cargo metadata once per target. Open a
-new reader when rechecking the dependency graph before publication.
-
 `compile_darwin_slices` from the `cargo-build` role takes the selected Cargo package descriptors per
 target, library stem, install name, deployment version and build environment.
 It builds offline, admits the expected dylibs from Cargo's compiler-artifact
@@ -503,6 +499,9 @@ the tooling revision so a test/package-driver update need not rebuild frameworks
 The macOS distribution workflow uses the CLI to archive verified framework
 outputs and their receipts. Each ZIP includes the named XCFramework at its root
 and retains its internal framework symlinks and executable permissions.
+The locked Rust archive writer hashes the member bytes it writes to the ZIP.
+For offline archiving, fetch the writer's dependencies from the pinned tooling
+checkout with `cargo fetch --locked --manifest-path crates/xcframework-archive/Cargo.toml`.
 `xcframeworks.json` records the SDK revision and the size and SHA-256 digest of
 each ZIP and receipt. Download the verification output from the completed run:
 
@@ -558,10 +557,8 @@ For a workspace's default-feature builds, `sdk-tooling registry-notices` checks
 the locked normal and build dependency graphs for repeated `--package` and
 `--target` arguments. It resolves Cargo metadata offline and verifies the
 registry archive notices and required originals retained under `ThirdParty`.
-
-The standalone [`registry_sources.py`](../sdk_tooling/registry_sources.py)
-resolves target-specific graphs and supports exact lock lookup and local Git
-inspection. Select the Windows target from the build, including on ARM64 hosts.
+Pass the build's target triple to `--target`, including when building Windows
+x64 on an ARM64 host.
 
 If a selected registry crate's archive omits license bodies, check the upstream
 commit named by the archive's `.cargo_vcs_info.json`. Retain its original notices.

@@ -2,15 +2,16 @@
 
 import json
 import re
-import stat
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
-from .artifacts import build_lock, copy_sha256, file_sha256, write_json
+from . import cargo_tools
+from .artifacts import build_lock, file_sha256, write_json
 from .c_headers import prepare_generated
-from .git_context import checkout_status
-from .macos_framework import framework_link_sha256, framework_members
+from .git_context import INSPECTION_OPTIONS, checkout_status, inspection_environment
+from .macos_framework import framework_members
 from .xcframework import (
     _framework_placement,
     framework_inspector,
@@ -30,25 +31,64 @@ def _check_source(root, expected):
     return revision
 
 
-def _write_archive(bundle, output):
-    inventory = {}
-    with ZipFile(output, "x") as archive:
-        for member, member_name, mode, link in framework_members(bundle):
-            info = ZipInfo(member_name + ("/" if stat.S_ISDIR(mode) else ""))
-            info.create_system = 3
-            info.external_attr = mode << 16
-            if stat.S_ISDIR(mode):
-                info.external_attr |= 0x10
-                archive.writestr(info, b"")
-            elif link is not None:
-                archive.writestr(info, link)
-                inventory[member] = framework_link_sha256(link)
-            else:
-                info.compress_type = ZIP_DEFLATED
-                info.compress_level = 9
-                with member.open("rb") as source, archive.open(info, "w") as destination:
-                    inventory[member] = copy_sha256(source, destination)
-    return inventory
+def _can_reuse_cargo_target(root):
+    relative = "target/sdk-tooling"
+    directory = root / relative
+    if (
+        any(
+            path.is_symlink() or path.is_junction() or (path.exists() and not path.is_dir())
+            for path in (directory.parent, directory)
+        )
+        or directory.resolve() != directory
+    ):
+        return False
+    command = ["git", *INSPECTION_OPTIONS]
+    options = {"cwd": root, "env": inspection_environment()}
+    ignored = subprocess.run(
+        [*command, "check-ignore", "--quiet", "--", relative + "/"], check=False, **options
+    )
+    if ignored.returncode == 1:
+        return False
+    ignored.check_returncode()
+    return not subprocess.check_output([*command, "ls-files", "-z", "--", relative], **options)
+
+
+def _write_archive(root, bundle, output, *, target_directory):
+    members = [
+        {"name": name, "mode": mode, "link": list(link) if link is not None else None}
+        for _, name, mode, link in framework_members(bundle)
+    ]
+    arguments = [bundle, output]
+    process = {"input": json.dumps(members).encode(), "capture_output": True}
+    if _can_reuse_cargo_target(root):
+        result = cargo_tools.run(root, "xcframework-archive", arguments, **process)
+    else:
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            raise ValueError("Put the SDK's pinned Cargo on PATH")
+        result = subprocess.run(
+            [
+                Path(cargo).absolute(),
+                "run",
+                "--quiet",
+                "--locked",
+                "--target",
+                "host-tuple",
+                "--target-dir",
+                target_directory,
+                "--manifest-path",
+                cargo_tools.manifest_path("xcframework-archive"),
+                "--",
+                *arguments,
+            ],
+            cwd=root,
+            check=False,
+            **process,
+        )
+    if result.returncode:
+        message = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(message or "XCFramework archive writer failed")
+    return json.loads(result.stdout)
 
 
 def _require_unchanged(product, receipt, placement):
@@ -65,10 +105,11 @@ def _archive_product(product, receipt, record, stage, *, inspector, receipt_sess
     placement = _framework_placement(product.artifact)
 
     def capture_outputs():
-        inventory = {
-            path.relative_to(product.root).as_posix(): digest
-            for path, digest in _write_archive(product.artifact, archive).items()
-        }
+        prefix = product.artifact.parent.relative_to(product.root)
+        members = _write_archive(
+            product.root, product.artifact, archive, target_directory=stage.parent / "target"
+        )
+        inventory = {(prefix / name).as_posix(): digest for name, digest in members.items()}
         _require_unchanged(product, receipt, placement)
         return inventory
 
