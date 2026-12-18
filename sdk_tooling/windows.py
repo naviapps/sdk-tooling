@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
@@ -23,7 +24,7 @@ from .artifacts import (
     stage_native,
     write_json,
 )
-from .cargo import CargoDependencies
+from .cargo import CargoDependencies, _notice_environment
 from .cargo_build import CargoBuildReceipt, compile_units, rustflags, verify_units
 from .ffi import CARGO_BUILD_RECEIPT, cargo_build_receipt, tool_input_hashes
 from .windows_msvc import MSVC_MACHINES, MSVC_TARGETS, host_architecture
@@ -336,6 +337,7 @@ def _verify_receipt(
     if not receipt.get("compiler", "").startswith("rustc " + builder.compiler + " "):
         raise ValueError("Windows native compiler differs from its pin")
     host_env = _native_tool_environment(environment)
+    capture_inventory = partial(output_inventory, builder.root, env=host_env)
     host_target = (
         MSVC_TARGETS[host_env["VSCMD_ARG_HOST_ARCH"].lower()]
         if host_env is not environment
@@ -357,7 +359,12 @@ def _verify_receipt(
             receipt_tool=tool,
         )
     if not stage_images:
-        _verify_output_hashes(destination, receipt.get("outputs"), expected_receipt_sha256)
+        _verify_output_hashes(
+            destination,
+            receipt.get("outputs"),
+            expected_receipt_sha256,
+            capture_inventory=capture_inventory,
+        )
     if verified_contract is None:
         library = destination / (builder.library + ".dll")
         if inspect is not None:
@@ -401,11 +408,34 @@ def _verify_receipt(
         if before_staging is not None:
             before_staging()
         _verify_output_hashes(
-            destination, receipt.get("outputs"), expected_receipt_sha256, stage_images
+            destination,
+            receipt.get("outputs"),
+            expected_receipt_sha256,
+            stage_images,
+            capture_inventory=capture_inventory,
         )
 
 
-def _verify_output_hashes(destination, expected, expected_receipt_sha256, stage_images=()):
+def output_inventory(root, directory, *, env=None):
+    """Capture exact Windows native output bytes using the locked Rust helper."""
+    directory = Path(directory)
+    result = cargo_tools.run(
+        root,
+        "cargo-registry",
+        ["native-output-inventory", directory],
+        env=_notice_environment(os.environ if env is None else env, offline=True),
+        capture_output=True,
+    )
+    if result.returncode:
+        raise ValueError("Windows native artifact inventory failed")
+    inventory = json.loads(result.stdout)
+    # Preserve Python's literal link spelling, including Windows path prefixes.
+    return inventory["files"] | hashes((directory / name for name in inventory["links"]), directory)
+
+
+def _verify_output_hashes(
+    destination, expected, expected_receipt_sha256, stage_images=(), *, capture_inventory
+):
     identities = {}
     for staged in stage_images:
         source = destination / staged.name
@@ -417,7 +447,7 @@ def _verify_output_hashes(destination, expected, expected_receipt_sha256, stage_
 
     # Check the complete published inventory once all image copies have finished.
     # Acceptance checks the private candidate's own inventory before compiling.
-    outputs = hashes(files(destination), destination)
+    outputs = capture_inventory(destination)
     if outputs.pop("native-build.json", None) != expected_receipt_sha256:
         raise ValueError("The Windows native receipt changed during verification")
     for source, identity in identities.items():
@@ -691,7 +721,8 @@ def _built_artifact(
                     raise ValueError("Native sources changed during Windows staging")
                 if tool_inputs() != tools_before:
                     raise ValueError("Native build tooling changed during Windows staging")
-                outputs = hashes(files(stage), stage)
+                capture_inventory = partial(output_inventory, builder.root, env=notice_env)
+                outputs = capture_inventory(stage)
                 if tuple(outputs.get(path.name) for path in images) != expected:
                     raise ValueError("Staged Windows DLL or import library changed")
                 receipt = dict(
@@ -750,6 +781,7 @@ def _built_artifact(
                         receipt_tool=receipt_tool,
                         source_inputs=inputs_for,
                         dependency_proof=verify_dependencies,
+                        environment=notice_env,
                         expected_receipt_sha256=receipt_sha256,
                         verified_contract=contract,
                     )

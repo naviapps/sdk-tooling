@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, DEFAULT, Mock, call, patch, sentinel
@@ -43,32 +44,43 @@ class WindowsDeliveryTests(unittest.TestCase):
             root = Path(temporary)
             built, output, inventory = native_export_fixture(root)
             destination = output / "sdk-windows" / windows_delivery.RID
+            capture = partial(windows.output_inventory, Path.cwd())
             (built / "native-build.json").write_bytes(b"changed receipt")
             with self.assertRaisesRegex(ValueError, "differ from the accepted build"):
-                windows_delivery.export_native(built, inventory, output)
+                windows_delivery._export_native(built, inventory, output, capture_inventory=capture)
             self.assertEqual(list(destination.parent.iterdir()), [])
 
             (built / "native-build.json").write_bytes(b'{"schema":2}\r\n')
-            windows_delivery.export_native(built, inventory, output)
+            windows_delivery._export_native(built, inventory, output, capture_inventory=capture)
             self.assertEqual(artifacts.hashes(artifacts.files(destination), destination), inventory)
             self.assertEqual((destination / "native-build.json").read_bytes(), b'{"schema":2}\r\n')
+
+    def test_rust_inventory_preserves_literal_link_digests(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            built, _, _ = native_export_fixture(Path(temporary).resolve())
+            symlink_or_skip(self, built / "absolute", built / "Other" / "notice.txt")
+            symlink_or_skip(self, built / "dangling", "absent")
+            symlink_or_skip(self, built / "directory", "Other", target_is_directory=True)
+
+            self.assertEqual(
+                windows.output_inventory(Path.cwd(), built),
+                artifacts.hashes(artifacts.files(built), built),
+            )
 
     def test_native_export_does_not_replace_an_output_created_during_copy(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             built, output, inventory = native_export_fixture(root)
             destination = output / "sdk-windows" / windows_delivery.RID
-            hashes = artifacts.hashes
 
-            def occupy_during_verification(paths, stage):
+            def occupy_during_verification(stage):
                 destination.mkdir()
-                return hashes(paths, stage)
+                return windows.output_inventory(Path.cwd(), stage)
 
-            with (
-                patch.object(artifacts, "hashes", side_effect=occupy_during_verification),
-                self.assertRaisesRegex(ValueError, "requires a new directory"),
-            ):
-                windows_delivery.export_native(built, inventory, output)
+            with self.assertRaisesRegex(ValueError, "requires a new directory"):
+                windows_delivery._export_native(
+                    built, inventory, output, capture_inventory=occupy_during_verification
+                )
             self.assertEqual(list(destination.parent.iterdir()), [destination])
             self.assertEqual(list(destination.iterdir()), [])
 
@@ -80,16 +92,17 @@ class WindowsDeliveryTests(unittest.TestCase):
             output.mkdir()
             parent = output / "sdk-windows"
             outside = root / "other directory"
+            capture = Mock(side_effect=AssertionError("Verified an unsafe export path"))
             parent.symlink_to(outside, target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "requires a new directory"):
-                windows_delivery.export_native(built, inventory, output)
+                windows_delivery._export_native(built, inventory, output, capture_inventory=capture)
             self.assertFalse(outside.exists())
             parent.unlink()
             parent.mkdir()
             destination = parent / windows_delivery.RID
             destination.symlink_to(outside, target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "requires a new directory"):
-                windows_delivery.export_native(built, inventory, output)
+                windows_delivery._export_native(built, inventory, output, capture_inventory=capture)
             self.assertTrue(destination.is_symlink())
             self.assertFalse(outside.exists())
 
@@ -317,6 +330,15 @@ class WindowsAcceptanceTests(unittest.TestCase):
         )
         self.command = stack.enter_context(patch.object(windows_delivery, "subprocess")).run
         self.compile_c = stack.enter_context(patch.object(windows_delivery.c_compiler, "compile_c"))
+        self.inventory = stack.enter_context(
+            patch.object(
+                windows,
+                "output_inventory",
+                side_effect=lambda _root, directory, *, env=None: artifacts.hashes(
+                    artifacts.files(directory), directory
+                ),
+            )
+        )
 
     def published_build(self, path, receipt_tool, contract):
         receipt = path / "native-build.json"
@@ -440,16 +462,14 @@ class WindowsAcceptanceTests(unittest.TestCase):
         self.native_receipt["outputs"][sidecar.name] = artifacts.file_sha256(sidecar)
         artifacts.write_json(self.native_record, self.native_receipt)
 
-        with patch.object(artifacts, "file_sha256", wraps=artifacts.file_sha256) as digest:
+        check = call(self.root, self.built, env=self.registry_env)
 
-            def compile_c(*_args, **_options):
-                for path in (self.dll, self.imports, sidecar):
-                    self.assertEqual(digest.call_args_list.count(call(path)), 1, path.name)
+        def compile_c(*_args, **_options):
+            self.assertEqual(self.inventory.call_args_list.count(check), 1)
 
-            self.compile_c.side_effect = compile_c
-            self.accept(workspace_checks=False)
-            for path in (self.dll, self.imports, sidecar):
-                self.assertEqual(digest.call_args_list.count(call(path)), 2, path.name)
+        self.compile_c.side_effect = compile_c
+        self.accept(workspace_checks=False)
+        self.assertEqual(self.inventory.call_args_list.count(check), 2)
         self.compile_c.assert_called_once()
 
     def test_rejects_a_link_to_accepted_dll_bytes_before_running_c(self):
@@ -559,6 +579,7 @@ class WindowsAcceptanceTests(unittest.TestCase):
                 verification_options = {
                     "source_inputs": source_inputs,
                     "dependency_proof": ANY,
+                    "environment": self.registry_env,
                     "receipt_tool": sentinel.receipt_tool,
                     "expected_receipt_sha256": artifacts.file_sha256(self.native_record),
                     "verified_contract": self.native_contract,

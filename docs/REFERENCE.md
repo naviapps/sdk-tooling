@@ -691,8 +691,12 @@ the installed bytes and receipt against that publication before and after its
 fixtures, reusing the same PE inspection. `native-build.json` records the
 backend. Windows runtime acceptance
 is a separate check. `verify_artifact` rechecks retained bytes, source/tool
-policy and DLL metadata. Pass `inspect` for SDK-specific import rules and
-`environment` for dependency-source verification.
+policy and DLL metadata. The locked Rust helper inventories the native output
+and receipt for build, verification and export. For a standalone verification,
+prepare the `sdk-cargo-registry` [helper's Cargo dependencies](#installed-rust-consumers)
+in the active Cargo home. The inventory records ordinary files and literal
+symbolic links and rejects other reparse points. Pass `inspect` for SDK-specific
+import rules and `environment` for dependency-source verification.
 SDKs still own native input/rendering fixtures. See
 [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
 

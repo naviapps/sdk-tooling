@@ -444,6 +444,17 @@ class WindowsToolsTests(unittest.TestCase):
 
 
 class WindowsPublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.object(
+                windows,
+                "output_inventory",
+                side_effect=lambda _root, directory, *, env=None: hashes(
+                    files(directory), directory
+                ),
+            )
+        )
+
     def fixture(self, root):
         rustc = root / ("rustc.exe" if os.name == "nt" else "rustc")
         rustc.touch(mode=0o755)

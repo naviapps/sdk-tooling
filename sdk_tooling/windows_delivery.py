@@ -64,7 +64,7 @@ def _ordinary_path(path):
     return not (path.is_symlink() or path.is_junction())
 
 
-def export_native(built, inventory, artifact_root, *, product=None):
+def _export_native(built, inventory, artifact_root, *, capture_inventory, product=None):
     """Export an exact accepted x64 build and receipt under the caller's build lock."""
     built = Path(built).resolve(strict=True)
     root = Path(artifact_root).resolve()
@@ -92,7 +92,7 @@ def export_native(built, inventory, artifact_root, *, product=None):
     with temporary_workspace(destination.parent, prefix="native-export-") as temporary:
         stage = temporary / RID
         shutil.copytree(built, stage, symlinks=True)
-        if artifacts.hashes(artifacts.files(stage), stage) != inventory:
+        if capture_inventory(stage) != inventory:
             raise ValueError("Exported Windows native files differ from the accepted build")
         require_new_output()
         stage.rename(destination)
@@ -461,6 +461,7 @@ def _accept_product(
             session.run("cargo", "test", *workspace)
 
         built, native_receipt = build.path, build.receipt
+        capture_inventory = partial(windows.output_inventory, root, env=build.registry_env)
 
         def verify_dependencies():
             return native.dependency_provenance(
@@ -479,6 +480,7 @@ def _accept_product(
                 native_receipt,
                 source_inputs=acceptance.source_inputs,
                 dependency_proof=verify_dependencies,
+                environment=build.registry_env,
                 receipt_tool=build.receipt_tool,
                 expected_receipt_sha256=build.receipt_sha256,
                 verified_contract=build.contract,
@@ -523,7 +525,7 @@ def _accept_product(
             def verify_inputs():
                 verify_source()
                 verify_staging()
-                if artifacts.hashes(artifacts.files(built), built) != inventory:
+                if capture_inventory(built) != inventory:
                     raise ValueError("The Windows native build changed during acceptance")
 
             verify_build(stage_images=(dll, import_library), before_staging=verify_source)
@@ -570,5 +572,11 @@ def _accept_product(
                 evidence_dir = vm_environment.artifacts_dir(env) or output_dir
                 evidence_dir.mkdir(parents=True, exist_ok=True)
                 if evidence_dir.resolve() != output_dir.resolve():
-                    export_native(built, inventory, evidence_dir, product=product)
+                    _export_native(
+                        built,
+                        inventory,
+                        evidence_dir,
+                        product=product,
+                        capture_inventory=capture_inventory,
+                    )
                 artifacts.write_json(evidence_dir / acceptance.receipt_name, receipt | extras)

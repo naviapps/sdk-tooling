@@ -17,6 +17,7 @@ mod git_build;
 mod git_checkout;
 mod git_consumer;
 mod graph;
+mod native_outputs;
 mod retained;
 mod snapshot;
 mod workspace;
@@ -29,6 +30,8 @@ pub use git_build::{
 pub use git_consumer::{resolve_git_checkouts, verify_inherited_notice};
 #[doc(hidden)]
 pub use graph::select_graphs;
+#[doc(hidden)]
+pub use native_outputs::native_output_inventory;
 pub use retained::{
     CapturedNotices, RetainedNoticeDocument, capture_notices, verify_retained,
     verify_with_retained_notices,

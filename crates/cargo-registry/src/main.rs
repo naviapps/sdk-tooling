@@ -1,7 +1,7 @@
 use sdk_cargo_registry::{
     PackageRequest, Result, capture_graph_snapshot, capture_notices, capture_snapshot,
-    read_workspace_lock, resolve_git_checkouts, select_graphs, verify_inherited_notice,
-    verify_retained,
+    native_output_inventory, read_workspace_lock, resolve_git_checkouts, select_graphs,
+    verify_inherited_notice, verify_retained,
 };
 use serde::Deserialize;
 use std::{
@@ -37,6 +37,15 @@ fn notice_directory(directory: &OsStr) -> Result<&str> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, directory] = args.as_slice()
+        && command == "native-output-inventory"
+    {
+        let inventory = native_output_inventory(std::path::Path::new(directory))?;
+        let mut stdout = io::stdout().lock();
+        serde_json::to_writer(&mut stdout, &inventory)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
     if let [command, revision, upstream, upstream_revision, directory] = args.as_slice()
         && command == "verify-inherited-notice"
     {
