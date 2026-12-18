@@ -256,6 +256,9 @@ class InstalledConsumersTests(unittest.TestCase):
                 )
             return SimpleNamespace(stdout="")
 
+        def run_rust(*args, **kwargs):
+            return original(*args, runner=cargo, **kwargs)
+
         pin = {"git": DEPENDENCY_URL, "rev": revision}
         for delivery in ("controller", "explicit", "lock"):
             report = self.work / f"evidence-{delivery}.json"
@@ -274,11 +277,7 @@ class InstalledConsumersTests(unittest.TestCase):
                 selected["VM_RUNNER_SOURCE_MANIFEST"] = str(self.work / "manifest.json")
             with (
                 self.subTest(delivery=delivery),
-                patch.object(
-                    rust_git,
-                    "_run_rust",
-                    side_effect=lambda *args, **kw: original(*args, runner=cargo, **kw),
-                ),
+                patch.object(rust_git, "_run_rust", side_effect=run_rust),
                 patch.object(shutil, "which", return_value="prepared-cargo"),
                 patch.object(cargo_module, "run_git_inspection", side_effect=inspect_git) as helper,
                 patch.dict(os.environ, selected, clear=True),
@@ -313,9 +312,11 @@ class InstalledConsumersTests(unittest.TestCase):
                 VM_RUNNER_SOURCE_MANIFEST=str(self.work / "manifest.json"),
                 XDG_CONFIG_HOME=str(host_config),
             ),
+            patch.object(rust_git, "_run_rust", side_effect=run_rust),
+            patch.object(shutil, "which", return_value="prepared-cargo"),
             patch.object(rust_git, "locked_git_checkouts") as fallback,
             self.assertRaisesRegex(
-                ValueError, "Supply a local Git mirror|Expected one exact local Git mirror"
+                ValueError, "^Supply a local Git mirror with --git-dependency-source$"
             ),
         ):
             self.cli(
