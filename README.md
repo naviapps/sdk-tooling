@@ -118,19 +118,9 @@ runtime checks and downloadable artifacts.
 
 ## SDK checkouts
 
-Follow the SDK's contributor setup from its checkout. Use full Xcode on macOS
-and fetch locked Cargo dependencies before running offline Rust checks.
-
-```sh
-mise trust mise.toml
-mise install
-mise run check
-```
-
-`mise.toml` pins the CLI and check tools. `rust-toolchain.toml` pins the Rust
-toolchain. Select the targets required by the SDK's distribution plan. Use the
-same Xcode for formatting and compilation. The [shared source workflow] runs
-the SDK's source and consumer checks on GitHub-hosted runners.
+Use the SDK's contributor setup and pinned tools. Select the targets required
+by its distribution plan and fetch locked Cargo dependencies for offline checks.
+The [shared source workflow] runs the SDK's checks on GitHub-hosted runners.
 
 ### Shared macOS frameworks
 

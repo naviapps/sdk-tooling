@@ -656,13 +656,9 @@ helper sources, Cargo manifests and lockfile, and the embedded notice catalog.
 Artifact verification uses the receipt without compiling the helper or
 downloading Rust source.
 
-Consumers with their own packaging workflow can reuse the standalone
-`sdk_tooling/runtime_notices.py` module at a pinned revision to retain or
-replay notice bytes. Use `source_manifest` to validate an explicit public
-source before publication. During artifact replay, use `read_provenance`
-and `verified_notice` to validate the recorded manifest and each original.
-To read a local or bundled snapshot without invoking a compiler, use the
-Rust library's `read_retained_in`.
+To verify an existing snapshot without invoking a compiler, use `read_retained_in`
+in the Rust library or `read_provenance` and `verified_notice` from the pinned
+standalone `sdk_tooling/runtime_notices.py` module.
 
 [runtime snapshots]: ../sdk_tooling/rust-notices/
 
