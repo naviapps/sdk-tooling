@@ -211,17 +211,28 @@ pub(crate) fn build_path(root: &Path, directory: &Path, path: &Path) -> Result<P
 }
 
 pub(crate) fn read_input(root: &Path, path: &Path) -> Result<Option<Input>> {
+    let Some(file) = input_file(root, path, false)? else {
+        return Ok(None);
+    };
+    let bytes = fs::read(file)?;
+    let digest = sha256_hex(&bytes);
+    Ok(Some(Input { bytes, digest }))
+}
+
+pub(crate) fn input_file(
+    root: &Path,
+    path: &Path,
+    require_parent_directories: bool,
+) -> Result<Option<PathBuf>> {
     let mut current = root.to_owned();
     let mut components = path.components().peekable();
     while let Some(Component::Normal(name)) = components.next() {
         current.push(name);
         let metadata = match current.symlink_metadata() {
             Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
+                if error.kind() == io::ErrorKind::NotADirectory && !require_parent_directories =>
             {
                 return Ok(None);
             }
@@ -230,10 +241,11 @@ pub(crate) fn read_input(root: &Path, path: &Path) -> Result<Option<Input>> {
         if is_link(&metadata) {
             return Err("Selected build source contains a link".into());
         }
+        if require_parent_directories && components.peek().is_some() && !metadata.is_dir() {
+            return Err("Selected Git source must have ordinary parent directories".into());
+        }
         if components.peek().is_none() && metadata.is_file() {
-            let bytes = fs::read(current)?;
-            let digest = sha256_hex(&bytes);
-            return Ok(Some(Input { bytes, digest }));
+            return Ok(Some(current));
         }
     }
     Err("Build input must be a regular file".into())

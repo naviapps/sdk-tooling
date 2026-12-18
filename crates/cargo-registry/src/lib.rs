@@ -20,6 +20,7 @@ mod retained;
 mod snapshot;
 mod workspace;
 
+pub use git_build::{GitBuildRequest, VerifiedGitBuild, verify_git_build_sources};
 #[doc(hidden)]
 pub use graph::select_graphs;
 pub use retained::{
@@ -50,7 +51,7 @@ pub struct PackageRequest<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Notice {
-    /// The portable, slash-separated path within the crate archive.
+    /// The portable path within the crate archive or Git checkout.
     pub path: String,
     pub contents: Vec<u8>,
 }
