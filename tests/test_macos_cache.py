@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from sdk_tooling import artifacts, macos_framework
+from sdk_tooling import artifacts, macos_cache_key
 from sdk_tooling.macos_cache import MacOSFrameworkCache
 
 PACKAGE = "sdk"
@@ -25,12 +25,8 @@ class MacOSFrameworkCacheTests(unittest.TestCase):
         self.source = self.root / "first-checkout" / "Artifacts"
         self.destination = self.root / "fresh-checkout" / "Artifacts"
         self.destination.parent.mkdir()
-        self.cache = MacOSFrameworkCache(
-            self.root / "cache",
-            key=Mock(return_value=KEY),
-            artifacts=artifacts,
-            framework=macos_framework,
-        )
+        self.cache = MacOSFrameworkCache(self.root / "cache")
+        self.key = self.enterContext(patch.object(macos_cache_key, "build_key", return_value=KEY))
         self.slot = self.cache.directory / PACKAGE
         for bundle, receipt in PRODUCTS:
             root = self.source / bundle
@@ -170,7 +166,7 @@ class MacOSFrameworkCacheTests(unittest.TestCase):
         self.assertEqual(producer.mock_calls, [])
         for verify, keys in (([True, False], [KEY]), ([True, True], [KEY, "b" * 64])):
             with self.subTest(verify=verify):
-                self.cache.key.side_effect = keys
+                self.key.side_effect = keys
                 self.assertTrue(self.prepare(producer, verify_source=Mock(side_effect=verify)))
                 self.assertFalse(self.slot.exists())
                 shutil.rmtree(self.destination)
@@ -180,7 +176,7 @@ class MacOSFrameworkCacheTests(unittest.TestCase):
         self.cache.directory = self.destination / "cache"
         self.assertFalse(self.prepare(producer))
         self.assertFalse(self.destination.exists())
-        self.cache.key.assert_not_called()
+        self.key.assert_not_called()
 
     def prepare(self, producer, *, verify_source=lambda: True):
         return self.cache.prepare(

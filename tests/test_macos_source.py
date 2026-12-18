@@ -273,7 +273,7 @@ class PrepareMacOSSourceCommandTests(unittest.TestCase):
         self.directory = str(workspace / "cache")
         self.enterContext(patch.dict(os.environ, {CACHE_DIRECTORY_ENV: self.directory}))
         self.source = self.enterContext(patch("sdk_tooling.macos_source.MacOSSourceCheckout"))
-        self.cache = self.enterContext(patch("sdk_tooling.macos_cache.local_cache"))
+        self.cache = self.enterContext(patch("sdk_tooling.macos_cache.MacOSFrameworkCache"))
         self.manifest = self.enterContext(
             patch(
                 "sdk_tooling.manifest.macos_artifacts",

@@ -1,7 +1,5 @@
 """Share verified native product snapshots between owned macOS SDK checkouts."""
 
-import hashlib
-import importlib
 import os
 import re
 import shutil
@@ -10,8 +8,16 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from . import artifacts, macos_cache_key, macos_framework, macos_source, manifest
+
 CACHE_DIRECTORY_ENV = "SDK_MACOS_FRAMEWORK_CACHE"
-KEY_ROLES = ("macos-cache-key", "macos-framework", "macos-source", "manifest")
+# Preserve the cache fingerprint independently of the standalone source catalog.
+_KEY_INPUTS = {
+    "macos-cache-key": macos_cache_key,
+    "macos-framework": macos_framework,
+    "macos-source": macos_source,
+    "manifest": manifest,
+}
 
 
 def private_directory(path, *, create=False):
@@ -22,37 +28,15 @@ def private_directory(path, *, create=False):
         raise ValueError(f"Expected an owned directory without shared write access: {path}")
 
 
-def cache_from_roles(directory, load_role, read_role):
-    """Use the same helpers in the installed package and authenticated source bundle."""
-    inputs = {role: hashlib.sha256(read_role(role)).hexdigest() for role in KEY_ROLES}
-    key = load_role("macos-cache-key").build_key
-    return MacOSFrameworkCache(
-        directory,
-        key=lambda producer, revision: key(producer, revision, inputs),
-        artifacts=load_role("artifacts"),
-        framework=load_role("macos-framework"),
-    )
-
-
-def local_cache(directory):
-    """Construct a cache from this installed copy of SDK Tooling."""
-    roles = {
-        role: importlib.import_module(f".{role.replace('-', '_')}", __package__)
-        for role in (*KEY_ROLES, "artifacts")
-    }
-    return cache_from_roles(
-        directory, roles.__getitem__, lambda role: Path(roles[role].__file__).read_bytes()
-    )
-
-
 class MacOSFrameworkCache:
     """Cache only a clean pinned checkout's producer-verified artifacts."""
 
-    def __init__(self, directory, *, key, artifacts, framework):
+    def __init__(self, directory):
         self.directory = Path(directory)
-        self.key = key
-        self.artifacts = artifacts
-        self.framework = framework
+        self._tooling_inputs = {
+            name: artifacts.file_sha256(Path(module.__file__))
+            for name, module in _KEY_INPUTS.items()
+        }
 
     @contextmanager
     def _slot(self, package):
@@ -64,7 +48,7 @@ class MacOSFrameworkCache:
         private_directory(directory, create=True)
         lock = directory / f".{package}-lock"
         private_directory(lock, create=True)
-        with self.artifacts.build_lock(lock):
+        with artifacts.build_lock(lock):
             yield directory / package
 
     def _copy(self, source, destination, products):
@@ -76,7 +60,7 @@ class MacOSFrameworkCache:
             private_directory(bundle_path)
             if not stat.S_ISREG(receipt_path.lstat().st_mode):
                 raise ValueError("Expected a regular framework receipt")
-            for _ in self.framework.framework_members(bundle_path):
+            for _ in macos_framework.framework_members(bundle_path):
                 pass
             shutil.copytree(bundle_path, destination / bundle, symlinks=True)
             shutil.copy2(receipt_path, destination / receipt)
@@ -122,7 +106,7 @@ class MacOSFrameworkCache:
                 staged.mkdir(mode=0o700)
                 self._copy(source, staged / "Artifacts", products)
                 (staged / "key").write_bytes(key.encode("ascii"))
-                self.artifacts.publish(staged, slot, lambda: private_directory(slot))
+                artifacts.publish(staged, slot, lambda: private_directory(slot))
             finally:
                 shutil.rmtree(staging)
 
@@ -136,7 +120,8 @@ class MacOSFrameworkCache:
             or not verify_source()
         ):
             return False
-        if (key := self.key(producer, revision)) is None:
+        key = macos_cache_key.build_key(producer, revision, self._tooling_inputs)
+        if key is None:
             return False
 
         if self.restore(package, key, destination, products):
@@ -146,7 +131,10 @@ class MacOSFrameworkCache:
             shutil.rmtree(destination)
 
         producer.ensure(available=False)
-        if verify_source() and self.key(producer, revision) == key:
+        if (
+            verify_source()
+            and macos_cache_key.build_key(producer, revision, self._tooling_inputs) == key
+        ):
             try:
                 self.publish(package, key, destination, products)
             except (OSError, RuntimeError, ValueError):

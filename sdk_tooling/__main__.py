@@ -97,7 +97,7 @@ def _prepare_macos_source(args, *, root):
         inspection_environment,
         repository_environment,
     )
-    from .macos_cache import CACHE_DIRECTORY_ENV, local_cache
+    from .macos_cache import CACHE_DIRECTORY_ENV, MacOSFrameworkCache
     from .macos_source import MacOSSourceCheckout
     from .manifest import macos_artifacts
 
@@ -126,7 +126,7 @@ def _prepare_macos_source(args, *, root):
     ]
     producer = MacOSSourceCheckout(root, environment=environment, product=args.product)
     cache = environment.get(CACHE_DIRECTORY_ENV)
-    if not cache or not local_cache(cache).prepare(
+    if not cache or not MacOSFrameworkCache(cache).prepare(
         producer, args.package, args.revision, products, verify_source=verify_source
     ):
         artifacts = root / "Artifacts"
