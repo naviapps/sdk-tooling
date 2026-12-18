@@ -571,7 +571,7 @@ def _built_artifact(
                 toolchain.update(host=compiler_host, target=target)
             inputs = inputs_for()
             graph, notice_graph = builder.prepare_dependencies(
-                env, targets=[target], windows_target=target
+                env, targets=[target], windows_target=target, notice_env=notice_env
             )
             registry = builder.capture_registry(graph, notice_graph, env=notice_env)
             dependencies = graph.configure_remaps(
@@ -599,7 +599,10 @@ def _built_artifact(
                 receipt_tool=receipt_tool,
             )
             # Verify the compiled dependency inputs before the staged DLL can be loaded.
-            compiled_graph = CargoDependencies(builder.root, [builder.package], [target], env)
+            offline_notice_env = dict(notice_env, CARGO_NET_OFFLINE="true")
+            compiled_graph = CargoDependencies(
+                builder.root, [builder.package], [target], env, helper_env=offline_notice_env
+            )
             compiled_registry = builder.capture_registry(
                 compiled_graph, env=notice_env, offline=True
             )
@@ -721,7 +724,7 @@ def _built_artifact(
                         notice_env, offline=True
                     )
                     installed_graph, installed_notice_graph = builder.prepare_dependencies(
-                        env, targets=[target], windows_target=target
+                        env, targets=[target], windows_target=target, notice_env=offline_notice_env
                     )
                     installed_registry = builder.capture_registry(
                         installed_graph, installed_notice_graph, env=notice_env, offline=True

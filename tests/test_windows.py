@@ -476,7 +476,7 @@ class WindowsPublicationTests(unittest.TestCase):
             path.write_bytes(content)
         graph, notice_graph, compiled_graph = Mock(), object(), Mock()
 
-        def prepare_dependencies(_env, *, targets, windows_target):
+        def prepare_dependencies(_env, *, targets, windows_target, notice_env):
             self.assertEqual(targets, [windows_target])
             dependencies = fixture_dependencies(*targets)
             graph.configure_remaps.return_value = dependencies
@@ -1057,10 +1057,17 @@ class WindowsPublicationTests(unittest.TestCase):
         result = self.build(builder)
 
         self.assertEqual(builder.prepare_dependencies.call_count, 2)
-        for call in builder.prepare_dependencies.call_args_list:
-            self.assertEqual(call.kwargs, {"targets": [target], "windows_target": target})
+        first_graphs, last_graphs = builder.prepare_dependencies.call_args_list
+        for call in (first_graphs, last_graphs):
+            self.assertEqual(call.kwargs["targets"], [target])
+            self.assertEqual(call.kwargs["windows_target"], target)
         initial, compiled, installed = builder.capture_registry.call_args_list
         initial_runtime, installed_runtime = builder.capture_runtime_notices.call_args_list
+        self.assertEqual(first_graphs.kwargs["notice_env"], initial_runtime.args[0])
+        self.assertEqual(
+            last_graphs.kwargs["notice_env"],
+            dict(initial_runtime.args[0], CARGO_NET_OFFLINE="true"),
+        )
         self.assertEqual(initial.args, (graph, notice_graph))
         self.assertEqual(initial.kwargs, {"env": initial_runtime.args[0]})
         self.assertEqual(compiled.args, (builder.compiled_graph,))

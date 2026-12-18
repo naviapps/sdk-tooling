@@ -13,15 +13,18 @@ use std::{
 };
 use tar::Archive;
 
+mod graph;
 mod retained;
 mod snapshot;
 
+#[doc(hidden)]
+pub use graph::select_graphs;
 pub use retained::{
     CapturedNotices, RetainedNoticeDocument, capture_notices, verify_retained,
     verify_with_retained_notices,
 };
 #[doc(hidden)]
-pub use snapshot::capture_snapshot;
+pub use snapshot::{capture_graph_snapshot, capture_snapshot};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

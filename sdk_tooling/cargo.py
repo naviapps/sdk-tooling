@@ -9,6 +9,7 @@ Native builds read the library notice from the pinned compiler component.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tomllib
@@ -16,18 +17,16 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from . import registry_notices
+from . import cargo_tools, registry_notices
 from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .git_sources import pinned_checkout_root, verify_checkout
 from .registry_sources import (
-    cached_metadata,
     inspection_runner,
     lock_index,
     locked_metadata,
     locked_package,
     package_identity,
-    select_targets,
 )
 
 _SKIP = {".git", ".jj", "target", ".native-build", "Artifacts", "ThirdParty", "__pycache__"}
@@ -238,6 +237,36 @@ def locked_git_checkouts(root, dependencies, *, target="host-tuple", environment
     return checkouts
 
 
+def _graph_selection(packages, targets):
+    if isinstance(packages, str) or isinstance(targets, str) or not packages or not targets:
+        raise ValueError("Select package names and at least one target")
+    return {"roots": sorted(set(packages)), "targets": sorted(set(targets))}
+
+
+def _select_graphs(root, env, selections, *, helper_env):
+    offline_env = _offline_environment(env)
+    targets = dict.fromkeys(target for selection in selections for target in selection["targets"])
+    result = cargo_tools.run(
+        root,
+        "cargo-registry",
+        ["select"],
+        env=_notice_environment(env if helper_env is None else helper_env, offline=False),
+        input=json.dumps(
+            {
+                "metadata": {
+                    target: locked_metadata(root, target, offline_env) for target in targets
+                },
+                "selections": selections,
+            }
+        ).encode(),
+        capture_output=True,
+    )
+    if result.returncode:
+        message = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(message or "Cargo graph selection failed")
+    return json.loads(result.stdout)
+
+
 class CargoDependencies:
     """Resolve the union of explicit targets' selected normal/build closures.
 
@@ -246,15 +275,15 @@ class CargoDependencies:
     """
 
     @classmethod
-    def resolver(cls, root, env):
+    def resolve_many(cls, root, env, *graphs, helper_env=None):
         """Share Cargo metadata across selections in one preparation phase."""
-        root, env = Path(root).resolve(), dict(env)
-        metadata = cached_metadata(root, _offline_environment(env))
-
-        def select(packages, targets):
-            return cls(root, packages, targets, env, _metadata=metadata)
-
-        return select
+        root = Path(root).resolve()
+        selections = [_graph_selection(packages, targets) for packages, targets in graphs]
+        selected = _select_graphs(root, env, selections, helper_env=helper_env)
+        return tuple(
+            cls(root, selection["roots"], selection["targets"], env, _graph=graph)
+            for selection, graph in zip(selections, selected, strict=True)
+        )
 
     def __init__(
         self,
@@ -263,24 +292,20 @@ class CargoDependencies:
         targets: Sequence[str],
         env: dict,
         *,
-        _metadata=None,
+        helper_env=None,
+        _graph=None,
     ):
         self.root = Path(root).resolve()
-        if isinstance(packages, str) or isinstance(targets, str) or not packages or not targets:
-            raise ValueError("Select package names and at least one target")
-        self.roots, self.targets = sorted(set(packages)), sorted(set(targets))
+        selection = _graph_selection(packages, targets)
+        self.roots, self.targets = selection["roots"], selection["targets"]
         self.env = _offline_environment(env)
-        metadata = cached_metadata(self.root, self.env) if _metadata is None else _metadata
-
-        try:
-            selected, workspace, features = select_targets(metadata, self.roots, self.targets)
-        except ValueError as error:
-            raise RuntimeError(str(error)) from error
+        if _graph is None:
+            (_graph,) = _select_graphs(self.root, env, [selection], helper_env=helper_env)
         order = lambda p: (p["name"], p["version"], p.get("source") or "")
-        self.packages = sorted(selected.values(), key=order)
-        self.workspace_packages = [p for p in self.packages if p["id"] in workspace]
-        self._workspace = workspace
-        self._features = features
+        self.packages = sorted(_graph["packages"], key=order)
+        self._workspace = set(_graph["workspace"])
+        self.workspace_packages = [p for p in self.packages if p["id"] in self._workspace]
+        self._features = _graph["features"]
 
     def packages_for_target(self, target):
         return (package for package in self.packages if target in self._features[package["id"]])

@@ -1,5 +1,6 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_notices, capture_snapshot, read_workspace_lock, verify_retained,
+    PackageRequest, Result, capture_graph_snapshot, capture_notices, capture_snapshot,
+    read_workspace_lock, select_graphs, verify_retained,
 };
 use serde::Deserialize;
 use std::{
@@ -22,6 +23,8 @@ enum Mode<'a> {
     Verify,
     Capture(&'a str),
     Snapshot(Option<&'a str>),
+    SnapshotGraphs(Option<&'a str>),
+    Select,
 }
 
 fn notice_directory(directory: &OsStr) -> Result<&str> {
@@ -34,25 +37,41 @@ fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let mode = match args.as_slice() {
         [] => Mode::Verify,
+        [command] if command == "select" => Mode::Select,
         [command, directory] if command == "capture" => Mode::Capture(notice_directory(directory)?),
         [command] if command == "snapshot" => Mode::Snapshot(None),
         [command, directory] if command == "snapshot" => {
             Mode::Snapshot(Some(notice_directory(directory)?))
         }
+        [command] if command == "snapshot-graphs" => Mode::SnapshotGraphs(None),
+        [command, directory] if command == "snapshot-graphs" => {
+            Mode::SnapshotGraphs(Some(notice_directory(directory)?))
+        }
         _ => {
             return Err(
-                "Usage: sdk-cargo-registry [capture notice-directory | snapshot [notice-directory]] < packages.json"
+                "Usage: sdk-cargo-registry [select | capture notice-directory | snapshot [notice-directory] | snapshot-graphs [notice-directory]] < request.json"
                     .into(),
             );
         }
     };
     let mut input = Vec::new();
     io::stdin().lock().read_to_end(&mut input)?;
+    let mut stdout = io::stdout().lock();
+    if matches!(mode, Mode::Select) {
+        stdout.write_all(&select_graphs(&input)?)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
     let root = env::current_dir()?.canonicalize()?;
     let lock = read_workspace_lock(&root)?;
-    let mut stdout = io::stdout().lock();
     if let Mode::Snapshot(directory) = mode {
         let snapshot = capture_snapshot(&lock, &input, &root, directory)?;
+        serde_json::to_writer(&mut stdout, &snapshot)?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
+    if let Mode::SnapshotGraphs(directory) = mode {
+        let snapshot = capture_graph_snapshot(&lock, &input, &root, directory)?;
         serde_json::to_writer(&mut stdout, &snapshot)?;
         writeln!(stdout)?;
         return Ok(());

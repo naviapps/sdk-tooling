@@ -576,7 +576,9 @@ class XcframeworkBuilder(FfiProduct):
                 raise ValueError(
                     "Rust compiler changed during build; staged output was not installed"
                 )
-            final_graph, final_notice_graph = self.prepare_dependencies(env, targets=self.targets)
+            final_graph, final_notice_graph = self.prepare_dependencies(
+                env, targets=self.targets, notice_env=dict(env, CARGO_NET_OFFLINE="true")
+            )
             final_registry = self.capture_registry(
                 final_graph, final_notice_graph, env=env, offline=True
             )

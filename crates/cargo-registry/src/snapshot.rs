@@ -6,7 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[derive(Deserialize)]
@@ -15,24 +15,58 @@ struct RegistryPackage {
     name: String,
     version: String,
     source: String,
-    manifest_path: PathBuf,
+    manifest_path: String,
     sources: bool,
     notices: bool,
+}
+
+#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryKey {
+    name: String,
+    version: String,
+    source: String,
+    manifest_path: String,
+}
+
+impl RegistryPackage {
+    fn key(&self) -> RegistryKey {
+        RegistryKey {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            source: self.source.clone(),
+            manifest_path: self.manifest_path.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockOnlyPackage {
+    name: String,
+    version: String,
+    source: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum RequestedPackage {
     Registry(RegistryPackage),
-    LockOnly {
-        name: String,
-        version: String,
-        source: Option<String>,
-    },
+    LockOnly(LockOnlyPackage),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphRequest {
+    sources: Vec<RegistryKey>,
+    notices: Option<Vec<RegistryKey>>,
+    locked: Vec<LockOnlyPackage>,
 }
 
 #[derive(Serialize)]
 struct SnapshotPackage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<RegistryKey>,
     cache_id: String,
     checksum: String,
     inputs: Option<BTreeMap<String, String>>,
@@ -54,18 +88,73 @@ pub fn capture_snapshot(
     notice_directory: Option<&str>,
 ) -> Result<impl Serialize> {
     let requested: Vec<RequestedPackage> = serde_json::from_slice(input)?;
+    capture_requested(
+        lock_bytes,
+        &requested,
+        workspace_root,
+        notice_directory,
+        false,
+    )
+}
+
+/// Merge exact source and notice graph requests and verify the resulting snapshot.
+pub fn capture_graph_snapshot(
+    lock_bytes: &[u8],
+    input: &[u8],
+    workspace_root: &Path,
+    notice_directory: Option<&str>,
+) -> Result<impl Serialize> {
+    let request: GraphRequest = serde_json::from_slice(input)?;
+    if request.notices.is_some() != notice_directory.is_some() {
+        return Err("Select both a registry notice graph and its notice directory".into());
+    }
+    let mut registry = BTreeMap::new();
+    for package in request.sources {
+        registry.entry(package).or_insert((true, false));
+    }
+    for package in request.notices.into_iter().flatten() {
+        registry.entry(package).or_insert((false, false)).1 = true;
+    }
+    let mut requested = Vec::with_capacity(registry.len() + request.locked.len());
+    requested.extend(registry.into_iter().map(|(key, (sources, notices))| {
+        RequestedPackage::Registry(RegistryPackage {
+            name: key.name,
+            version: key.version,
+            source: key.source,
+            manifest_path: key.manifest_path,
+            sources,
+            notices,
+        })
+    }));
+    requested.extend(request.locked.into_iter().map(RequestedPackage::LockOnly));
+    capture_requested(
+        lock_bytes,
+        &requested,
+        workspace_root,
+        notice_directory,
+        true,
+    )
+}
+
+fn capture_requested(
+    lock_bytes: &[u8],
+    requested: &[RequestedPackage],
+    workspace_root: &Path,
+    notice_directory: Option<&str>,
+    include_keys: bool,
+) -> Result<Snapshot> {
     let lock = Lock::parse(lock_bytes)?;
     let index = lock.index();
     let mut registry = Vec::new();
     let mut selected = BTreeSet::new();
-    for package in &requested {
+    for package in requested {
         let package = match package {
             RequestedPackage::Registry(package) => package,
-            RequestedPackage::LockOnly {
+            RequestedPackage::LockOnly(LockOnlyPackage {
                 name,
                 version,
                 source,
-            } => {
+            }) => {
                 let source = source.as_deref();
                 if source.is_some_and(|source| !source.starts_with("git+")) {
                     return Err("Registry packages need source or notice verification".into());
@@ -84,7 +173,7 @@ pub fn capture_snapshot(
             &package.name,
             &package.version,
             &package.source,
-            &package.manifest_path,
+            Path::new(&package.manifest_path),
         )) {
             return Err("Registry snapshot contains duplicate package requests".into());
         }
@@ -107,7 +196,7 @@ pub fn capture_snapshot(
             name: &package.name,
             version: &package.version,
             source: &package.source,
-            manifest_path: &package.manifest_path,
+            manifest_path: Path::new(&package.manifest_path),
         };
         let mut archive = verify_package(
             &index,
@@ -120,6 +209,7 @@ pub fn capture_snapshot(
                 .map(|(index, _)| index),
         )?;
         packages.push(SnapshotPackage {
+            package: include_keys.then(|| package.key()),
             // Keep the checkout path local while distinguishing distinct cache entries.
             cache_id: sha256_hex(archive.crate_path.as_os_str().as_encoded_bytes()),
             checksum: archive.checksum.clone(),

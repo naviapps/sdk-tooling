@@ -1,4 +1,4 @@
-"""Offline fixtures: no Cargo builds, real Git commands or network access."""
+"""Offline dependency fixtures with the locked Rust graph and registry helper."""
 
 import argparse
 import copy
@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -79,6 +78,32 @@ class SymlinkFixtureTests(unittest.TestCase):
 
 
 class CargoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        result = subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--target",
+                "host-tuple",
+                "--message-format=json",
+                "-p",
+                "sdk-cargo-registry",
+                "--bin",
+                "sdk-cargo-registry",
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            check=True,
+        )
+        artifacts = (json.loads(line) for line in result.stdout.splitlines())
+        cls.registry_helper = next(
+            artifact["executable"]
+            for artifact in artifacts
+            if artifact["reason"] == "compiler-artifact" and artifact["executable"]
+        )
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -118,8 +143,10 @@ class CargoTests(unittest.TestCase):
         self.command_patch = patch.object(subprocess, "check_output", side_effect=self.command)
         self.command_patch.start()
         self.addCleanup(self.command_patch.stop)
-        self.registry_run = self.enterContext(
-            patch.object(registry_notices.cargo_tools, "run", side_effect=self.registry_response)
+        self.selection_run = Mock(side_effect=self.run_registry_helper)
+        self.registry_run = Mock(side_effect=self.run_registry_helper)
+        self.enterContext(
+            patch.object(registry_notices.cargo_tools, "run", side_effect=self.registry_command)
         )
 
     def workspace(self, name, directory):
@@ -183,42 +210,17 @@ class CargoTests(unittest.TestCase):
         )
         return package
 
-    def registry_response(self, root, crate, arguments, *, env, input, capture_output):
-        self.assertEqual((root, crate, arguments[0]), (self.root, "cargo-registry", "snapshot"))
+    def registry_command(self, root, crate, arguments, **process):
+        command = self.selection_run if arguments == ["select"] else self.registry_run
+        return command(root, crate, arguments, **process)
+
+    def run_registry_helper(self, root, crate, arguments, *, env, input, capture_output):
+        self.assertEqual((root, crate), (self.root, "cargo-registry"))
         self.assertTrue(capture_output)
         self.assertNotIn("GH_TOKEN", env)
-        lock = (root / "Cargo.lock").read_bytes()
-        identities = [
-            (package["name"], package["version"], package.get("source"))
-            for package in tomllib.loads(lock.decode()).get("package", [])
-        ]
-        packages = []
-        for request in json.loads(input):
-            identity = (request["name"], request["version"], request["source"])
-            count = identities.count(identity)
-            if count != 1:
-                reason = "unique" if count else "exact"
-                return subprocess.CompletedProcess(
-                    [], 1, stdout=b"", stderr=f"No {reason} Cargo.lock identity".encode()
-                )
-            if "manifest_path" not in request:
-                continue
-            record = self.registry_records[identity]
-            manifest = Path(request["manifest_path"])
-            packages.append(
-                {
-                    "cache_id": sha(os.fsencode(manifest.resolve(strict=True))),
-                    "checksum": record["checksum"],
-                    "inputs": record["inputs"] if request["sources"] else None,
-                }
-            )
-        response = {
-            "lock_digest": sha(lock),
-            "packages": packages,
-            "files": {},
-            "retained": {},
-        }
-        return subprocess.CompletedProcess([], 0, stdout=json.dumps(response).encode(), stderr=b"")
+        return subprocess.run(
+            [self.registry_helper, *arguments], cwd=root, input=input, capture_output=True
+        )
 
     def add_git(self, *, root_crate=False):
         self.git_root = self.base / "private checkout"
@@ -372,6 +374,23 @@ class CargoTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "different workspace root"):
             registry_sources.locked_metadata(self.root, TARGETS[0], self.env, read=read)
 
+    def test_selected_graph_rejects_changed_cargo_descriptors_across_targets(self):
+        def command(arguments, **options):
+            metadata = json.loads(self.command(arguments, **options))
+            if arguments[-1] == TARGETS[1]:
+                for package in metadata["packages"]:
+                    if package["id"] == self.registry["id"]:
+                        package["metadata"] = {"description": "Changed on the second target"}
+            return json.dumps(metadata).encode()
+
+        with (
+            patch.object(subprocess, "check_output", side_effect=command),
+            self.assertRaisesRegex(
+                RuntimeError, "Cargo package descriptor changed between targets"
+            ),
+        ):
+            self.dependencies()
+
     def test_build_preparation_shares_metadata_and_verifies_each_exact_registry_request_once(self):
         other = self.workspace("other-ffi", "other")
         notice_only = self.registry_package("notice-only")
@@ -401,15 +420,15 @@ class CargoTests(unittest.TestCase):
             self.env, targets=TARGETS[:2], windows_target=TARGETS[2]
         )
         self.assertCountEqual([args[-1] for args, _ in self.calls], TARGETS)
+        self.selection_run.assert_called_once()
         snapshot = product.capture_registry(dependencies, notices, env=self.env)
         receipt = dependencies.configure_remaps(
             self.env.copy(), sysroot=self.sysroot, registry_snapshot=snapshot
         )
         self.registry_run.assert_called_once()
-        rows = json.loads(self.registry_run.call_args.kwargs["input"])
-        registry_rows = [row for row in rows if "manifest_path" in row]
+        request = json.loads(self.registry_run.call_args.kwargs["input"])
         self.assertCountEqual(
-            [row for row in rows if "manifest_path" not in row],
+            request["locked"],
             [
                 {"name": "sample-core", "version": "0.1.0", "source": None},
                 {"name": "sample-ffi", "version": "0.1.0", "source": None},
@@ -420,15 +439,16 @@ class CargoTests(unittest.TestCase):
             return tuple(package[name] for name in ("name", "version", "source", "manifest_path"))
 
         self.assertEqual(
-            {key(row): (row["sources"], row["notices"]) for row in registry_rows},
-            {
-                key(self.registry): (True, True),
-                key(other_path): (True, False),
-                key(mirror): (True, False),
-                key(notice_only): (False, True),
-            },
+            {key(row) for row in request["sources"]},
+            {key(self.registry), key(other_path), key(mirror)},
         )
-        self.assertEqual(set(snapshot.cache_ids), {key(row) for row in registry_rows})
+        self.assertEqual(
+            {key(row) for row in request["notices"]}, {key(self.registry), key(notice_only)}
+        )
+        self.assertEqual(
+            set(snapshot.cache_ids),
+            {key(self.registry), key(other_path), key(mirror), key(notice_only)},
+        )
         self.assertEqual(set(snapshot.sources), {key(self.registry), key(other_path), key(mirror)})
         self.assertFalse((self.root / "ThirdParty").exists())
         self.assertEqual(receipt["roots"], ["sample-ffi"])
@@ -448,15 +468,9 @@ class CargoTests(unittest.TestCase):
         current = product.dependency_provenance(self.env, targets=TARGETS[:2])
         self.assertIn("other-ffi", {package["name"] for package in current["packages"]})
         standalone = self.registry_run.call_args
-        self.assertEqual(standalone.args, (self.root, "cargo-registry", ["snapshot"]))
+        self.assertEqual(standalone.args, (self.root, "cargo-registry", ["snapshot-graphs"]))
         self.assertEqual(standalone.kwargs["env"]["CARGO_NET_OFFLINE"], "true")
-        self.assertTrue(
-            all(
-                row["sources"] and not row["notices"]
-                for row in json.loads(standalone.kwargs["input"])
-                if "manifest_path" in row
-            )
-        )
+        self.assertIsNone(json.loads(standalone.kwargs["input"])["notices"])
         self.assertEqual(
             [args[-1] for args, _ in self.calls[prepublication_calls:]], sorted(TARGETS[:2])
         )
@@ -907,8 +921,16 @@ class CargoTests(unittest.TestCase):
             REGISTRY_NOTICE_INDEX: b"generated ownership index\n",
         }
 
-        def replace_after_verification(*args, **kwargs):
-            result = self.registry_response(*args, **kwargs)
+        def replace_after_verification(root, crate, arguments, *, env, input, capture_output):
+            request = json.loads(input) | {"notices": None}
+            result = self.run_registry_helper(
+                root,
+                crate,
+                arguments[:1],
+                env=env,
+                input=json.dumps(request).encode(),
+                capture_output=capture_output,
+            )
             response = json.loads(result.stdout) | {
                 "files": {name: data.hex() for name, data in generated.items()},
                 "retained": {name: data.hex() for name, data in retained.items()},
@@ -940,21 +962,26 @@ class CargoTests(unittest.TestCase):
 
         online, offline = self.registry_run.call_args_list
         for call in (online, offline):
-            self.assertEqual(call.args, (self.root, "cargo-registry", ["snapshot", "legal/Scoped"]))
             self.assertEqual(
-                json.loads(call.kwargs["input"]),
-                [
-                    {
-                        "name": "public-dep",
-                        "version": "1.2.3",
-                        "source": SOURCE,
-                        "manifest_path": self.registry["manifest_path"],
-                        "sources": True,
-                        "notices": True,
-                    },
-                    {"name": "sample-core", "version": "0.1.0", "source": None},
-                    {"name": "sample-ffi", "version": "0.1.0", "source": None},
-                ],
+                call.args, (self.root, "cargo-registry", ["snapshot-graphs", "legal/Scoped"])
+            )
+            request = json.loads(call.kwargs["input"])
+            package = {
+                "name": "public-dep",
+                "version": "1.2.3",
+                "source": SOURCE,
+                "manifest_path": self.registry["manifest_path"],
+            }
+            self.assertEqual(
+                request,
+                {
+                    "sources": [package],
+                    "notices": [package],
+                    "locked": [
+                        {"name": "sample-core", "version": "0.1.0", "source": None},
+                        {"name": "sample-ffi", "version": "0.1.0", "source": None},
+                    ],
+                },
             )
             self.assertTrue(call.kwargs["capture_output"])
             helper_env = call.kwargs["env"]

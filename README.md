@@ -1,8 +1,9 @@
 # SDK tooling
 
 Developer tools for native SDK build, packaging and consumer verification.
-The CLI uses standard-library Python. Rust helpers verify compiler provenance,
-macOS framework libraries and Windows DLLs.
+The CLI uses standard-library Python. Rust helpers select Cargo dependency
+graphs, verify registry snapshots and compiler provenance, and inspect macOS
+framework libraries and Windows DLLs.
 Consumers can use the prepared SDK packages directly.
 
 ## Documentation

@@ -56,18 +56,13 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
     """Verify each selected cache entry once and return the requested inputs."""
     if (notice_graph is None) != (notice_directory is None):
         raise ValueError("Select both a registry notice graph and its notice directory")
-    requests = {
-        package_key(package): dict(package, sources=True, notices=False)
-        for package in graph.registry_packages()
-    }
-    arguments = ["snapshot"]
+    arguments = ["snapshot-graphs"]
+    notices = None
     if notice_graph is not None:
         if notice_graph.root != graph.root:
             raise ValueError("Registry source and notice graphs must share a workspace")
         arguments.append(notice_directory)
-        for package in notice_graph.registry_packages():
-            row = requests.setdefault(package_key(package), dict(package, sources=False))
-            row["notices"] = True
+        notices = notice_graph.registry_packages()
 
     locked = tuple(graph.lock_only_packages())
     result = cargo_tools.run(
@@ -76,13 +71,14 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         arguments,
         env=env,
         input=json.dumps(
-            [
-                *requests.values(),
-                *(
+            {
+                "sources": graph.registry_packages(),
+                "notices": notices,
+                "locked": [
                     {"name": name, "version": version, "source": source}
                     for name, version, source in locked
-                ),
-            ]
+                ],
+            }
         ).encode(),
         capture_output=True,
     )
@@ -91,12 +87,10 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         raise RuntimeError(message or "Cargo registry verification failed")
     captured = json.loads(result.stdout)
     sources, cache_ids = {}, {}
-    for (key, request), record in zip(requests.items(), captured["packages"], strict=True):
+    for record in captured["packages"]:
+        key = package_key(record["package"])
         cache_ids[key] = record["cache_id"]
-        inputs = record["inputs"]
-        if request["sources"]:
-            if not isinstance(inputs, dict):
-                raise RuntimeError("Cargo registry verification omitted selected source inputs")
+        if (inputs := record["inputs"]) is not None:
             sources[key] = RegistrySource(record["checksum"], inputs)
     return RegistrySnapshot(
         lock_digest=captured["lock_digest"],
