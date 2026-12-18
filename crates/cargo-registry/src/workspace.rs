@@ -1,5 +1,4 @@
 use crate::{Result, is_link, ordinary_component, sha256_hex};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fs, io,
@@ -8,18 +7,15 @@ use std::{
 
 type Digests = BTreeMap<String, String>;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct WorkspacePackage {
-    id: String,
-    directory: PathBuf,
-    build_scripts: Vec<PathBuf>,
+    pub(crate) id: String,
+    pub(crate) directory: PathBuf,
+    pub(crate) build_scripts: Vec<PathBuf>,
 }
 
-#[derive(Serialize)]
 pub(crate) struct WorkspaceSnapshot {
-    inputs: Digests,
-    packages: BTreeMap<String, Digests>,
+    pub(crate) inputs: Digests,
+    pub(crate) packages: BTreeMap<String, Digests>,
 }
 
 pub(crate) struct Input {
@@ -87,7 +83,10 @@ pub(crate) fn capture_workspace(
     }
     let mut packages = BTreeMap::new();
     for package in selected {
-        let directory = relative_directory(&package.directory)?;
+        let directory = package.directory.as_path();
+        if !directory.as_os_str().is_empty() {
+            portable(directory)?;
+        }
         let manifest = directory.join("Cargo.toml");
         let input = files.require(&manifest)?;
         let mut hashes = BTreeMap::from([(portable(&manifest)?, input.digest.clone())]);
@@ -119,15 +118,6 @@ pub(crate) fn capture_workspace(
         }
     }
     Ok(WorkspaceSnapshot { inputs, packages })
-}
-
-fn relative_directory(path: &Path) -> Result<&Path> {
-    if path == Path::new(".") {
-        Ok(Path::new(""))
-    } else {
-        portable(path)?;
-        Ok(path)
-    }
 }
 
 fn portable(path: &Path) -> Result<String> {

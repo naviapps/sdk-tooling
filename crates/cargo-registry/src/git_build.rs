@@ -3,7 +3,6 @@ use crate::{
     sha256_hex,
     workspace::{build_path, fallback_build_script, input_file, read_input, strip_source_root},
 };
-use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
     borrow::Cow,
@@ -12,23 +11,19 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct GitPackage {
-    name: String,
-    version: String,
-    source: String,
-    manifest_path: String,
-    #[serde(skip_serializing)]
-    build_scripts: Vec<PathBuf>,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) source: String,
+    pub(crate) manifest_path: String,
+    pub(crate) build_scripts: Vec<PathBuf>,
 }
 
-#[derive(Serialize)]
 pub(crate) struct GitSource {
-    package: GitPackage,
-    checkout: PathBuf,
-    cache_id: String,
-    inputs: BTreeMap<String, String>,
+    pub(crate) package: GitPackage,
+    pub(crate) checkout: PathBuf,
+    pub(crate) cache_id: String,
+    pub(crate) inputs: BTreeMap<String, String>,
 }
 
 /// A locked Git package and explicit paths to verify outside or inside its crate.

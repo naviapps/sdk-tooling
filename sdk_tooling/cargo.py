@@ -13,6 +13,7 @@ import json
 import os
 import tomllib
 from collections.abc import Sequence
+from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -21,7 +22,6 @@ from .cargo_build import rustflags
 from .git_context import repository_environment, source_url
 from .registry_sources import (
     locked_metadata_output,
-    package_identity,
     run_git_inspection,
 )
 
@@ -244,6 +244,7 @@ class CargoDependencies:
         if _graph is None:
             selection = _graph_selection(packages, targets)
             (_graph,) = _select_graphs(self.root, env, [selection], helper_env=helper_env)
+        self._graph = _graph
         self.roots, self.targets = _graph["roots"], _graph["targets"]
         self.packages = _graph["packages"]
         self._workspace = set(_graph["workspace"])
@@ -255,69 +256,30 @@ class CargoDependencies:
 
     def provenance(self, *, registry_snapshot=None):
         """Return {roots, targets, workspaceInputs, packages}; no local absolute paths."""
-        return self._dependency_inputs(registry_snapshot)[0]
+        return deepcopy(self._verified_snapshot(registry_snapshot).provenance)
 
-    def _dependency_inputs(self, registry_snapshot):
-        if registry_snapshot is None:
-            registry_snapshot = registry_notices.snapshot(
+    def _verified_snapshot(self, snapshot):
+        if snapshot is None:
+            snapshot = registry_notices.snapshot(
                 self, env=_notice_environment(self.env, offline=True)
             )
-        if _hash(_read(self.root / "Cargo.lock")) != registry_snapshot.lock_digest:
+        if _hash(_read(self.root / "Cargo.lock")) != snapshot.lock_digest:
             raise RuntimeError("Cargo.lock changed after registry verification")
-        if not registry_snapshot.locked_packages.issuperset(self.lock_only_packages()):
-            raise RuntimeError("Registry snapshot lacks the exact locked package identities")
-        workspace = registry_snapshot.workspace_inputs.copy()
-        records = []
-        remaps = set()
+        if self.selection_digest() != snapshot.selection_digest:
+            raise RuntimeError("Cargo dependency selection changed after registry verification")
+        return snapshot
+
+    def selection_digest(self):
+        return _hash(json.dumps(self._graph, sort_keys=True).encode())
+
+    def snapshot_selection(self):
+        """Pass the selected descriptors to the source verifier after checking source URLs."""
         for package in self.packages:
-            source = package.get("source")
-            record = {
-                "name": package["name"],
-                "version": package["version"],
-                "features": self._features[package["id"]],
-            }
-            if package["id"] in self._workspace:
-                inputs = registry_snapshot.workspace_packages.get(package["id"])
-                if inputs is None:
-                    raise RuntimeError("Registry snapshot lacks the exact workspace source inputs")
-                record.update(source="workspace", inputs=inputs.copy())
-                workspace.update(
-                    (name, digest)
-                    for name, digest in inputs.items()
-                    if PurePosixPath(name).name == "Cargo.toml"
-                )
-            elif source and source.startswith(("registry+", "sparse+")):
+            if (source := package.get("source")) and source.startswith(
+                ("registry+", "sparse+", "git+")
+            ):
                 _source(source)
-                registry = registry_snapshot.sources.get(registry_notices.package_key(package))
-                if registry is None:
-                    raise RuntimeError("Registry snapshot lacks the exact locked source inputs")
-                record.update(
-                    source=source, checksum=registry.checksum, inputs=registry.inputs.copy()
-                )
-                remaps.add(
-                    (
-                        Path(package["manifest_path"]).parent,
-                        "/cargo/registry/" + package["name"] + "-" + package["version"],
-                    )
-                )
-            elif source and source.startswith("git+"):
-                git = registry_snapshot.git_sources.get(registry_notices.package_key(package))
-                if git is None:
-                    raise RuntimeError("Registry snapshot lacks the exact Git source inputs")
-                record.update(source=source, inputs=git.inputs.copy())
-                remaps.add((git.checkout, "/cargo/git/" + source.rsplit("#", 1)[1]))
-            else:
-                raise RuntimeError("External path patches are not immutable dependencies")
-            records.append(record)
-        return (
-            {
-                "roots": self.roots,
-                "targets": self.targets,
-                "workspaceInputs": workspace,
-                "packages": records,
-            },
-            remaps,
-        )
+        return self._graph
 
     def configure_remaps(self, env, *, sysroot, registry_snapshot=None):
         """Set stable remaps from the same verified inputs returned as provenance."""
@@ -325,7 +287,8 @@ class CargoDependencies:
         sysroot = Path(sysroot)
         if not sysroot.is_absolute() or not sysroot.is_dir():
             raise RuntimeError("Compiler did not report an installed absolute sysroot")
-        provenance, remaps = self._dependency_inputs(registry_snapshot)
+        snapshot = self._verified_snapshot(registry_snapshot)
+        remaps = set(snapshot.remaps)
         remaps.update(((self.root, "/workspace"), (sysroot, "/rust-toolchain")))
         for path, label in sorted(
             remaps, key=lambda item: (len(str(item[0])), str(item[0]), item[1])
@@ -334,7 +297,7 @@ class CargoDependencies:
             if flag not in flags:
                 flags.append(flag)
         env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
-        return provenance
+        return deepcopy(snapshot.provenance)
 
     def registry_packages(self):
         """Return the selected registry descriptors for verification."""
@@ -348,42 +311,3 @@ class CargoDependencies:
             for package in self.packages
             if (source := package.get("source")) and source.startswith(("registry+", "sparse+"))
         ]
-
-    def workspace_input_requests(self):
-        """Select the workspace manifests and build targets for native capture."""
-        for package in self.workspace_packages:
-            crate = Path(os.path.abspath(package["manifest_path"])).parent
-            if package.get("source") is not None or not crate.is_relative_to(self.root):
-                raise RuntimeError("Workspace package escapes the selected root")
-            scripts = []
-            for path in build_script_targets(package):
-                path = Path(os.path.abspath(path))
-                if not path.is_relative_to(self.root):
-                    raise RuntimeError("Build input escapes its selected source root")
-                scripts.append(path.relative_to(self.root).as_posix())
-            yield {
-                "id": package["id"],
-                "directory": crate.relative_to(self.root).as_posix(),
-                "build_scripts": scripts,
-            }
-
-    def lock_only_packages(self):
-        """Select workspace and Git identities that have no registry archive."""
-        for package in self.packages:
-            if package["id"] in self._workspace:
-                yield package_identity(package)
-            elif (source := package.get("source")) and source.startswith("git+"):
-                _source(source)
-                yield package_identity(package)
-
-    def git_input_requests(self):
-        """Select the exact cached Git manifests and declared build targets."""
-        for package in self.packages:
-            if (source := package.get("source")) and source.startswith("git+"):
-                yield {
-                    "name": package["name"],
-                    "version": package["version"],
-                    "source": _source(source),
-                    "manifest_path": package["manifest_path"],
-                    "build_scripts": [os.fspath(path) for path in build_script_targets(package)],
-                }

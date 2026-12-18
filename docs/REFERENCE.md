@@ -530,13 +530,14 @@ framework's `Resources/ThirdPartyNotices.txt`. Windows packages carry the indivi
 originals and their generated `registry-notices.json` index. The host
 `sdk-cargo-registry` helper checks each selected archive against `Cargo.lock` and
 verifies the unpacked source tree. When a dependency contributes to both build
-inputs and distribution notices, each capture verifies it once. Build receipts
-use the verified member hashes, and notice staging uses the captured original
-bytes. The same capture fingerprints the workspace lockfile, toolchain and Cargo
+inputs and distribution notices, each capture verifies it once. The helper returns
+the portable dependency record and the local compiler remaps from that same
+capture. Notice staging uses the captured original bytes. The capture also
+fingerprints the workspace lockfile, toolchain and Cargo
 configuration, selected manifests and build scripts. For locked Cargo Git
 dependencies, it checks the cached checkout and compares selected file bytes to
 the pinned Git tree, including ancestor manifests and build scripts. Build receipts
-record their repository-relative hashes. The local checkout paths supply compiler remaps.
+record their repository-relative hashes. Compiler remaps use the local checkout paths.
 Both producers capture these inputs before compilation and again offline before
 publication. The Windows producer also verifies build inputs before opening the
 staged library for the ABI probe.

@@ -3,12 +3,12 @@ use crate::{
     git_build::{GitPackage, GitSource, capture_git},
     retained::{Index, load_retained, render_notices},
     sha256_hex, verify_package,
-    workspace::{WorkspacePackage, WorkspaceSnapshot, capture_workspace},
+    workspace::{WorkspacePackage, WorkspaceSnapshot, build_path, capture_workspace},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Deserialize)]
@@ -22,7 +22,7 @@ struct RegistryPackage {
     notices: bool,
 }
 
-#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RegistryKey {
     name: String,
@@ -60,11 +60,78 @@ enum RequestedPackage {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GraphRequest {
-    sources: Vec<RegistryKey>,
+    graph: BuildGraph,
     notices: Option<Vec<RegistryKey>>,
-    locked: Vec<LockOnlyPackage>,
-    workspace: Option<Vec<WorkspacePackage>>,
-    git: Option<Vec<GitPackage>>,
+}
+
+type Features = BTreeMap<String, Vec<String>>;
+
+#[derive(Deserialize)]
+struct BuildGraph {
+    roots: Vec<String>,
+    targets: Vec<String>,
+    packages: Vec<BuildPackage>,
+    workspace: BTreeSet<String>,
+    features: BTreeMap<String, Features>,
+}
+
+#[derive(Deserialize)]
+struct BuildPackage {
+    id: String,
+    name: String,
+    version: String,
+    source: Option<String>,
+    manifest_path: String,
+    #[serde(default)]
+    targets: Vec<BuildTarget>,
+}
+
+#[derive(Deserialize)]
+struct BuildTarget {
+    kind: Vec<String>,
+    src_path: PathBuf,
+}
+
+#[derive(Serialize)]
+struct BuildProvenance {
+    roots: Vec<String>,
+    targets: Vec<String>,
+    #[serde(rename = "workspaceInputs")]
+    workspace_inputs: BTreeMap<String, String>,
+    packages: Vec<BuildDependency>,
+}
+
+#[derive(Serialize)]
+struct BuildDependency {
+    name: String,
+    version: String,
+    source: String,
+    features: Features,
+    inputs: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checksum: Option<String>,
+}
+
+enum BuildInputs {
+    Workspace(String),
+    Registry(RegistryKey),
+    Git(RegistryKey),
+}
+
+#[derive(Serialize)]
+struct CacheIdentity {
+    package: RegistryKey,
+    cache_id: String,
+}
+
+#[derive(Serialize)]
+struct GraphSnapshot {
+    lock_digest: String,
+    provenance: BuildProvenance,
+    remaps: BTreeSet<(PathBuf, String)>,
+    cache_ids: Vec<CacheIdentity>,
+    #[serde(flatten)]
+    notices: CapturedNotices,
 }
 
 #[derive(Serialize)]
@@ -82,10 +149,6 @@ struct Snapshot {
     packages: Vec<SnapshotPackage>,
     #[serde(flatten)]
     notices: CapturedNotices,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    workspace: Option<WorkspaceSnapshot>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    git: Vec<GitSource>,
 }
 
 /// Capture the locked registry inputs requested by the CLI as one snapshot.
@@ -114,32 +177,97 @@ pub fn capture_graph_snapshot(
     workspace_root: &Path,
     notice_directory: Option<&str>,
 ) -> Result<impl Serialize> {
-    let request: GraphRequest = serde_json::from_slice(input)?;
-    if request.notices.is_some() != notice_directory.is_some() {
+    let GraphRequest { mut graph, notices } = serde_json::from_slice(input)?;
+    if notices.is_some() != notice_directory.is_some() {
         return Err("Select both a registry notice graph and its notice directory".into());
     }
-    let mut registry = BTreeMap::new();
-    for package in request.sources {
-        registry.entry(package).or_insert((true, false));
-    }
-    for package in request.notices.into_iter().flatten() {
-        registry.entry(package).or_insert((false, false)).1 = true;
-    }
-    let mut requested = Vec::with_capacity(registry.len() + request.locked.len());
-    requested.extend(registry.into_iter().map(|(key, (sources, notices))| {
-        RequestedPackage::Registry(RegistryPackage {
-            name: key.name,
-            version: key.version,
-            source: key.source,
-            manifest_path: key.manifest_path,
-            sources,
-            notices,
-        })
-    }));
-    requested.extend(request.locked.into_iter().map(RequestedPackage::LockOnly));
     let lock = Lock::parse(lock_bytes)?;
     let index = lock.index();
-    let mut snapshot = capture_requested(
+    let mut workspace = Vec::new();
+    let mut git = Vec::new();
+    let mut registry = BTreeMap::new();
+    let mut selected = Vec::with_capacity(graph.packages.len());
+    for package in graph.packages {
+        let scripts = package.targets.into_iter().filter_map(|target| {
+            target
+                .kind
+                .iter()
+                .any(|kind| kind == "custom-build")
+                .then_some(target.src_path)
+        });
+        let manifest_path = Path::new(&package.manifest_path);
+        let directory = manifest_path
+            .parent()
+            .ok_or("Missing Cargo package directory")?;
+        let is_workspace = graph.workspace.contains(&package.id);
+        if is_workspace && (package.source.is_some() || !manifest_path.is_absolute()) {
+            return Err("Workspace package escapes the selected root".into());
+        }
+        let mut record = BuildDependency {
+            name: package.name,
+            version: package.version,
+            source: package.source.unwrap_or_default(),
+            features: graph
+                .features
+                .remove(&package.id)
+                .ok_or("Missing Cargo package features")?,
+            inputs: BTreeMap::new(),
+            checksum: None,
+        };
+        let inputs = if is_workspace {
+            index.package((&record.name, &record.version, None))?;
+            record.source = "workspace".into();
+            workspace.push(WorkspacePackage {
+                id: package.id.clone(),
+                directory: build_path(workspace_root, Path::new(""), directory)?,
+                build_scripts: scripts
+                    .map(|path| build_path(workspace_root, Path::new(""), &path))
+                    .collect::<Result<_>>()?,
+            });
+            BuildInputs::Workspace(package.id)
+        } else {
+            let key = RegistryKey {
+                name: record.name.clone(),
+                version: record.version.clone(),
+                source: record.source.clone(),
+                manifest_path: package.manifest_path,
+            };
+            if record.source.starts_with("git+") {
+                git.push(GitPackage {
+                    name: key.name.clone(),
+                    version: key.version.clone(),
+                    source: key.source.clone(),
+                    manifest_path: key.manifest_path.clone(),
+                    build_scripts: scripts.collect(),
+                });
+                BuildInputs::Git(key)
+            } else if record.source.starts_with("registry+") || record.source.starts_with("sparse+")
+            {
+                registry.insert(key.clone(), (true, false));
+                BuildInputs::Registry(key)
+            } else {
+                return Err("External path patches are not immutable dependencies".into());
+            }
+        };
+        selected.push((record, inputs));
+    }
+    for package in notices.into_iter().flatten() {
+        registry.entry(package).or_insert((false, false)).1 = true;
+    }
+    let requested: Vec<_> = registry
+        .into_iter()
+        .map(|(key, (sources, notices))| {
+            RequestedPackage::Registry(RegistryPackage {
+                name: key.name,
+                version: key.version,
+                source: key.source,
+                manifest_path: key.manifest_path,
+                sources,
+                notices,
+            })
+        })
+        .collect();
+    let snapshot = capture_requested(
         lock_bytes,
         &index,
         &requested,
@@ -147,12 +275,117 @@ pub fn capture_graph_snapshot(
         notice_directory,
         true,
     )?;
-    snapshot.workspace = request
-        .workspace
-        .map(|packages| capture_workspace(workspace_root, &snapshot.lock_digest, packages))
-        .transpose()?;
-    snapshot.git = capture_git(&index, request.git.unwrap_or_default())?;
-    Ok(snapshot)
+    let workspace = capture_workspace(workspace_root, &snapshot.lock_digest, workspace)?;
+    let git = capture_git(&index, git)?;
+    build_snapshot(
+        graph.roots,
+        graph.targets,
+        selected,
+        snapshot,
+        workspace,
+        git,
+    )
+}
+
+fn build_snapshot(
+    roots: Vec<String>,
+    targets: Vec<String>,
+    selected: Vec<(BuildDependency, BuildInputs)>,
+    snapshot: Snapshot,
+    mut workspace: WorkspaceSnapshot,
+    git: Vec<GitSource>,
+) -> Result<GraphSnapshot> {
+    let mut registry = BTreeMap::new();
+    let mut git_sources = BTreeMap::new();
+    let mut cache_ids = Vec::new();
+    for package in snapshot.packages {
+        let key = package
+            .package
+            .ok_or("Missing verified registry package identity")?;
+        cache_ids.push(CacheIdentity {
+            package: key.clone(),
+            cache_id: package.cache_id,
+        });
+        if let Some(inputs) = package.inputs {
+            registry.insert(key, (package.checksum, inputs));
+        }
+    }
+    for git in git {
+        let GitSource {
+            package,
+            cache_id,
+            checkout,
+            inputs,
+        } = git;
+        let key = RegistryKey {
+            name: package.name,
+            version: package.version,
+            source: package.source,
+            manifest_path: package.manifest_path,
+        };
+        cache_ids.push(CacheIdentity {
+            package: key.clone(),
+            cache_id,
+        });
+        git_sources.insert(key, (checkout, inputs));
+    }
+    let mut remaps = BTreeSet::new();
+    let mut packages = Vec::with_capacity(selected.len());
+    for (mut record, selection) in selected {
+        match selection {
+            BuildInputs::Workspace(id) => {
+                record.inputs = workspace
+                    .packages
+                    .remove(&id)
+                    .ok_or("Missing verified workspace inputs")?;
+                workspace.inputs.extend(
+                    record
+                        .inputs
+                        .iter()
+                        .filter(|(name, _)| name.rsplit('/').next() == Some("Cargo.toml"))
+                        .map(|(name, digest)| (name.clone(), digest.clone())),
+                );
+            }
+            BuildInputs::Registry(key) => {
+                let (checksum, inputs) = registry
+                    .remove(&key)
+                    .ok_or("Missing verified registry inputs")?;
+                record.checksum = Some(checksum);
+                record.inputs = inputs;
+                remaps.insert((
+                    Path::new(&key.manifest_path)
+                        .parent()
+                        .ok_or("Missing Cargo package directory")?
+                        .to_path_buf(),
+                    format!("/cargo/registry/{}-{}", key.name, key.version),
+                ));
+            }
+            BuildInputs::Git(key) => {
+                let (checkout, inputs) = git_sources
+                    .remove(&key)
+                    .ok_or("Missing verified Git inputs")?;
+                record.inputs = inputs;
+                let (_, revision) = key
+                    .source
+                    .rsplit_once('#')
+                    .ok_or("Missing verified Git revision")?;
+                remaps.insert((checkout, format!("/cargo/git/{revision}")));
+            }
+        }
+        packages.push(record);
+    }
+    Ok(GraphSnapshot {
+        lock_digest: snapshot.lock_digest,
+        provenance: BuildProvenance {
+            roots,
+            targets,
+            workspace_inputs: workspace.inputs,
+            packages,
+        },
+        remaps,
+        cache_ids,
+        notices: snapshot.notices,
+    })
 }
 
 fn capture_requested(
@@ -255,7 +488,5 @@ fn capture_requested(
         lock_digest: sha256_hex(lock_bytes),
         packages,
         notices,
-        workspace: None,
-        git: Vec::new(),
     })
 }

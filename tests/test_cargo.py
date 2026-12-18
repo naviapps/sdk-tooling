@@ -411,19 +411,12 @@ class CargoTests(unittest.TestCase):
         )
         self.registry_run.assert_called_once()
         request = json.loads(self.registry_run.call_args.kwargs["input"])
-        self.assertCountEqual(
-            request["locked"],
-            [
-                {"name": "sample-core", "version": "0.1.0", "source": None},
-                {"name": "sample-ffi", "version": "0.1.0", "source": None},
-            ],
-        )
 
         def key(package):
             return tuple(package[name] for name in ("name", "version", "source", "manifest_path"))
 
         self.assertEqual(
-            {key(row) for row in request["sources"]},
+            {key(row) for row in request["graph"]["packages"] if row["source"]},
             {key(self.registry), key(other_path), key(mirror)},
         )
         self.assertEqual(
@@ -433,7 +426,6 @@ class CargoTests(unittest.TestCase):
             set(snapshot.cache_ids),
             {key(self.registry), key(other_path), key(mirror), key(notice_only)},
         )
-        self.assertEqual(set(snapshot.sources), {key(self.registry), key(other_path), key(mirror)})
         self.assertFalse((self.root / "ThirdParty").exists())
         self.assertEqual(receipt["roots"], ["sample-ffi"])
         self.assertEqual(receipt["targets"], sorted(TARGETS[:2]))
@@ -493,7 +485,7 @@ class CargoTests(unittest.TestCase):
             changed = self.dependencies()
             with (
                 self.subTest(package=package["name"]),
-                self.assertRaisesRegex(RuntimeError, "exact locked package identities"),
+                self.assertRaisesRegex(RuntimeError, "Cargo dependency selection changed"),
             ):
                 changed.provenance(registry_snapshot=snapshot)
             for target in TARGETS:
@@ -514,7 +506,6 @@ class CargoTests(unittest.TestCase):
         alias.unlink()
         symlink_or_skip(self, alias, replacement, target_is_directory=True)
         current = product.capture_registry(dependencies, env=self.env, offline=True)
-        self.assertEqual(initial.sources, current.sources)
         self.assertEqual(
             dependencies.provenance(registry_snapshot=initial),
             dependencies.provenance(registry_snapshot=current),
@@ -525,7 +516,7 @@ class CargoTests(unittest.TestCase):
 
         self.registry["manifest_path"] = str(replacement / manifest)
         changed = self.dependencies()
-        with self.assertRaisesRegex(RuntimeError, "exact locked source inputs"):
+        with self.assertRaisesRegex(RuntimeError, "Cargo dependency selection changed"):
             changed.provenance(registry_snapshot=initial)
 
     def test_provenance_contains_workspace_build_inputs_without_local_absolute_paths(self):
@@ -541,6 +532,14 @@ class CargoTests(unittest.TestCase):
         self.assertIn("crates/core/build.rs", core["inputs"])
         (self.root / "crates/core/build.rs").write_text("fn main() { changed(); }\n")
         self.assertNotEqual(provenance, dependencies.provenance())
+
+    def test_provenance_records_a_package_at_the_workspace_root(self):
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text('[package]\nname = "sample-ffi"\nversion = "0.1.0"\n')
+        self.ffi["manifest_path"] = str(manifest)
+        receipt = self.dependencies().provenance()
+        record = next(row for row in receipt["packages"] if row["name"] == "sample-ffi")
+        self.assertEqual(record["inputs"], {"Cargo.toml": sha(manifest.read_bytes())})
 
     def test_workspace_snapshot_reuses_shared_manifest_bytes_for_all_packages(self):
         shared = self.root / "crates/Cargo.toml"
@@ -1075,30 +1074,8 @@ class CargoTests(unittest.TestCase):
                 "source": SOURCE,
                 "manifest_path": self.registry["manifest_path"],
             }
-            self.assertEqual(
-                request,
-                {
-                    "sources": [package],
-                    "notices": [package],
-                    "git": [],
-                    "workspace": [
-                        {
-                            "id": self.core["id"],
-                            "directory": "crates/core",
-                            "build_scripts": [],
-                        },
-                        {
-                            "id": self.ffi["id"],
-                            "directory": "crates/ffi",
-                            "build_scripts": [],
-                        },
-                    ],
-                    "locked": [
-                        {"name": "sample-core", "version": "0.1.0", "source": None},
-                        {"name": "sample-ffi", "version": "0.1.0", "source": None},
-                    ],
-                },
-            )
+            self.assertEqual(request["notices"], [package])
+            self.assertEqual(request["graph"], dependencies.snapshot_selection())
             self.assertTrue(call.kwargs["capture_output"])
             helper_env = call.kwargs["env"]
             self.assertEqual(helper_env["RUSTC"], "selected compiler")

@@ -126,14 +126,13 @@ class NativeInputsTests(unittest.TestCase):
         for path, content in sources.items():
             self.write(path, content)
         self.registry = RegistrySnapshot(
-            hashlib.sha256((self.root / "Cargo.lock").read_bytes()).hexdigest(),
-            {},
-            {"registry-notices.json": b"[]\n"},
-            {},
-            {},
-            frozenset(),
-            {},
-            {},
+            lock_digest=hashlib.sha256((self.root / "Cargo.lock").read_bytes()).hexdigest(),
+            selection_digest="selection digest",
+            provenance={},
+            remaps=(),
+            files={"registry-notices.json": b"[]\n"},
+            retained={},
+            cache_ids={},
         )
         self.capture_registry = self.enterContext(
             patch.object(ffi.FfiProduct, "capture_registry", return_value=self.registry)

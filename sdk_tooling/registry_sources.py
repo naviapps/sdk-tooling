@@ -6,12 +6,6 @@ from contextlib import nullcontext
 from . import cargo_tools
 from .workspaces import temporary_workspace
 
-PackageIdentity = tuple[str, str, str | None]
-
-
-def package_identity(package) -> PackageIdentity:
-    return package["name"], package["version"], package.get("source")
-
 
 def offline_command(arguments, root, env, *, operation):
     try:

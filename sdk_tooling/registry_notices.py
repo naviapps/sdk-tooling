@@ -2,38 +2,23 @@
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import cargo_tools
-from .registry_sources import PackageIdentity
 
 PackageKey = tuple[str, str, str, str]
 
 
 @dataclass(frozen=True)
-class RegistrySource:
-    checksum: str
-    inputs: dict[str, str]
-
-
-@dataclass(frozen=True)
-class GitSource:
-    checkout: Path
-    inputs: dict[str, str]
-
-
-@dataclass(frozen=True)
 class RegistrySnapshot:
     lock_digest: str
-    sources: dict[PackageKey, RegistrySource]
+    selection_digest: str
+    provenance: dict
+    remaps: tuple[tuple[Path, str], ...]
     files: dict[str, bytes]
     retained: dict[str, bytes]
     cache_ids: dict[PackageKey, str]
-    locked_packages: frozenset[PackageIdentity]
-    workspace_inputs: dict[str, str]
-    workspace_packages: dict[str, dict[str, str]]
-    git_sources: dict[PackageKey, GitSource] = field(default_factory=dict)
 
 
 def package_key(package) -> PackageKey:
@@ -74,49 +59,26 @@ def snapshot(graph, *, env, notice_graph=None, notice_directory=None):
         arguments.append(notice_directory)
         notices = notice_graph.registry_packages()
 
-    locked = tuple(graph.lock_only_packages())
+    selection = graph.snapshot_selection()
+    selection_digest = graph.selection_digest()
     result = cargo_tools.run(
         graph.root,
         "cargo-registry",
         arguments,
         env=env,
-        input=json.dumps(
-            {
-                "sources": graph.registry_packages(),
-                "notices": notices,
-                "workspace": list(graph.workspace_input_requests()),
-                "git": list(graph.git_input_requests()),
-                "locked": [
-                    {"name": name, "version": version, "source": source}
-                    for name, version, source in locked
-                ],
-            }
-        ).encode(),
+        input=json.dumps({"graph": selection, "notices": notices}).encode(),
         capture_output=True,
     )
     if result.returncode:
         message = result.stderr.decode(errors="replace").strip()
         raise RuntimeError(message or "Cargo registry verification failed")
     captured = json.loads(result.stdout)
-    sources, cache_ids = {}, {}
-    for record in captured["packages"]:
-        key = package_key(record["package"])
-        cache_ids[key] = record["cache_id"]
-        if (inputs := record["inputs"]) is not None:
-            sources[key] = RegistrySource(record["checksum"], inputs)
-    git_sources = {}
-    for record in captured.get("git", ()):
-        key = package_key(record["package"])
-        cache_ids[key] = record["cache_id"]
-        git_sources[key] = GitSource(Path(record["checkout"]), record["inputs"])
     return RegistrySnapshot(
         lock_digest=captured["lock_digest"],
-        sources=sources,
+        selection_digest=selection_digest,
+        provenance=captured["provenance"],
+        remaps=tuple((Path(path), label) for path, label in captured["remaps"]),
         files={name: bytes.fromhex(data) for name, data in captured["files"].items()},
         retained={name: bytes.fromhex(data) for name, data in captured["retained"].items()},
-        cache_ids=cache_ids,
-        locked_packages=frozenset(locked),
-        workspace_inputs=captured["workspace"]["inputs"],
-        workspace_packages=captured["workspace"]["packages"],
-        git_sources=git_sources,
+        cache_ids={package_key(row["package"]): row["cache_id"] for row in captured["cache_ids"]},
     )
