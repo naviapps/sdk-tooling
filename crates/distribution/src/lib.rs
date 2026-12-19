@@ -45,18 +45,29 @@ pub fn check_native(root: &Path, platform: Option<&str>) -> Result<(), Error> {
         scratch.path(),
         &executable,
     );
-    // Windows may briefly retain an executable after a fixture exits.
-    #[cfg(windows)]
-    for delay in [100, 200, 400, 800, 1600, 3200, 6400, 12800] {
-        if fs::remove_dir_all(scratch.path()).is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(delay));
-    }
-    let cleanup = scratch.close();
+    let cleanup = remove_workspace(scratch);
     result?;
     cleanup?;
     Ok(())
+}
+
+fn remove_workspace(scratch: tempfile::TempDir) -> io::Result<()> {
+    #[cfg(not(windows))]
+    return scratch.close();
+    #[cfg(windows)]
+    {
+        // After a fixture exits, Windows may briefly retain open handles.
+        // Take ownership of the path once so TempDir does not delete it twice.
+        let path = scratch.keep();
+        for delay in [100, 200, 400, 800, 1600, 3200, 6400, 12800] {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(delay)),
+            }
+        }
+        fs::remove_dir_all(path)
+    }
 }
 
 /// Admit a pinned SDK checkout and dispatch its distribution command.
