@@ -593,6 +593,38 @@ mod tests {
         );
     }
 
+    // The hosted native source check has an actual Visual Studio installation.
+    // Verify the complete selection before SDK distribution consumes this API.
+    #[cfg(windows)]
+    #[test]
+    fn selects_the_real_msvc_environment_on_a_native_host() {
+        let Ok(host) = host_architecture() else {
+            return;
+        };
+        let selected = select_environment(
+            host,
+            host,
+            std::env::vars_os().collect(),
+            false,
+            |step, command, _private| {
+                let output = command.output().map_err(io_error)?;
+                if !output.status.success() {
+                    return Err(format!("{step} failed: {}", output.status));
+                }
+                Ok(output.stdout)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_machine(&selected.tools["cl.exe"]).unwrap(),
+            host.machine()
+        );
+        assert_eq!(
+            read_machine(&selected.tools["link.exe"]).unwrap(),
+            host.machine()
+        );
+    }
+
     #[test]
     fn cargo_target_replaces_case_and_triple_aliases() {
         let mut selection = Selection {
