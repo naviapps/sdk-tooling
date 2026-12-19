@@ -268,6 +268,38 @@ fn verify_selection(
     })
 }
 
+fn developer_command(
+    cmd: &Path,
+    developer: &Path,
+    host: Architecture,
+    target: Architecture,
+    environment: &Environment,
+) -> Command {
+    // cmd.exe interprets forward slashes as switches, including inside paths
+    // passed to CALL. PathBuf can retain them after joining a multi-part string.
+    let developer: PathBuf = developer.components().collect();
+    let script = format!(
+        "call \"{}\" -no_logo -arch={} -host_arch={} && set",
+        developer.display(),
+        target.name(),
+        host.name()
+    );
+    let mut command = Command::new(cmd);
+    command
+        .args(["/d", "/u", "/s", "/c"])
+        .env_clear()
+        .envs(environment);
+    // cmd.exe's /s /c requires its own quoting for embedded batch paths.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.raw_arg(format!("\"{script}\""));
+    }
+    #[cfg(not(windows))]
+    command.arg(script);
+    command
+}
+
 /// Discover and verify Visual Studio for a specific host and target.
 /// The caller controls process timeouts and the private capture's handling.
 pub fn select_environment(
@@ -283,7 +315,10 @@ pub fn select_environment(
         .collect();
     environment.insert("VSLANG".into(), "1033".into());
     let program_files = command_path(Path::new(variable(&environment, "PROGRAMFILES(X86)")))?;
-    let vswhere = program_files.join("Microsoft Visual Studio/Installer/vswhere.exe");
+    let vswhere = program_files
+        .join("Microsoft Visual Studio")
+        .join("Installer")
+        .join("vswhere.exe");
     let mut command = Command::new(vswhere);
     command.args([
         "-utf8",
@@ -314,37 +349,27 @@ pub fn select_environment(
         ),
     )?;
     let installation = command_path(Path::new(installation))?;
-    let developer = installation.join("Common7/Tools/VsDevCmd.bat");
+    let developer = installation
+        .join("Common7")
+        .join("Tools")
+        .join("VsDevCmd.bat");
     require(
         developer.is_file(),
         "Visual Studio developer environment is missing",
     )?;
-    let cmd =
-        command_path(Path::new(variable(&environment, "SYSTEMROOT")))?.join("System32/cmd.exe");
-    let script = format!(
-        "call \"{}\" -no_logo -arch={} -host_arch={} && set",
-        developer.display(),
-        target.name(),
-        host.name()
-    );
-    let mut command = Command::new(cmd);
-    command
-        .args(["/d", "/u", "/s", "/c"])
-        .env_clear()
-        .envs(&environment);
-    // cmd.exe's /s /c requires its own quoting for embedded batch paths.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.raw_arg(format!("\"{script}\""));
-    }
-    #[cfg(not(windows))]
-    command.arg(script);
-    environment.extend(parse_developer_environment(&capture(
-        "02-msvc-environment",
-        &mut command,
-        true,
-    )?)?);
+    let cmd = command_path(Path::new(variable(&environment, "SYSTEMROOT")))?
+        .join("System32")
+        .join("cmd.exe");
+    let mut command = developer_command(&cmd, &developer, host, target, &environment);
+    let output = capture("02-msvc-environment", &mut command, true).map_err(|error| {
+        format!(
+            "Cannot initialize {}-hosted {} MSVC using {}: {error}",
+            host.name(),
+            target.name(),
+            developer.display(),
+        )
+    })?;
+    environment.extend(parse_developer_environment(&output)?);
     verify_selection(environment, installation, host, target, include_resources)
 }
 
@@ -514,6 +539,57 @@ mod tests {
             .err()
             .unwrap()
             .contains("kernel32.lib")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launches_a_batch_file_with_spaces_using_the_real_developer_command() {
+        use std::{env, time::SystemTime};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = env::temp_dir().join(format!(
+            "sdk msvc {} {}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let developer = fixture.0.join("Common7/Tools/VsDevCmd.bat");
+        fs::create_dir_all(developer.parent().unwrap()).unwrap();
+        fs::write(&developer, b"@echo off\r\nset \"SDK_MSVC_FIXTURE=%*\"\r\n").unwrap();
+        let environment = env::vars_os()
+            .map(|(name, value)| (name.to_ascii_uppercase(), value))
+            .collect();
+        let cmd = Path::new(variable(&environment, "SYSTEMROOT"))
+            .join("System32")
+            .join("cmd.exe");
+        let output = developer_command(
+            &cmd,
+            &developer,
+            Architecture::Arm64,
+            Architecture::X64,
+            &environment,
+        )
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture developer command failed: {}",
+            output.status
+        );
+        let developer_environment = parse_developer_environment(&output.stdout).unwrap();
+        assert!(
+            variable(&developer_environment, "SDK_MSVC_FIXTURE")
+                == "-no_logo -arch=x64 -host_arch=arm64"
         );
     }
 
