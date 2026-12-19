@@ -223,19 +223,10 @@ def _inspect_library(builder, path, architecture, inspector):
 
 def tool_inputs():
     source = Path(__file__).resolve()
-    root = cargo_tools.source_root(package=source.parent)
-    support = (
+    return tool_input_hashes(
+        source,
         source.with_name("workspaces.py"),
-        source.with_name("rust_tools.py"),
         source.with_name("windows_msvc.py"),
-    )
-    return tool_input_hashes(source, *support) | hashes(
-        [
-            root / PE_INSPECTOR,
-            root / rust_tools.C_HEADER_SOURCE,
-            root / rust_tools.PE_HEADER_SOURCE,
-        ],
-        root,
     )
 
 

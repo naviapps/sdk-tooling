@@ -154,9 +154,9 @@ class XcframeworkBuilder(FfiProduct):
 
     def tool_inputs(self):
         root = cargo_tools.source_root(package=Path(__file__).parent)
-        return tool_input_hashes(
-            Path(__file__), Path(rust_tools.__file__), Path(macos_framework.__file__)
-        ) | hashes([root / MACHO_INSPECTOR, root / rust_tools.C_HEADER_SOURCE], root)
+        return tool_input_hashes(Path(__file__), Path(macos_framework.__file__)) | hashes(
+            [root / MACHO_INSPECTOR], root
+        )
 
     def _compiled_inputs(self, inspector, roots, *, tool_inputs):
         deps = [

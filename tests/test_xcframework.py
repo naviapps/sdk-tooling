@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from unittest.mock import call as mock_call
 
-from sdk_tooling import ffi, macos_framework, rust_tools, windows, xcframework
+from sdk_tooling import cargo_tools, ffi, macos_framework, rust_tools, windows, xcframework
 from sdk_tooling.__main__ import main
 from sdk_tooling.artifacts import files, hashes
 from sdk_tooling.ffi import RustCompiler
@@ -883,6 +883,11 @@ class NativeInputsTests(unittest.TestCase):
         registry = tooling / "crates/cargo-registry"
         acceptance = registry / "src/windows_acceptance"
         acceptance.mkdir(parents=True)
+        registry_catalog_name = "crates/cargo-registry/src/ffi-inputs.json"
+        registry_catalog = tooling / registry_catalog_name
+        registry_catalog_bytes = (cargo_tools.source_root() / registry_catalog_name).read_bytes()
+        registry_catalog.write_bytes(registry_catalog_bytes)
+        expected_shared.add(registry_catalog_name)
         registry_sources = {
             path.relative_to(tooling).as_posix(): path
             for path in (
@@ -925,7 +930,6 @@ class NativeInputsTests(unittest.TestCase):
             patch.object(windows, "__file__", str(package / "windows.py")),
             patch.object(windows, "verify_units"),
             patch.object(xcframework, "__file__", str(package / "xcframework.py")),
-            patch.object(xcframework.rust_tools, "__file__", str(package / "rust_tools.py")),
             patch.object(macos_framework, "__file__", str(package / "macos_framework.py")),
         ):
             windows_inputs = windows.tool_inputs()
@@ -1015,6 +1019,13 @@ class NativeInputsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sources or build contract"):
                     verify_windows()
                 path.write_bytes(value)
+            registry_catalog.write_bytes(registry_catalog_bytes + b"\n")
+            self.assertNotEqual(
+                self.builder.tool_inputs()[registry_catalog_name], mac_inputs[registry_catalog_name]
+            )
+            with self.assertRaisesRegex(ValueError, "sources or build contract"):
+                verify_windows()
+            registry_catalog.write_bytes(registry_catalog_bytes)
             runtime_main = runtime / "src/main.rs"
             runtime_main.rename(runtime / "main.rs")
             symlink_or_skip(self, runtime_main, runtime / "main.rs")

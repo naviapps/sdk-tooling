@@ -1,35 +1,31 @@
-use crate::{Result, hash_file, is_link, sha256_hex, workspace};
+use crate::{Result, check_relative_path, hash_file, is_link, sha256_hex, workspace};
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File, FileType, ReadDir},
     io,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const SOURCE_EXCLUSIONS: &str = "sdk_tooling/source-excludes.txt";
+const FFI_INPUTS: &str = "crates/cargo-registry/src/ffi-inputs.json";
 const RUST_HELPERS: &[&str] = &[
     SOURCE_EXCLUSIONS,
     "crates/git-repository-variables.txt",
     "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
-    "crates/c_header.rs",
     "crates/macos-inspector/src/lib.rs",
-    "crates/pe_header.rs",
-    "crates/windows-pe/src/lib.rs",
-];
-const REGISTRY_REQUIRED: &[&str] = &[
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain.toml",
-    "crates/c_header.rs",
-    "crates/pe_header.rs",
-    "crates/windows-pe/Cargo.toml",
-    "crates/windows-pe/src/lib.rs",
-    "crates/cargo-registry/Cargo.toml",
-    "crates/cargo-registry/src/lib.rs",
-    "crates/cargo-registry/src/main.rs",
 ];
 const FIXTURE_EXTENSIONS: &[&str] = &["c", "h", "in", "json", "ps1", "py", "rs", "swift", "toml"];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FfiInputs {
+    files: BTreeSet<String>,
+    registry: String,
+    declarations: String,
+    aliases: BTreeMap<String, String>,
+}
 
 /// Capture the Tooling and SDK support files recorded in Windows acceptance receipts.
 pub fn support_inputs(
@@ -58,8 +54,7 @@ pub fn support_inputs(
     for name in RUST_HELPERS {
         tooling.extend([artifact_input(&rust_root, &rust_root.join(name))?]);
     }
-    c_declaration_inputs(&rust_root, &mut tooling)?;
-    registry_inputs(&rust_root, &mut tooling)?;
+    tooling.extend(ffi_inputs(&rust_root)?);
 
     let mut inputs: BTreeMap<_, _> = tooling
         .into_iter()
@@ -90,43 +85,20 @@ pub fn support_inputs(
     Ok(inputs)
 }
 
-fn c_declaration_inputs(root: &Path, inputs: &mut BTreeMap<String, String>) -> Result<()> {
-    let directory = root.join("crates/c-declarations");
-    let mut found_source = false;
-    walk(
-        &directory.join("src"),
-        &|name| name != "tests",
-        &mut |path, _| {
-            if glob_suffix(path, ".rs") && path.file_name() != Some(OsStr::new("tests.rs")) {
-                inputs.insert(relative_key(root, path)?, ordinary_hash(root, path)?);
-                found_source = true;
-            }
-            Ok(())
-        },
-    )?;
-    if !found_source {
-        return Err("Rust helper source is missing for c-declarations".into());
-    }
-    inputs.insert(
-        "crates/c-declarations/Cargo.lock".into(),
-        ordinary_hash(root, &root.join("Cargo.lock"))?,
-    );
-    for path in [
-        directory.join("Cargo.toml"),
-        root.join("crates/pinned_tools.rs"),
-    ] {
-        inputs.insert(relative_key(root, &path)?, ordinary_hash(root, &path)?);
-    }
-    Ok(())
-}
-
-fn registry_inputs(root: &Path, inputs: &mut BTreeMap<String, String>) -> Result<()> {
-    let mut sources: BTreeSet<_> = REGISTRY_REQUIRED
+fn ffi_inputs(root: &Path) -> Result<BTreeMap<String, String>> {
+    let catalog_path = root.join(FFI_INPUTS);
+    let catalog_bytes = fs::read(ordinary_file(root, &catalog_path)?)?;
+    let catalog: FfiInputs = serde_json::from_slice(&catalog_bytes)?;
+    for name in catalog
+        .files
         .iter()
-        .map(|name| root.join(name))
-        .collect();
+        .chain([&catalog.registry, &catalog.declarations])
+    {
+        check_relative_path(name)?;
+    }
+    let mut sources: BTreeSet<_> = catalog.files.iter().map(|name| root.join(name)).collect();
     walk(
-        &root.join("crates/cargo-registry/src"),
+        &root.join(&catalog.registry),
         &|_| true,
         &mut |path, kind| {
             if kind.is_file() || kind.is_symlink() {
@@ -135,10 +107,41 @@ fn registry_inputs(root: &Path, inputs: &mut BTreeMap<String, String>) -> Result
             Ok(())
         },
     )?;
-    for path in sources {
-        inputs.insert(relative_key(root, &path)?, ordinary_hash(root, &path)?);
+
+    let mut found_source = false;
+    walk(
+        &root.join(&catalog.declarations),
+        &|name| name != "tests",
+        &mut |path, _| {
+            if glob_suffix(path, ".rs") && path.file_name() != Some(OsStr::new("tests.rs")) {
+                sources.insert(path.to_owned());
+                found_source = true;
+            }
+            Ok(())
+        },
+    )?;
+    if !found_source {
+        return Err("Rust helper source is missing for c-declarations".into());
     }
-    Ok(())
+
+    sources.remove(&catalog_path);
+    let mut inputs = BTreeMap::from([(FFI_INPUTS.to_owned(), sha256_hex(&catalog_bytes))]);
+    for path in sources {
+        let digest = hash_file(File::open(ordinary_file(root, &path)?)?)?.1;
+        inputs.insert(relative_key(root, &path)?, hex::encode(digest));
+    }
+    for (name, target) in catalog.aliases {
+        check_relative_path(&name)?;
+        let digest = inputs
+            .get(&target)
+            .filter(|_| catalog.files.contains(&target))
+            .ok_or("FFI input alias must target a required file")?
+            .clone();
+        if inputs.insert(name, digest).is_some() {
+            return Err("FFI input alias conflicts with an input path".into());
+        }
+    }
+    Ok(inputs)
 }
 
 fn directory_entries(path: &Path) -> Result<Option<ReadDir>> {
@@ -258,9 +261,9 @@ fn link_hash(target: &Path) -> Result<String> {
     Ok(sha256_hex(format!("symlink:{text}").as_bytes()))
 }
 
-fn ordinary_hash(root: &Path, path: &Path) -> Result<String> {
+fn ordinary_file(root: &Path, path: &Path) -> Result<PathBuf> {
     let relative = path.strip_prefix(root)?;
-    let ordinary = workspace::input_file(root, relative, true)
+    workspace::input_file(root, relative, true)
         .ok()
         .flatten()
         .ok_or_else(|| {
@@ -268,13 +271,15 @@ fn ordinary_hash(root: &Path, path: &Path) -> Result<String> {
                 "Rust helper requires ordinary input files: {}",
                 path.display()
             )
-        })?;
-    Ok(hex::encode(hash_file(File::open(ordinary)?)?.1))
+            .into()
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CATALOG: &[u8] = include_bytes!("ffi-inputs.json");
 
     fn write(root: &Path, name: &str) {
         let path = root.join(name);
@@ -290,12 +295,15 @@ mod tests {
         ] {
             write(tooling, name);
         }
-        for name in RUST_HELPERS.iter().chain(REGISTRY_REQUIRED) {
+        let catalog: FfiInputs = serde_json::from_slice(CATALOG).unwrap();
+        for name in RUST_HELPERS
+            .iter()
+            .copied()
+            .chain(catalog.files.iter().map(String::as_str))
+        {
             write(rust, name);
         }
         for name in [
-            "crates/pinned_tools.rs",
-            "crates/c-declarations/Cargo.toml",
             "crates/c-declarations/src/render.rs",
             "crates/c-declarations/src/tests/ignored.rs",
             "crates/c-declarations/src/render/tests.rs",
@@ -305,6 +313,7 @@ mod tests {
         ] {
             write(rust, name);
         }
+        fs::write(rust.join(FFI_INPUTS), CATALOG).unwrap();
         fs::write(rust.join(SOURCE_EXCLUSIONS), b"target\n.build\n").unwrap();
     }
 
@@ -345,34 +354,94 @@ mod tests {
         }
         let hashes = support_inputs(&root, &checkout, &checkout).unwrap();
         assert_eq!(hashes, support_inputs(&root, &installed, &bundled).unwrap());
-        assert_eq!(
-            hashes
-                .iter()
-                .filter(|(name, _)| !name.starts_with('@'))
-                .count(),
-            sdk_inputs.len()
-        );
-        for name in sdk_inputs.map(str::to_owned).into_iter().chain([
-            "@sdk-tooling/sdk_tooling/nested/fixture.py".into(),
-            "@sdk-tooling/crates/c-declarations/src/render.rs".into(),
-            "@sdk-tooling/crates/cargo-registry/src/tests.rs".into(),
-            "@sdk-tooling/crates/cargo-registry/src/tests/expected.txt".into(),
-        ]) {
-            let source = name.strip_prefix("@sdk-tooling/").unwrap_or(&name);
-            assert_eq!(hashes[&name], sha256_hex(source.as_bytes()));
-        }
+        let mut expected: BTreeMap<_, _> = sdk_inputs
+            .into_iter()
+            .map(|name| (name.to_owned(), sha256_hex(name.as_bytes())))
+            .collect();
         for name in [
-            "sdk_tooling/target/ignored.py",
-            "crates/c-declarations/src/tests/ignored.rs",
-            "crates/c-declarations/src/render/tests.rs",
-            "crates/c-declarations/src/render/ignored.txt",
+            "Cargo.lock",
+            "Cargo.toml",
+            "crates/c-declarations/Cargo.toml",
+            "crates/c-declarations/src/render.rs",
+            "crates/c_header.rs",
+            "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
+            "crates/cargo-registry/Cargo.toml",
+            "crates/cargo-registry/src/lib.rs",
+            "crates/cargo-registry/src/main.rs",
+            "crates/cargo-registry/src/tests.rs",
+            "crates/cargo-registry/src/tests/expected.txt",
+            "crates/git-repository-variables.txt",
+            "crates/macos-inspector/src/lib.rs",
+            "crates/pe_header.rs",
+            "crates/pinned_tools.rs",
+            "crates/windows-pe/Cargo.toml",
+            "crates/windows-pe/src/lib.rs",
+            "rust-toolchain.toml",
+            "sdk_tooling/adapters.py",
+            "sdk_tooling/nested/fixture.py",
         ] {
-            assert!(!hashes.contains_key(&format!("@sdk-tooling/{name}")));
+            expected.insert(format!("@sdk-tooling/{name}"), sha256_hex(name.as_bytes()));
         }
+        expected.extend([
+            (
+                format!("@sdk-tooling/{SOURCE_EXCLUSIONS}"),
+                sha256_hex(b"target\n.build\n"),
+            ),
+            (
+                "@sdk-tooling/crates/c-declarations/Cargo.lock".into(),
+                sha256_hex(b"Cargo.lock"),
+            ),
+            (
+                "@sdk-tooling/crates/cargo-registry/src/ffi-inputs.json".into(),
+                sha256_hex(CATALOG),
+            ),
+        ]);
+        assert_eq!(hashes, expected);
+    }
+
+    #[test]
+    fn catalog_edits_supply_the_receipt_rules_and_hash() {
+        use serde_json::{Value, json};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sdk");
+        let checkout = temp.path().join("tooling");
+        tooling_sources(&checkout, &checkout);
+        write(&root, "sdk-tooling.toml");
+
+        let source = "crates/another_helper.rs";
+        let alias = "crates/another_helper/source.rs";
+        write(&checkout, source);
+        let mut catalog: Value = serde_json::from_slice(CATALOG).unwrap();
+        catalog["files"].as_array_mut().unwrap().push(json!(source));
+        catalog["aliases"][alias] = json!(source);
+        let catalog_path = checkout.join(FFI_INPUTS);
+        let edited = serde_json::to_vec(&catalog).unwrap();
+        fs::write(&catalog_path, &edited).unwrap();
+
+        let hashes = support_inputs(&root, &checkout, &checkout).unwrap();
         assert_eq!(
-            hashes["@sdk-tooling/crates/c-declarations/Cargo.lock"],
-            hashes["@sdk-tooling/Cargo.lock"]
+            hashes[&format!("@sdk-tooling/{FFI_INPUTS}")],
+            sha256_hex(&edited),
         );
+        assert_eq!(
+            hashes[&format!("@sdk-tooling/{source}")],
+            sha256_hex(source.as_bytes())
+        );
+        assert_eq!(
+            hashes[&format!("@sdk-tooling/{alias}")],
+            hashes[&format!("@sdk-tooling/{source}")]
+        );
+
+        catalog["aliases"][alias] = json!("crates/cargo-registry/src/tests.rs");
+        fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert!(support_inputs(&root, &checkout, &checkout).is_err());
+
+        let aliases = catalog["aliases"].as_object_mut().unwrap();
+        aliases.remove(alias);
+        aliases.insert("../invalid_alias".into(), json!(source));
+        fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert!(support_inputs(&root, &checkout, &checkout).is_err());
     }
 
     #[cfg(unix)]

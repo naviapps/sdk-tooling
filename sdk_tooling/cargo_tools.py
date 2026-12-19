@@ -1,12 +1,16 @@
 """Run locked Rust development commands from the checkout or packaged sources."""
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
-from .artifacts import file_sha256, files
+from .artifacts import canonical_relative, file_sha256, files
 from .cargo_build import compiler_artifacts
+
+FFI_INPUT_CATALOG = "crates/cargo-registry/src/ffi-inputs.json"
 
 
 def source_root(*, package=None):
@@ -19,78 +23,67 @@ def manifest_path(crate, *, package=None):
     return source_root(package=package) / "crates" / crate / "Cargo.toml"
 
 
-def c_declaration_inputs(*, package=None):
-    """Use identical receipt keys for source checkouts and installed tools."""
-    manifest = manifest_path("c-declarations", package=package)
-    directory = manifest.parent
-    root = directory.parent.parent
-    sources = [
+def ffi_helper_inputs(*, package=None):
+    """Capture Rust helper inputs without starting Cargo or a verifier."""
+    root = source_root(package=package)
+    catalog = _ordinary_input(root / FFI_INPUT_CATALOG).read_bytes()
+    inputs = json.loads(catalog)
+    if inputs.keys() != {"files", "registry", "declarations", "aliases"}:
+        raise ValueError("Invalid Rust helper input catalog")
+
+    def selected(name):
+        relative = canonical_relative(name)
+        if (
+            relative is None
+            or ":" in name
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)
+        ):
+            raise ValueError(f"Invalid Rust helper input path: {name}")
+        return root / relative
+
+    declarations = selected(inputs["declarations"])
+    declaration_sources = {
         path
-        for path in sorted((directory / "src").rglob("*.rs"))
-        if "tests" not in path.relative_to(directory).parts and path.name != "tests.rs"
-    ]
-    if not sources:
-        raise ValueError("Rust helper source is missing for c-declarations")
-    inputs = [
-        ("crates/c-declarations/Cargo.lock", root / "Cargo.lock"),
-        *((path.relative_to(root).as_posix(), path) for path in (manifest, *sources)),
-        ("crates/pinned_tools.rs", root / "crates/pinned_tools.rs"),
-    ]
-    return _ordinary_input_hashes(inputs)
-
-
-def registry_inputs(*, package=None):
-    """Hash the locked Rust inputs used to verify registry sources and notices."""
-    root = source_root(package=package)
-    directory = root / "crates/cargo-registry"
-    sources = {
-        root / "Cargo.toml",
-        root / "Cargo.lock",
-        root / "rust-toolchain.toml",
-        root / "crates/c_header.rs",
-        root / "crates/pe_header.rs",
-        root / "crates/windows-pe/Cargo.toml",
-        root / "crates/windows-pe/src/lib.rs",
-        directory / "Cargo.toml",
-        directory / "src/lib.rs",
-        directory / "src/main.rs",
-        *files(directory / "src"),
+        for path in declarations.rglob("*.rs")
+        if "tests" not in path.relative_to(declarations).parts and path.name != "tests.rs"
     }
-    return _ordinary_input_hashes(
-        (path.relative_to(root).as_posix(), path) for path in sorted(sources)
-    )
+    if not declaration_sources:
+        raise ValueError("Rust helper source is missing for c-declarations")
 
-
-def runtime_notice_inputs(*, package=None):
-    """Hash the Rust inputs and the catalog actually included in the helper."""
-    root = source_root(package=package)
     runtime = root / "crates/rust-runtime"
     bundle_package = root / "sdk_tooling"
+    required = {name: selected(name) for name in inputs["files"]}
     sources = {
-        root / "Cargo.toml",
-        root / "Cargo.lock",
+        *required.values(),
+        *files(selected(inputs["registry"])),
+        *declaration_sources,
         runtime / "Cargo.toml",
         runtime / "src/lib.rs",
         runtime / "src/main.rs",
         *files(runtime / "src"),
     }
-    inputs = [
-        *((path.relative_to(root).as_posix(), path) for path in sorted(sources)),
-        *(
-            (path.relative_to(bundle_package).as_posix(), path)
-            for path in files(bundle_package / "rust-notices")
-        ),
-    ]
-    return _ordinary_input_hashes(inputs)
-
-
-def _ordinary_input_hashes(inputs):
-    result = {}
-    for name, path in inputs:
-        if not path.is_file() or path.resolve(strict=True) != path:
-            raise ValueError(f"Rust helper requires ordinary input files: {path}")
-        result[name] = file_sha256(path)
+    sources.discard(root / FFI_INPUT_CATALOG)
+    result = {
+        path.relative_to(root).as_posix(): file_sha256(_ordinary_input(path))
+        for path in sorted(sources)
+    }
+    result[FFI_INPUT_CATALOG] = hashlib.sha256(catalog).hexdigest()
+    for alias, original in inputs["aliases"].items():
+        selected(alias)
+        if alias in result or original not in required:
+            raise ValueError(f"Invalid Rust helper input alias: {alias}")
+        result[alias] = result[original]
+    result.update(
+        (path.relative_to(bundle_package).as_posix(), file_sha256(_ordinary_input(path)))
+        for path in files(bundle_package / "rust-notices")
+    )
     return result
+
+
+def _ordinary_input(path):
+    if not path.is_file() or path.resolve(strict=True) != path:
+        raise ValueError(f"Rust helper requires ordinary input files: {path}")
+    return path
 
 
 def _command(root, crate, command, *, env, target, target_dir):

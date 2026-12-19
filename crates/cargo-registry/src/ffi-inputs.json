@@ -1,0 +1,21 @@
+{
+  "files": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "crates/c-declarations/Cargo.toml",
+    "crates/c_header.rs",
+    "crates/cargo-registry/Cargo.toml",
+    "crates/cargo-registry/src/lib.rs",
+    "crates/cargo-registry/src/main.rs",
+    "crates/pe_header.rs",
+    "crates/pinned_tools.rs",
+    "crates/windows-pe/Cargo.toml",
+    "crates/windows-pe/src/lib.rs"
+  ],
+  "registry": "crates/cargo-registry/src",
+  "declarations": "crates/c-declarations/src",
+  "aliases": {
+    "crates/c-declarations/Cargo.lock": "Cargo.lock"
+  }
+}

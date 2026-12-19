@@ -83,13 +83,12 @@ def tool_input_hashes(*platform_sources):
         package / "native_plan.py",
         package / "registry_notices.py",
         package / "registry_sources.py",
+        package / "rust_tools.py",
     )
     return (
         hashes([*shared_sources, *platform_sources], package)
         | hashes(rust_sources, rust_root)
-        | cargo_tools.registry_inputs(package=package)
-        | cargo_tools.runtime_notice_inputs(package=package)
-        | cargo_tools.c_declaration_inputs(package=package)
+        | cargo_tools.ffi_helper_inputs(package=package)
     )
 
 
