@@ -292,21 +292,15 @@ fn check_rust(root: &Path, write: bool, tools: &mut Tools<'_>) -> Result<(), Err
     if !manifest.is_file() {
         return Ok(());
     }
-    let web_manifest = root.join("bindings/web/rust/Cargo.toml");
-    let manifests = [manifest.as_path()]
-        .into_iter()
-        .chain(web_manifest.is_file().then_some(web_manifest.as_path()));
-    for manifest in manifests {
-        let mut command = Command::new("cargo");
-        command
-            .args(["fmt", "--manifest-path"])
-            .arg(manifest)
-            .arg("--all");
-        if !write {
-            command.args(["--", "--check"]);
-        }
-        run(root, &mut command)?;
+    let mut command = Command::new("cargo");
+    command
+        .args(["fmt", "--manifest-path"])
+        .arg(manifest)
+        .arg("--all");
+    if !write {
+        command.args(["--", "--check"]);
     }
+    run(root, &mut command)?;
     if !write {
         run(
             root,

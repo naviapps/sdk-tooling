@@ -24,7 +24,7 @@ fn installed_cli_runs_declared_commands_without_a_tooling_checkout() {
     let check = cli().args(["distribution", "check"]).output().unwrap();
     assert!(check.status.success(), "{check:?}");
     assert!(String::from_utf8_lossy(&check.stdout).contains("sdk-tooling 0.1.0"));
-    for subcommand in ["quality", "rust-c-consumers"] {
+    for subcommand in ["quality", "rust-consumers"] {
         let outcome = cli().args([subcommand, "--help"]).output().unwrap();
         assert!(outcome.status.success(), "{subcommand}: {outcome:?}");
     }

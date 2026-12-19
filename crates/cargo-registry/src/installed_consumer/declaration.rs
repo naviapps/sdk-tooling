@@ -79,11 +79,8 @@ pub(super) fn read_plan(root: &Path, revision: &str) -> Result<DeclaredPlan> {
     }
     let declaration = document
         .get("checks")
-        .and_then(|checks| checks.get("rust_c"))
-        .ok_or("Declare [checks.rust_c]")?;
-    if declaration.get("c").is_some() {
-        return Err("[checks.rust_c.c] requires the SDK revision's original tooling pin".into());
-    }
+        .and_then(|checks| checks.get("rust_consumers"))
+        .ok_or("Declare [checks.rust_consumers]")?;
     let declaration: Declaration = declaration.clone().try_into()?;
     require_canonical_git_url(&declaration.git_url)?;
     let public = names(&declaration.rust_packages)?;
@@ -122,7 +119,7 @@ pub(super) fn read_plan(root: &Path, revision: &str) -> Result<DeclaredPlan> {
             let relative = Path::new(&notice.directory);
             if crate::git_build::tree_name(relative)? != notice.directory {
                 return Err(
-                    "rust_c.rust_inherited_notice.directory must be a canonical relative path"
+                    "rust_consumers.rust_inherited_notice.directory must be a canonical relative path"
                         .into(),
                 );
             }
@@ -234,7 +231,7 @@ fn select_modes(
         .map(|rule| {
             if !ascii_name(&rule.prefix, b"_-") || !ascii_name(&rule.suffix, b"_-") {
                 return Err(
-                    "rust_c.rust_excluded_package_affixes needs nonempty prefix/suffix tables"
+                    "rust_consumers.rust_excluded_package_affixes needs nonempty prefix/suffix tables"
                         .into(),
                 );
             }
@@ -258,7 +255,7 @@ fn select_modes(
                 .iter()
                 .any(|feature| !ascii_name(feature, b"_+.-"))
         {
-            return Err(format!("[checks.rust_c.rust_modes.{name}] must name valid features and select public SDK packages").into());
+            return Err(format!("[checks.rust_consumers.rust_modes.{name}] must name valid features and select public SDK packages").into());
         }
         if !public.is_disjoint(&required) {
             return Err(format!("Declare public SDK packages in {name}.packages").into());
@@ -322,18 +319,18 @@ version = "0.1.0"
         )
         .unwrap();
         let manifest = r#"
-[checks.rust_c]
+[checks.rust_consumers]
 git_url = "https://example.org/team/sdk.git"
 rust_packages = ["example-sdk", "example-codec"]
 rust_git_dependencies = ["support"]
 rust_registry_dependencies = {tokio = ["rt"]}
 rust_inherited_notice = {package = "support", directory = "ThirdParty/Example"}
 rust_excluded_package_affixes = [{prefix = "example-", suffix = "-ffi"}]
-[checks.rust_c.rust_modes.base]
+[checks.rust_consumers.rust_modes.base]
 packages = ["example-sdk"]
 excluded_packages = ["compression"]
 excluded_features = {example-codec = ["compress"]}
-[checks.rust_c.rust_modes.compressed]
+[checks.rust_consumers.rust_modes.compressed]
 features = ["compressed"]
 packages = ["example-sdk", "example-codec"]
 required_packages = ["compression"]
@@ -391,13 +388,17 @@ required_features = {example-codec = ["compress"]}
                 .to_string()
                 .contains("must cover the public SDK packages")
         );
-        fs::write(&path, "[checks.rust_c.c]\n").unwrap();
+        fs::write(
+            &path,
+            manifest.replace("git_url =", "unknown = true\ngit_url ="),
+        )
+        .unwrap();
         assert!(
             read_plan(root, &revision)
                 .err()
                 .unwrap()
                 .to_string()
-                .contains("requires the SDK revision's original tooling pin")
+                .contains("unknown field")
         );
     }
 }

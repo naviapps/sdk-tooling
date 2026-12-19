@@ -29,7 +29,7 @@ enum Command {
     },
     /// Check an external Rust client from Git.
     #[command(disable_help_flag = true)]
-    RustCConsumers(Forwarded),
+    RustConsumers(Forwarded),
     /// Run declared Rust SDK acceptance on Windows x64.
     WindowsRust {
         /// Run the optional owned fixture.
@@ -122,7 +122,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 sdk_distribution::check_native(&sdk_root(root)?, platform.as_deref())?;
             }
         },
-        Command::RustCConsumers(forwarded) => {
+        Command::RustConsumers(forwarded) => {
             sdk_cargo_registry::installed_consumer_cli(forwarded.arguments)
                 .map_err(|error| error as Error)?;
         }

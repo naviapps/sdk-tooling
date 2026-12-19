@@ -1,9 +1,10 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_notices, capture_snapshot, check_windows_rust, clean_builds,
-    installed_consumer_cli, native_output_inventory, prepare_native_from_workspace,
-    read_workspace_lock, require_remote_source, support_inputs, verify_retained,
-    verify_selected_notices_from_workspace,
+    PackageRequest, Result, capture_notices, capture_snapshot, clean_builds,
+    native_output_inventory, prepare_native_from_workspace, read_workspace_lock,
+    require_remote_source, support_inputs, verify_retained, verify_selected_notices_from_workspace,
 };
+#[cfg(feature = "consumer-checks")]
+use sdk_cargo_registry::{check_windows_rust, installed_consumer_cli};
 use serde::Deserialize;
 use std::{
     env,
@@ -37,8 +38,9 @@ fn notice_directory(directory: &OsStr) -> Result<&str> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(feature = "consumer-checks")]
     if let [command, arguments @ ..] = args.as_slice()
-        && command == "rust-c-consumers"
+        && command == "rust-consumers"
     {
         return installed_consumer_cli(arguments.iter().cloned());
     }
@@ -58,6 +60,7 @@ fn run() -> Result<()> {
         writeln!(stdout)?;
         return Ok(());
     }
+    #[cfg(feature = "consumer-checks")]
     if let [command, root, options @ ..] = args.as_slice()
         && command == "windows-rust-check"
     {
@@ -90,7 +93,7 @@ fn run() -> Result<()> {
                 "[verify-selected-notices | capture notice-directory | ",
                 "snapshot [notice-directory] | ",
                 "prepare-native [notice-directory]] < request.json\n",
-                "       sdk-cargo-registry windows-rust-check sdk-root [options]\n",
+                "       sdk-cargo-registry windows-rust-check sdk-root [options] (consumer-checks feature)\n",
                 "       sdk-cargo-registry support-inputs sdk-root",
             )
             .into());

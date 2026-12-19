@@ -198,6 +198,7 @@ pub(super) fn isolated_command(git: &Path, root: &Path) -> Command {
     command
 }
 
+#[cfg(feature = "consumer-checks")]
 pub(super) fn strict_checkout_revision(root: &Path, git: &Path) -> Result<String> {
     let mut command = isolated_command(git, root);
     command.args([
@@ -225,6 +226,7 @@ pub(super) fn strict_checkout_revision(root: &Path, git: &Path) -> Result<String
     revision.ok_or_else(|| "Windows x64 acceptance requires a clean committed checkout".into())
 }
 
+#[cfg(feature = "consumer-checks")]
 pub(super) fn verify_strict_checkout(root: &Path, commit: &str, git: &Path) -> Result<()> {
     let mut command = isolated_command(git, root);
     command.args(["rev-parse", "--show-toplevel"]);

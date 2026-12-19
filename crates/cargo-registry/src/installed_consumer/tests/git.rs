@@ -100,17 +100,17 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
         "sdk-tooling.toml",
         &format!(
             r#"
-[checks.rust_c]
+[checks.rust_consumers]
 git_url = "{ORIGIN}"
 rust_packages = ["recognition", "rendering"]
-[checks.rust_c.rust_modes.recognition]
+[checks.rust_consumers.rust_modes.recognition]
 packages = ["recognition"]
 excluded_packages = ["raster-support"]
-[checks.rust_c.rust_modes.geometry]
+[checks.rust_consumers.rust_modes.geometry]
 features = ["geometry"]
 packages = ["recognition", "rendering"]
 excluded_features = {{ rendering = ["raster"] }}
-[checks.rust_c.rust_modes.raster]
+[checks.rust_consumers.rust_modes.raster]
 features = ["raster"]
 packages = ["recognition", "rendering"]
 required_features = {{ rendering = ["raster"] }}
@@ -492,7 +492,7 @@ support = {{ git = "{DEPENDENCY}", rev = "{pinned}" }}
         "sdk-tooling.toml",
         &format!(
             r#"
-[checks.rust_c]
+[checks.rust_consumers]
 git_url = "{ORIGIN}"
 rust_packages = ["example"]
 rust_git_dependencies = ["support"]

@@ -8,7 +8,7 @@ rust-version = "1.99"
 
 [dependencies]
 clap = { version = "4.6.1", features = ["derive"] }
-sdk-cargo-registry = { path = "../cargo-registry" }
+sdk-cargo-registry = { path = "../cargo-registry", features = ["consumer-checks"] }
 sdk-distribution = { path = "../distribution" }
 sdk-quality = { path = "../quality" }
 

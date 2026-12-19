@@ -630,13 +630,12 @@ pub fn installed_consumer_cli(
                 .push(text(value(&mut arguments)?)?),
             "--git-dependencies-from-lock" => options.git_dependencies_from_lock = true,
             "--evidence" => options.evidence = Some(value(&mut arguments)?.into()),
-            "--language" if value(&mut arguments)? == "rust" => (),
             "--windows-architecture" => {
                 options.windows_architecture = Some(text(value(&mut arguments)?)?)
             }
             "--help" | "-h" => {
                 println!(
-                    "rust-c-consumers [--revision SHA] [--git-source PATH] [--git-dependency-source HTTPS_URL=PATH] [--git-dependencies-from-lock] [--evidence PATH] [--windows-architecture arm64|x64]"
+                    "rust-consumers [--revision SHA] [--git-source PATH] [--git-dependency-source HTTPS_URL=PATH] [--git-dependencies-from-lock] [--evidence PATH] [--windows-architecture arm64|x64]"
                 );
                 return Ok(());
             }

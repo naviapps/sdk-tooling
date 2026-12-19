@@ -11,6 +11,7 @@ pub fn require_remote_source(source: &str) -> Result<()> {
 }
 
 /// Apply the same literal HTTPS URL rules as the consumer's source_url check.
+#[cfg(any(feature = "consumer-checks", test))]
 pub(super) fn require_canonical_git_url(url: &str) -> Result<()> {
     let invalid = "Select a canonical HTTPS Git URL without credentials, query or fragment";
     let (authority, path) = url
@@ -36,6 +37,7 @@ pub(super) fn require_canonical_git_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "consumer-checks", test))]
 fn canonical_dns_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();

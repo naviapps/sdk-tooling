@@ -21,6 +21,7 @@ pub(super) fn capture_limited(command: Command, operation: &str, limit: u64) -> 
     capture_with_timeout(command, operation, None, TIMEOUT, Some(limit))
 }
 
+#[cfg(feature = "consumer-checks")]
 pub(super) fn capture_command_limited(
     command: &mut Command,
     operation: &str,

@@ -53,7 +53,7 @@ revision = "FULL_40_CHARACTER_COMMIT_SHA"
 commands = [
   ["cargo", "fetch", "--locked"],
   ["cargo", "test", "--workspace", "--locked", "--offline"],
-  ["sdk-tooling", "rust-c-consumers"],
+  ["sdk-tooling", "rust-consumers"],
 ]
 ```
 
@@ -132,6 +132,9 @@ Cargo archive checksums, unpacked sources and the original notice files. Call
 `verify` with the lockfile bytes and selected Cargo metadata identities, or
 `verify_with_notice_scope` using `NoticeScope::IncludeNested` for nested vendor
 notices. `verify_with_retained_notices` verifies separately retained originals.
+The library's `consumer-checks` feature enables independent Git consumer and
+Windows acceptance checks. The `sdk-tooling` CLI enables this feature. Notice
+verification requires neither the feature nor its MSVC inspection dependencies.
 The native `registry-notices` command checks default-feature normal and build
 dependency graphs, with repeated `--package` and `--target` arguments. It uses
 locked offline metadata for each target and the verified registry archives.
@@ -222,9 +225,9 @@ gets its own directory.
 
 ### Installed Rust consumers
 
-`rust-c-consumers` creates an independent Git consumer from a clean committed
+`rust-consumers` creates an independent Git consumer from a clean committed
 SDK and runs its public API fixture in `fixtures/consumers/rust/src/`.
-The SDK declares canonical `git_url` and `rust_packages` in `[checks.rust_c]`.
+The SDK declares canonical `git_url` and `rust_packages` in `[checks.rust_consumers]`.
 An optional `Cargo.toml.in` provides fixture package, workspace, features and
 binary targets; Tooling supplies the dependency table. The fixture receives an
 absolute empty runtime-data directory. `--revision` defaults to clean HEAD and
@@ -253,7 +256,7 @@ requires the crates.io source in the independent client's resolution. Add
 when the SDK retains notices from a selected Git dependency. Both trees must
 match verified contents and include a nonempty LICENSE.
 
-Declare modes under `[checks.rust_c.rust_modes.<name>]` with `features`, the
+Declare modes under `[checks.rust_consumers.rust_modes.<name>]` with `features`, the
 expected public `packages`, optional `required_packages`, `excluded_packages`,
 `required_features` and `excluded_features`. `rust_excluded_package_affixes`
 entries contain a prefix and suffix, excluding packages matching both.

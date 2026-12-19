@@ -16,15 +16,19 @@ use tar::Archive;
 mod cleanup;
 mod git_build;
 mod git_checkout;
+#[cfg(feature = "consumer-checks")]
 mod git_consumer;
+mod git_notice;
 mod graph;
 mod inspection;
+#[cfg(feature = "consumer-checks")]
 mod installed_consumer;
 mod native_outputs;
 mod remote;
 mod retained;
 mod snapshot;
 mod support_inputs;
+#[cfg(feature = "consumer-checks")]
 mod windows_acceptance;
 mod workspace;
 
@@ -35,9 +39,10 @@ pub use git_build::{
     verify_git_package_notices,
 };
 #[doc(hidden)]
-pub use git_consumer::verify_inherited_notice;
+pub use git_notice::verify_inherited_notice;
 #[doc(hidden)]
 pub use graph::{select_graphs, select_locked_graph_from_metadata};
+#[cfg(feature = "consumer-checks")]
 #[doc(hidden)]
 pub use installed_consumer::{ConsumerOptions, check_declared_consumer, installed_consumer_cli};
 #[doc(hidden)]
@@ -55,6 +60,7 @@ pub use snapshot::{
 };
 #[doc(hidden)]
 pub use support_inputs::support_inputs;
+#[cfg(feature = "consumer-checks")]
 #[doc(hidden)]
 pub use windows_acceptance::check_windows_rust;
 
