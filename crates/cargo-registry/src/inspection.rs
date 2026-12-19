@@ -21,8 +21,26 @@ pub(super) fn capture_limited(command: Command, operation: &str, limit: u64) -> 
     capture_with_timeout(command, operation, None, TIMEOUT, Some(limit))
 }
 
+pub(super) fn capture_command_limited(
+    command: &mut Command,
+    operation: &str,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    capture_inner(command, operation, None, TIMEOUT, Some(limit))
+}
+
 fn capture_with_timeout(
     mut command: Command,
+    operation: &str,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    limit: Option<u64>,
+) -> Result<Vec<u8>> {
+    capture_inner(&mut command, operation, input, timeout, limit)
+}
+
+fn capture_inner(
+    command: &mut Command,
     operation: &str,
     input: Option<Vec<u8>>,
     timeout: Duration,

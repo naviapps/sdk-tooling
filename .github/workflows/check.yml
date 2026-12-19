@@ -32,18 +32,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.2"
-          architecture: ${{ matrix.architecture }}
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         if: runner.os == 'macOS'
         env:
-          MISE_DISABLE_TOOLS: python,rust
+          MISE_DISABLE_TOOLS: rust
         with:
           version: "2026.11.14"
           cache: false
-          install_args: ruff dprint jactionlint shellcheck
+          install_args: dprint jactionlint shellcheck
           add_shims_to_path: false
           export_path: false
           env: false
@@ -59,13 +55,10 @@ jobs:
         if: runner.os == 'macOS'
         env:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
-          MISE_DISABLE_TOOLS: python,rust
+          MISE_DISABLE_TOOLS: rust
           MISE_AUTO_INSTALL: "0"
         shell: bash
         run: mise run lint
-      - name: Verify SDK mechanisms
-        shell: bash
-        run: python -B -m unittest discover -s tests -v
       - name: Check Rust tooling
         shell: bash
         run: |

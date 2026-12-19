@@ -1,7 +1,6 @@
 use crate::Error;
 use crate::output::ordinary_file;
-use std::collections::{HashMap, hash_map::Entry};
-use std::env;
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -12,14 +11,20 @@ use toml::{Table, Value};
 pub struct Renderer<'a> {
     root: &'a Path,
     executable: &'a Path,
+    environment: &'a BTreeMap<OsString, OsString>,
     metadata: HashMap<Option<OsString>, TempDir>,
 }
 
 impl<'a> Renderer<'a> {
-    pub fn new(root: &'a Path, executable: &'a Path) -> Self {
+    pub fn new(
+        root: &'a Path,
+        executable: &'a Path,
+        environment: &'a BTreeMap<OsString, OsString>,
+    ) -> Self {
         Self {
             root,
             executable,
+            environment,
             metadata: HashMap::new(),
         }
     }
@@ -48,7 +53,12 @@ impl<'a> Renderer<'a> {
             == Some(true);
 
         let mut command = Command::new(self.executable);
-        command.current_dir(self.root).arg("--config").arg(config);
+        command
+            .env_clear()
+            .envs(self.environment)
+            .current_dir(self.root)
+            .arg("--config")
+            .arg(config);
         if parse_dependencies {
             if source.file_name().is_none_or(|name| name != "lib.rs") {
                 return Err(format!(
@@ -61,7 +71,10 @@ impl<'a> Renderer<'a> {
                 .get("only_target_dependencies")
                 .and_then(Value::as_bool)
                 == Some(true))
-            .then(|| env::var_os("TARGET").unwrap_or_else(|| "host-tuple".into()));
+            .then(|| {
+                crate::pinned_tools::environment_value(self.environment, "TARGET")
+                    .map_or_else(|| "host-tuple".into(), std::ffi::OsStr::to_os_string)
+            });
             let metadata = self.dependency_metadata(target)?;
             command
                 .args(["--crate", package, "--metadata"])
@@ -93,13 +106,17 @@ impl<'a> Renderer<'a> {
                 let directory = tempfile::Builder::new().prefix("sdk-cbindgen-").tempdir()?;
                 let output = File::create_new(directory.path().join("metadata.json"))?;
                 let mut command = Command::new("cargo");
-                command.current_dir(self.root).args([
-                    "metadata",
-                    "--locked",
-                    "--all-features",
-                    "--format-version",
-                    "1",
-                ]);
+                command
+                    .env_clear()
+                    .envs(self.environment)
+                    .current_dir(self.root)
+                    .args([
+                        "metadata",
+                        "--locked",
+                        "--all-features",
+                        "--format-version",
+                        "1",
+                    ]);
                 if let Some(target) = entry.key() {
                     command.arg("--filter-platform").arg(target);
                 }

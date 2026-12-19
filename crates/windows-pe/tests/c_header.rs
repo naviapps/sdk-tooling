@@ -74,10 +74,19 @@ impl Fixture {
     }
 
     fn inspect(&self, machine: &str, header: &[u8]) -> Output {
-        let mut inspector = Command::new(env!("CARGO_BIN_EXE_sdk-windows-pe"))
+        self.inspect_with_crt(machine, header, true)
+    }
+
+    fn inspect_with_crt(&self, machine: &str, header: &[u8], static_crt: bool) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-windows-pe"));
+        command
             .arg("--inspect-c-header")
             .arg(self.0.join("fixture.dll"))
-            .args([machine, "fixture_", "--require-static-crt"])
+            .args([machine, "fixture_"]);
+        if static_crt {
+            command.arg("--require-static-crt");
+        }
+        let mut inspector = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -225,5 +234,80 @@ fn rejects_bad_header_contracts_and_invalid_images_without_output() {
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         assert_eq!(String::from_utf8(output.stderr).unwrap().trim(), diagnostic);
+    }
+}
+
+#[test]
+fn rejects_invalid_export_and_directory_metadata() {
+    let fixture = Fixture::new(
+        0x8664,
+        &["fixture_abi_version", "fixture_extra"],
+        b"KERNEL32.dll",
+    );
+    let header = b"#define FIXTURE_ABI_VERSION 2u\nuint32_t fixture_abi_version(void);\nvoid fixture_extra(void);\n";
+    let dll = fixture.0.join("fixture.dll");
+    let original = fs::read(&dll).unwrap();
+    for (offset, value, diagnostic) in [
+        (0x104, 3, "Invalid PE directory count"),
+        (0x10c, 0, "Missing export directory"),
+        (0x110, 0, "Invalid import directory coverage"),
+        (0x300, 0x1040, "Forwarded C exports"),
+        (0x300, 0, "Named C export has no address"),
+        (0x320, 0xffff_ff00, ""),
+        (0x324, 0x1150, "DLL exports differ"),
+        // Both names refer to ordinal zero, leaving a hidden ordinal-only export.
+        (0x340, 0, "Ordinal-only C exports"),
+        (0x340, 2, "Invalid export ordinal"),
+    ] {
+        let mut image = original.clone();
+        place(&mut image, offset, &u32::to_le_bytes(value));
+        fs::write(&dll, image).unwrap();
+        let result = fixture.inspect("8664", header);
+        assert!(!result.status.success(), "{offset:x}: {result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(diagnostic),
+            "{offset:x}: {result:?}"
+        );
+    }
+    for size in [0, 2, 64, 200, 600] {
+        fs::write(&dll, &original[..size]).unwrap();
+        assert!(!fixture.inspect("8664", header).status.success());
+    }
+    // Multiple names for one ordinal are valid; unused address slots remain zero.
+    let mut image = original;
+    place(&mut image, 0x340, &0_u32.to_le_bytes());
+    place(&mut image, 0x304, &0_u32.to_le_bytes());
+    fs::write(&dll, &image).unwrap();
+    assert!(fixture.inspect("8664", header).status.success());
+    // An absent import directory is valid when both fields are zero.
+    place(&mut image, 0x110, &[0; 8]);
+    fs::write(&dll, image).unwrap();
+    let result = fixture.inspect("8664", header);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        result.stdout,
+        b"2\0\0fixture_abi_version\0fixture_extra\0\0"
+    );
+}
+
+#[test]
+fn static_crt_policy_is_applied_to_actual_imports() {
+    let header = b"#define FIXTURE_ABI_VERSION 2u\nuint32_t fixture_abi_version(void);\n";
+    for import in [
+        "VCRUNTIME140.dll",
+        "MSVCP140.dll",
+        "UCRTBASE.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+    ] {
+        let fixture = Fixture::new(0xaa64, &["fixture_abi_version"], import.as_bytes());
+        let result = fixture.inspect_with_crt("aa64", header, false);
+        assert!(result.status.success(), "{result:?}");
+        let result = fixture.inspect("aa64", header);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("Native DLL requires a separately installed VC/UCRT runtime")
+        );
     }
 }

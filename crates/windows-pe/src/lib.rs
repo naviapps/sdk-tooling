@@ -16,6 +16,9 @@ mod c_header;
 #[path = "../../pe_header.rs"]
 mod pe_header;
 
+#[cfg(feature = "msvc")]
+pub mod msvc;
+
 use c_header::CHeader;
 use pe_header::{PE_COFF_HEADER_LEN, coff_machine, pe_offset};
 

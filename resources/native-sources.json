@@ -1,0 +1,6 @@
+{
+  "c-header": "crates/c_header.rs",
+  "cargo-build-receipt": "crates/cargo-consumer-identity/src/bin/sdk-cargo-build-receipt.rs",
+  "macos-inspector": "crates/macos-inspector/src/lib.rs",
+  "rust-provenance": "resources/rust-notices/1.100.0/provenance.json"
+}

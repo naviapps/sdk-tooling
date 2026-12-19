@@ -96,6 +96,16 @@ pub(super) struct Request {
     selections: Vec<Selection>,
 }
 
+impl Request {
+    pub(super) fn with_cargo(cargo_metadata: CargoMetadata, selection: Selection) -> Self {
+        Self {
+            metadata: None,
+            cargo_metadata: Some(cargo_metadata),
+            selections: vec![selection],
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CargoMetadata {
@@ -107,6 +117,15 @@ pub(super) struct CargoMetadata {
 }
 
 impl CargoMetadata {
+    pub(super) fn with_environment(cargo: PathBuf, environment: BTreeMap<String, String>) -> Self {
+        Self {
+            cargo,
+            clear_env: true,
+            set: environment,
+            remove: Vec::new(),
+        }
+    }
+
     pub(super) fn output(&self, cwd: &Path, target: &str) -> Result<Vec<u8>> {
         const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
         if !self.cargo.is_absolute() {

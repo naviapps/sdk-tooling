@@ -1,6 +1,5 @@
 use super::{AdmittedPlan, Fixtures, inputs::FixtureInventory};
 use crate::Result;
-use serde::Serialize;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -8,8 +7,6 @@ use std::{
 
 const MSIX_TIMEOUT_SECONDS: u64 = 180;
 
-#[derive(Serialize)]
-#[serde(untagged)]
 enum Argument {
     Literal(String),
     Path { path: PathBuf },
@@ -27,7 +24,6 @@ impl From<&Path> for Argument {
     }
 }
 
-#[derive(Serialize)]
 pub(super) struct Command {
     argv: Vec<Argument>,
     cwd: PathBuf,
@@ -36,6 +32,24 @@ pub(super) struct Command {
 }
 
 impl Command {
+    pub(super) fn run(self, environment: &sdk_windows_pe::msvc::Environment) -> Result<()> {
+        let mut argv = self.argv.into_iter().map(|arg| match arg {
+            Argument::Literal(value) => std::ffi::OsString::from(value),
+            Argument::Path { path } => path.into_os_string(),
+        });
+        let program = argv.next().ok_or("Missing Windows fixture executable")?;
+        let mut command = std::process::Command::new(program);
+        command
+            .args(argv)
+            .current_dir(self.cwd)
+            .env_clear()
+            .envs(environment);
+        if let Some(output) = self.artifacts_dir {
+            command.env("VM_RUNNER_ARTIFACTS_DIR", output);
+        }
+        super::driver::run(&mut command, self.timeout)
+    }
+
     fn new(program: &Path, cwd: &Path) -> Self {
         Self {
             argv: vec![program.into()],

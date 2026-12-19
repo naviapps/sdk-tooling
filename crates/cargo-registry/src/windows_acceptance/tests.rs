@@ -170,20 +170,13 @@ fn binds_the_manifest_bytes_and_accepts_detached_windows_line_endings() {
     fs::create_dir(&detached).unwrap();
     let manifest = format!("{DECLARATION}executable = 'release/app.exe'\ndetached_source = true\n");
     fs::write(root.join(MANIFEST), &manifest).unwrap();
-    let mut acceptance = Acceptance::default();
-    acceptance.request(plan_request(&root)).unwrap();
-    let captured_source = || Request::CaptureSource {
-        root: detached.clone(),
-    };
+    let mut acceptance = admitted(&root);
     fs::write(detached.join(MANIFEST), manifest.replace('\n', "\r\n")).unwrap();
-    assert_eq!(
-        acceptance.request(captured_source()).unwrap(),
-        json!({ "needs_metadata": false })
-    );
+    assert!(!acceptance.capture_source(detached.clone()).unwrap());
     fs::write(detached.join(MANIFEST), format!("{manifest}\n# changed")).unwrap();
     assert_eq!(
         acceptance
-            .request(captured_source())
+            .capture_source(detached.clone())
             .unwrap_err()
             .to_string(),
         SOURCE_CHANGED
@@ -192,25 +185,21 @@ fn binds_the_manifest_bytes_and_accepts_detached_windows_line_endings() {
     fs::write(root.join(MANIFEST), manifest.replace('\n', "\r\n")).unwrap();
     assert_eq!(
         acceptance
-            .request(captured_source())
+            .capture_source(detached.clone())
             .unwrap_err()
             .to_string(),
         SOURCE_CHANGED
     );
 }
 
-fn plan_request(root: &Path) -> Request {
-    let tooling_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap();
-    Request::Plan {
-        root: root.to_owned(),
-        workspace: root.to_owned(),
-        rust_root: tooling_root.clone(),
-        tooling_root,
-        options: Options::default(),
-    }
+fn admitted(root: &Path) -> Acceptance {
+    Acceptance::admit(
+        root.to_owned(),
+        root.to_owned(),
+        std::env::current_exe().unwrap().canonicalize().unwrap(),
+        Options::default(),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -222,15 +211,14 @@ fn verifies_declared_git_pins_before_fixtures_or_receipt() {
         format!("{DECLARATION}executable = 'release/app.exe'\ngit_dependencies = ['sdk']\n"),
     )
     .unwrap();
-    let mut acceptance = Acceptance::default();
-    acceptance.request(plan_request(&root)).unwrap();
+    let mut acceptance = admitted(&root);
     let capture = |acceptance: &mut Acceptance, git: &str, rev: &str| {
         fs::write(
             root.join("Cargo.toml"),
             format!("[workspace.dependencies]\nsdk = {{ git = '{git}', rev = '{rev}' }}"),
         )
         .unwrap();
-        acceptance.request(Request::CaptureSource { root: root.clone() })
+        acceptance.capture_source(root.clone())
     };
     assert_eq!(
         capture(&mut acceptance, "https://example.invalid/sdk", "main")
@@ -248,33 +236,119 @@ fn verifies_declared_git_pins_before_fixtures_or_receipt() {
         .to_string(),
         "Select a canonical HTTPS Git URL without credentials, query or fragment"
     );
-    assert_eq!(
+    assert!(
         capture(
             &mut acceptance,
             "https://example.invalid/sdk",
             &"a".repeat(40)
         )
-        .unwrap(),
-        json!({ "needs_metadata": true })
+        .unwrap()
     );
-    for request in [
-        Request::CaptureFixtures {},
-        Request::Finish {
-            output: root.clone(),
-            context: ReceiptContext {
-                source: "a".repeat(40),
-                fingerprint: None,
-                host: "x64".into(),
-                os: "test".into(),
-                run: None,
-                attempt: None,
-            },
-        },
-    ] {
-        assert_eq!(
-            acceptance.request(request).unwrap_err().to_string(),
-            "Verify the Windows Rust Git sources first"
-        );
-    }
+    let context = ReceiptContext {
+        source: "a".repeat(40),
+        fingerprint: None,
+        host: "x64".into(),
+        os: "test".into(),
+        run: None,
+        attempt: None,
+    };
+    assert_eq!(
+        acceptance.capture_fixtures().unwrap_err().to_string(),
+        "Verify the Windows Rust Git sources first"
+    );
+    assert_eq!(
+        acceptance.finish(&root, context).unwrap_err().to_string(),
+        "Verify the Windows Rust Git sources first"
+    );
     assert!(!root.join("sdk-windows.json").exists());
+}
+
+#[test]
+fn admits_owned_probe_sequence_and_prevents_publication_after_drift() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("sdk");
+    let workspace = temporary.path().join("work");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    let root = root.canonicalize().unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+    fs::write(root.join(MANIFEST), format!("{DECLARATION}desktop_probes = {{ 'release/first.exe' = [], 'release/second.exe' = ['--owned-desktop'] }}\ninput_packages = ['crates']\n")).unwrap();
+    fs::create_dir_all(root.join("crates/fixture/src")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+    fs::write(
+        root.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = '1.100.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/fixture/Cargo.toml"),
+        "[package]\nname = 'fixture'\n",
+    )
+    .unwrap();
+    let source = root.join("crates/fixture/src/lib.rs");
+    fs::write(&source, "// fixture").unwrap();
+    let build = workspace.join("target").join(TARGET).join("release");
+    fs::create_dir_all(&build).unwrap();
+    let image = |marker: u8| {
+        let mut bytes = vec![0; 70];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64_u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes[68..70].copy_from_slice(&0x8664_u16.to_le_bytes());
+        bytes.push(marker);
+        bytes
+    };
+    fs::write(build.join("first.exe"), image(1)).unwrap();
+    fs::write(build.join("second.exe"), image(2)).unwrap();
+    let acceptance = || {
+        let mut acceptance = Acceptance::admit(
+            root.clone(),
+            workspace.clone(),
+            executable.clone(),
+            Options {
+                desktop: true,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(!acceptance.capture_source(root.clone()).unwrap());
+        assert_eq!(acceptance.capture_fixtures().unwrap(), Some(false));
+        acceptance
+    };
+    let context = || ReceiptContext {
+        source: "a".repeat(40),
+        fingerprint: None,
+        host: "x64".into(),
+        os: "fixture".into(),
+        run: None,
+        attempt: None,
+    };
+    let output = workspace.join("evidence");
+    fs::create_dir(&output).unwrap();
+    let mut candidate = acceptance();
+    fs::write(&source, "// changed").unwrap();
+    assert!(candidate.next_scheduled_fixture(None).is_err());
+    fs::write(&source, "// fixture").unwrap();
+    let mut candidate = acceptance();
+    assert!(candidate.next_scheduled_fixture(None).unwrap().is_some());
+    fs::write(build.join("second.exe"), image(3)).unwrap();
+    assert!(candidate.next_scheduled_fixture(None).is_err());
+    fs::write(build.join("second.exe"), image(2)).unwrap();
+    let mut candidate = acceptance();
+    assert!(candidate.next_scheduled_fixture(None).unwrap().is_some());
+    assert!(candidate.next_scheduled_fixture(None).unwrap().is_some());
+    assert!(candidate.next_scheduled_fixture(None).unwrap().is_none());
+    fs::write(build.join("second.exe"), image(3)).unwrap();
+    assert!(candidate.finish(&output, context()).is_err());
+    assert!(!output.join("sdk-windows.json").exists());
+    fs::write(build.join("second.exe"), image(2)).unwrap();
+    let receipt = candidate.finish(&output, context()).unwrap();
+    let document: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(document["desktopProbes"], json!(["first", "second"]));
+    assert_eq!(
+        document["desktopExecutables"]["second.exe"],
+        sha256_hex(&image(2))
+    );
 }

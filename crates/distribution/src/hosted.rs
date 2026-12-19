@@ -1,0 +1,533 @@
+//! Admit the SDK checkout and execute its pinned producer on hosted runners.
+
+use crate::{Error, MANIFEST, PLATFORMS, Plan, load_plan};
+use clap::Args;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use toml::{Table, Value};
+
+#[cfg(windows)]
+const NULL_DEVICE: &str = "nul";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+
+const REPOSITORY_VARIABLES: &str = include_str!("../../git-repository-variables.txt");
+const EXCLUDED_VARIABLES: &[&str] = &[
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_RUNTIME_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GH_TOKEN",
+    "GIT_ASKPASS",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GITHUB_TOKEN",
+    "MISE_GITHUB_TOKEN",
+    "SDK_TOOLING",
+    "SSH_ASKPASS",
+    "SSH_AUTH_SOCK",
+];
+
+type Environment = BTreeMap<OsString, OsString>;
+
+#[derive(Args)]
+pub struct HostedArguments {
+    #[arg(value_parser = ["identity", "plan", "macos", "windows", "linux"])]
+    mode: String,
+    sdk: String,
+    revision: String,
+    #[arg(long)]
+    tooling: Option<PathBuf>,
+    #[arg(long)]
+    tooling_repository: Option<String>,
+}
+
+pub(crate) fn run(arguments: HostedArguments, root: &Path) -> Result<(), Error> {
+    let repository = arguments
+        .tooling_repository
+        .or_else(|| env::var("GITHUB_REPOSITORY").ok())
+        .unwrap_or_default();
+    let sdk_repository = sdk_repository(&repository, &arguments.sdk, &arguments.revision)?;
+    if arguments.mode == "identity" {
+        return write_output(&[("repository", &sdk_repository)]);
+    }
+
+    let source = root.canonicalize()?;
+    let mut environment = child_environment(env::vars_os(), &arguments.revision);
+    verify_checkout(
+        &source,
+        &arguments.revision,
+        &sdk_repository,
+        &environment,
+        true,
+    )?;
+    let plan = load_plan(&source)?;
+    let manifest = read_table(&source, MANIFEST)?;
+    let pin = tooling_revision(&manifest)?;
+    if arguments.mode == "plan" {
+        let workflow = workflow_plan(&plan, pin);
+        let values: Vec<_> = workflow
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
+        return write_output(&values);
+    }
+
+    if !plan.contains_key(&arguments.mode) {
+        return Err("SDK distribution configuration does not declare this platform".into());
+    }
+    let tooling = arguments
+        .tooling
+        .ok_or("Distribution checks require --tooling with the pinned checkout")?
+        .canonicalize()?;
+    verify_checkout(&tooling, pin, &repository, &environment, false)?;
+    if let Some(temp) = environment
+        .get(OsStr::new("RUNNER_TEMP"))
+        .filter(|value| !value.is_empty())
+    {
+        let temp = temp.clone();
+        environment.insert("TMPDIR".into(), temp);
+    }
+    execute(&source, &arguments.mode, &plan, &environment, &tooling)
+}
+
+fn is_revision(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn repository_name(repository: &str) -> bool {
+    let Some((owner, name)) = repository.split_once('/') else {
+        return false;
+    };
+    owner
+        .split('-')
+        .all(|piece| !piece.is_empty() && piece.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        && name.len() <= 100
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn sdk_repository(repository: &str, sdk: &str, revision: &str) -> Result<String, Error> {
+    let owner = repository.split('/').next().unwrap_or_default();
+    let candidate = format!("{owner}/{sdk}");
+    if !repository_name(repository)
+        || !repository_name(&candidate)
+        || candidate.contains("..")
+        || candidate.ends_with(".git")
+        || !is_revision(revision)
+        || repository.eq_ignore_ascii_case(&candidate)
+    {
+        return Err(
+            "Specify a repository in the tooling owner and its full lowercase Git SHA".into(),
+        );
+    }
+    Ok(candidate)
+}
+
+fn child_environment(
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+    revision: &str,
+) -> Environment {
+    let repository_variables: BTreeSet<_> = REPOSITORY_VARIABLES.lines().collect();
+    let mut environment: Environment = inherited
+        .into_iter()
+        .filter(|(key, _)| {
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            !repository_variables.contains(upper.as_str())
+                && !EXCLUDED_VARIABLES.contains(&upper.as_str())
+                && !["TOKEN", "PASSWORD", "SECRET"]
+                    .iter()
+                    .any(|word| upper.contains(word))
+                && !["GIT_CONFIG_", "VM_RUNNER_", "NAVI_CI_"]
+                    .iter()
+                    .any(|prefix| upper.starts_with(prefix))
+                && !upper.eq_ignore_ascii_case("GITHUB_SHA")
+                && ![
+                    "GIT_NO_LAZY_FETCH",
+                    "GIT_NO_REPLACE_OBJECTS",
+                    "GIT_TERMINAL_PROMPT",
+                ]
+                .contains(&upper.as_str())
+        })
+        .collect();
+    environment.extend(
+        [
+            ("GITHUB_SHA", revision),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "credential.helper"),
+            ("GIT_CONFIG_VALUE_0", ""),
+            ("GIT_CONFIG_GLOBAL", NULL_DEVICE),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ]
+        .map(|(key, value)| (key.into(), value.into())),
+    );
+    environment
+}
+
+fn command(root: &Path, environment: &Environment, argv: &[OsString]) -> Command {
+    let (program, arguments) = argv.split_first().expect("nonempty command");
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .current_dir(root)
+        .env_clear()
+        .envs(environment);
+    command
+}
+
+fn log_command(argv: &[OsString]) -> Result<(), Error> {
+    let mut output = io::stdout().lock();
+    write!(output, "[distribution]")?;
+    for argument in argv {
+        write!(output, " {}", argument.to_string_lossy())?;
+    }
+    writeln!(output)?;
+    output.flush()?;
+    Ok(())
+}
+
+fn strings(arguments: &[&str]) -> Vec<OsString> {
+    arguments.iter().map(OsString::from).collect()
+}
+
+fn capture(root: &Path, environment: &Environment, argv: &[OsString]) -> Result<Vec<u8>, Error> {
+    log_command(argv)?;
+    let output = command(root, environment, argv)
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "Distribution command failed ({}): {}",
+            output.status,
+            argv[0].to_string_lossy()
+        )
+        .into());
+    }
+    Ok(output.stdout)
+}
+
+fn invoke(root: &Path, environment: &Environment, argv: &[OsString]) -> Result<(), Error> {
+    log_command(argv)?;
+    let status = command(root, environment, argv).status()?;
+    if !status.success() {
+        return Err(format!(
+            "Distribution command failed ({status}): {}",
+            argv[0].to_string_lossy()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn verify_checkout(
+    root: &Path,
+    revision: &str,
+    repository: &str,
+    environment: &Environment,
+    require_main: bool,
+) -> Result<(), Error> {
+    if !is_revision(revision) {
+        return Err("Specify the full lowercase Git commit SHA".into());
+    }
+    let top = capture(
+        root,
+        environment,
+        &strings(&["git", "rev-parse", "--show-toplevel"]),
+    )?;
+    let remote = capture(
+        root,
+        environment,
+        &strings(&["git", "remote", "get-url", "origin"]),
+    )?;
+    let status = command(
+        root,
+        environment,
+        &strings(&[
+            "git",
+            "-c",
+            &format!("core.hooksPath={NULL_DEVICE}"),
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-ahead-behind",
+            "--untracked-files=all",
+            "-z",
+            "--",
+        ]),
+    )
+    .stdin(Stdio::inherit())
+    .stderr(Stdio::inherit())
+    .output()?;
+    if !status.status.success() {
+        return Err("Git worktree status failed".into());
+    }
+    let mut head = None;
+    let mut dirty = false;
+    let output = status.stdout.strip_suffix(b"\0").unwrap_or(&status.stdout);
+    for record in output.split(|byte| *byte == 0) {
+        if !record.starts_with(b"# ") {
+            dirty = true;
+            break;
+        }
+        if let Some(value) = record.strip_prefix(b"# branch.oid ") {
+            head = Some(value);
+        }
+    }
+    let canonical = format!("https://github.com/{repository}");
+    let remote = std::str::from_utf8(&remote)?.trim();
+    let reported = Path::new(std::str::from_utf8(&top)?.trim());
+    if reported.canonicalize().ok().as_deref() != Some(root)
+        || head != Some(revision.as_bytes())
+        || !(remote == canonical || remote == format!("{canonical}.git"))
+    {
+        return Err(format!("Checkout does not match {repository}@{revision}").into());
+    }
+    if dirty {
+        return Err(format!("Distribution requires a clean checkout of {repository}").into());
+    }
+    if require_main {
+        invoke(
+            root,
+            environment,
+            &strings(&[
+                "git",
+                "merge-base",
+                "--is-ancestor",
+                revision,
+                "refs/remotes/origin/main",
+            ]),
+        )?;
+    }
+    Ok(())
+}
+
+fn regular_file(root: &Path, relative: &Path) -> Result<PathBuf, Error> {
+    let path = root.join(relative);
+    if relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        && !relative.as_os_str().is_empty()
+        && path.is_file()
+        && path.symlink_metadata()?.is_file()
+        && path.canonicalize()? == root.canonicalize()?.join(relative)
+    {
+        return Ok(path);
+    }
+    Err(format!(
+        "Expected an ordinary file inside the checkout: {}",
+        relative.display()
+    )
+    .into())
+}
+
+fn read_table(root: &Path, relative: &str) -> Result<Table, Error> {
+    Ok(fs::read_to_string(regular_file(root, Path::new(relative))?)?.parse()?)
+}
+
+fn tooling_revision(manifest: &Table) -> Result<&str, Error> {
+    let tooling = manifest
+        .get("tooling")
+        .and_then(Value::as_table)
+        .ok_or_else(|| format!("Declare [tooling] in {MANIFEST}"))?;
+    tooling
+        .get("revision")
+        .and_then(Value::as_str)
+        .filter(|value| tooling.len() == 1 && is_revision(value))
+        .ok_or_else(|| "Declare only a full lowercase Git SHA in [tooling].revision".into())
+}
+
+fn workflow_plan(plan: &Plan, pin: &str) -> [(&'static str, String); 2] {
+    let platforms = PLATFORMS
+        .iter()
+        .filter(|platform| plan.contains_key(**platform))
+        .map(|platform| format!("\"{platform}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    [
+        ("revision", pin.to_owned()),
+        ("platforms", format!("[{platforms}]")),
+    ]
+}
+
+fn write_output(values: &[(&str, &str)]) -> Result<(), Error> {
+    let path = env::var_os("GITHUB_OUTPUT").ok_or("GITHUB_OUTPUT is required")?;
+    let mut output = OpenOptions::new().create(true).append(true).open(path)?;
+    for (key, value) in values {
+        writeln!(output, "{key}={value}")?;
+    }
+    Ok(())
+}
+
+fn pinned_cli(tooling: &Path, environment: &Environment) -> Result<OsString, Error> {
+    let relative = Path::new("crates/sdk-tooling/Cargo.toml");
+    let manifest = regular_file(tooling, relative)?;
+    let mut arguments = strings(&[
+        "cargo",
+        "build",
+        "--quiet",
+        "--locked",
+        "--target",
+        "host-tuple",
+        "--message-format=json-render-diagnostics",
+        "--bin",
+        "sdk-tooling",
+        "--manifest-path",
+    ]);
+    arguments.push(manifest.into_os_string());
+    let output = capture(tooling, environment, &arguments)?;
+    let mut executables = Vec::new();
+    for line in std::str::from_utf8(&output)?.lines() {
+        let message: serde_json::Value = serde_json::from_str(line)?;
+        if message["reason"] == "compiler-artifact"
+            && message["target"]["name"] == "sdk-tooling"
+            && let Some(executable) = message["executable"].as_str()
+        {
+            executables.push(PathBuf::from(executable));
+        }
+    }
+    let [executable]: [PathBuf; 1] = executables
+        .try_into()
+        .map_err(|_| "Cargo did not produce one SDK Tooling executable")?;
+    if !executable.is_absolute() || !executable.symlink_metadata()?.is_file() {
+        return Err("Expected an ordinary SDK Tooling executable".into());
+    }
+    Ok(executable.into_os_string())
+}
+
+fn execute(
+    source: &Path,
+    platform: &str,
+    plan: &Plan,
+    environment: &Environment,
+    tooling: &Path,
+) -> Result<(), Error> {
+    let sdk_cli = pinned_cli(tooling, environment)?;
+    let mut prefix = Vec::new();
+    if platform != "windows" && source.join("mise.toml").is_file() {
+        invoke(
+            source,
+            environment,
+            &strings(&["mise", "trust", "mise.toml"]),
+        )?;
+        invoke(source, environment, &strings(&["mise", "install"]))?;
+        prefix = strings(&["mise", "exec", "--"]);
+    }
+    let mut producer_plan = vec![sdk_cli.clone()];
+    producer_plan.extend(strings(&["distribution", "plan"]));
+    let response = capture(source, environment, &producer_plan)?;
+    if serde_json::from_slice::<Plan>(&response)? != *plan {
+        return Err("Pinned SDK Tooling read a different distribution plan".into());
+    }
+    prefix.push(sdk_cli);
+    prefix.extend(strings(&["distribution", "check", "--platform", platform]));
+    invoke(source, environment, &prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_request_and_environment_bind_the_exact_public_source() {
+        let revision = "a".repeat(40);
+        assert_eq!(
+            sdk_repository("owner/tooling", "sdk", &revision).unwrap(),
+            "owner/sdk"
+        );
+        for name in ["../sdk", "other/sdk", "tooling", "sdk.git"] {
+            assert!(sdk_repository("owner/tooling", name, &revision).is_err());
+        }
+        assert!(sdk_repository("owner/tooling", "sdk", "main").is_err());
+        let input = [
+            ("PATH", "tool-path"),
+            ("GITHUB_SHA", "wrong"),
+            ("GIT_DIR", "wrong"),
+            ("GIT_CONFIG_GLOBAL", "wrong"),
+            ("GH_TOKEN", "fixture"),
+            ("UNRELATED_SECRET", "fixture"),
+            ("VM_RUNNER_SOURCE_COMMIT", "wrong"),
+            ("NAVI_CI_ARTIFACTS_DIR", "wrong"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()));
+        let environment = child_environment(input, &revision);
+        assert_eq!(environment[OsStr::new("GITHUB_SHA")], revision.as_str());
+        assert_eq!(environment[OsStr::new("PATH")], "tool-path");
+        assert_eq!(environment[OsStr::new("GIT_CONFIG_GLOBAL")], NULL_DEVICE);
+        for name in [
+            "GIT_DIR",
+            "GH_TOKEN",
+            "UNRELATED_SECRET",
+            "VM_RUNNER_SOURCE_COMMIT",
+            "NAVI_CI_ARTIFACTS_DIR",
+        ] {
+            assert!(!environment.contains_key(OsStr::new(name)));
+        }
+        let plan = BTreeMap::from([("windows".into(), vec![vec!["cargo".into()]])]);
+        assert_eq!(
+            workflow_plan(&plan, &revision),
+            [
+                ("revision", revision),
+                ("platforms", "[\"windows\"]".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn hosted_checkout_rejects_uncommitted_and_off_main_sources() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let environment = child_environment(env::vars_os(), &"a".repeat(40));
+        let git = |args: &[&str]| {
+            let mut command = command(&root, &environment, &strings(&["git"]));
+            command.args(args);
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet", "-b", "main", "--template="]);
+        git(&["config", "user.name", "Fixture"]);
+        git(&["config", "user.email", "fixture@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/sdk.git",
+        ]);
+        fs::write(root.join("source"), "initial").unwrap();
+        git(&["add", "source"]);
+        git(&["commit", "--quiet", "-m", "initial"]);
+        let revision = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", &revision]);
+        verify_checkout(&root, &revision, "owner/sdk", &environment, true).unwrap();
+        assert!(verify_checkout(&root, &revision, "owner/other", &environment, false).is_err());
+        fs::write(root.join("untracked"), "changed").unwrap();
+        assert!(verify_checkout(&root, &revision, "owner/sdk", &environment, true).is_err());
+        fs::remove_file(root.join("untracked")).unwrap();
+        fs::write(root.join("source"), "next").unwrap();
+        git(&["add", "source"]);
+        git(&["commit", "--quiet", "-m", "next"]);
+        let next = git(&["rev-parse", "HEAD"]);
+        assert!(verify_checkout(&root, &next, "owner/sdk", &environment, true).is_err());
+        assert!(verify_checkout(&root, &revision, "owner/sdk", &environment, false).is_err());
+        verify_checkout(&root, &next, "owner/sdk", &environment, false).unwrap();
+    }
+}

@@ -10,7 +10,7 @@ use caseless::Caseless;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const EXCLUDED: &str = include_str!("../../../sdk_tooling/source-excludes.txt");
+const EXCLUDED: &str = include_str!("../../../resources/source-excludes.txt");
 
 const GIT_REPOSITORY_VARIABLES: &str = include_str!("../../git-repository-variables.txt");
 

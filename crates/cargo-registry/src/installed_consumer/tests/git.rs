@@ -85,6 +85,65 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
         );
         write(&sdk, &format!("{package}/src/lib.rs"), "");
     }
+    let rustc = run(Command::new("rustc").arg("-vV"));
+    let channel = rustc
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    write(
+        &sdk,
+        "rust-toolchain.toml",
+        &format!("[toolchain]\nchannel = {channel:?}\n"),
+    );
+    write(
+        &sdk,
+        "sdk-tooling.toml",
+        &format!(
+            r#"
+[checks.rust_c]
+git_url = "{ORIGIN}"
+rust_packages = ["recognition", "rendering"]
+[checks.rust_c.rust_modes.recognition]
+packages = ["recognition"]
+excluded_packages = ["raster-support"]
+[checks.rust_c.rust_modes.geometry]
+features = ["geometry"]
+packages = ["recognition", "rendering"]
+excluded_features = {{ rendering = ["raster"] }}
+[checks.rust_c.rust_modes.raster]
+features = ["raster"]
+packages = ["recognition", "rendering"]
+required_features = {{ rendering = ["raster"] }}
+required_packages = ["raster-support"]
+"#
+        ),
+    );
+    write(
+        &sdk,
+        "fixtures/consumers/rust/Cargo.toml.in",
+        r#"
+[package]
+name = "outside-client"
+version = "0.0.0"
+edition = "2024"
+[workspace]
+[features]
+default = ["geometry"]
+geometry = ["dep:rendering"]
+raster = ["geometry", "rendering/raster"]
+"#,
+    );
+    write(
+        &sdk,
+        "fixtures/consumers/rust/src/main.rs",
+        r#"
+fn main() {
+    let output = std::path::PathBuf::from(std::env::args_os().nth(1).unwrap());
+    assert!(output.is_absolute() && output.read_dir().unwrap().next().is_none());
+    println!("fixture passed");
+}
+"#,
+    );
     let configuration = root.join("gitconfig");
     let git = |arguments: &[&str]| {
         run(isolated_git("git", &configuration)
@@ -106,6 +165,41 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
     git(&["commit", "--quiet", "-m", "Portable SDK fixture"]);
     let revision = git(&["rev-parse", "HEAD"]);
     let revision = revision.trim();
+    let direct = root.join("direct");
+    fs::create_dir(&direct).unwrap();
+    let report = root.join("evidence.json");
+    let environment = env::vars().collect();
+    super::super::check_declared_consumer(
+        &sdk,
+        super::super::ConsumerOptions {
+            revision: Some(revision.to_owned()),
+            evidence: Some(report.clone()),
+            ..Default::default()
+        },
+        &environment,
+        &direct,
+    )
+    .unwrap();
+    let evidence: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(evidence["sdkRevision"], revision);
+    assert_eq!(evidence["state"], "passed");
+    assert_eq!(
+        evidence["rust"]["runtimeOutput"],
+        "fixture passed\n".repeat(3)
+    );
+    for mode in ["recognition", "geometry", "raster"] {
+        assert_eq!(evidence["rust"]["modes"][mode]["state"], "passed");
+        assert!(
+            report
+                .with_extension(format!("{mode}.cargo-metadata.json"))
+                .is_file()
+        );
+    }
+    let lock = fs::read(report.with_extension("Cargo.lock")).unwrap();
+    assert_eq!(
+        evidence["rust"]["cargoLockSHA256"],
+        crate::sha256_hex(&lock)
+    );
     let identity = format!("git+{ORIGIN}?rev={revision}#{revision}");
     let pins = json!({"git": {"recognition": identity, "rendering": identity}, "registry": {}});
     let mut work_uri = String::from(if cfg!(windows) { "file:///" } else { "file://" });
@@ -260,5 +354,226 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
             mode.packages.remove("rendering");
         }
         rejected_identity(verify(&wrong_pins, &mode), "Cargo metadata");
+    }
+    // A failed client leaves its verified lock and metadata but cannot be
+    // reported as a passing installation. Subsequent modes never run.
+    write(
+        &sdk,
+        "fixtures/consumers/rust/src/main.rs",
+        "fn main() { panic!(\"runtime failed\"); }\n",
+    );
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "Failing fixture"]);
+    let failure_work = root.join("failure-work");
+    fs::create_dir(&failure_work).unwrap();
+    let failure_report = root.join("failure.json");
+    let failure = super::super::check_declared_consumer(
+        &sdk,
+        super::super::ConsumerOptions {
+            evidence: Some(failure_report.clone()),
+            ..Default::default()
+        },
+        &environment,
+        &failure_work,
+    )
+    .unwrap_err();
+    assert!(failure.to_string().contains("command failed"));
+    let evidence: serde_json::Value =
+        serde_json::from_slice(&fs::read(&failure_report).unwrap()).unwrap();
+    assert_eq!(evidence["state"], "failed");
+    assert_eq!(evidence["rust"]["modes"]["recognition"]["state"], "checked");
+    assert!(evidence["rust"]["modes"].get("geometry").is_none());
+    assert!(failure_report.with_extension("Cargo.lock").is_file());
+    assert!(
+        failure_report
+            .with_extension("recognition.cargo-metadata.json")
+            .is_file()
+    );
+    assert!(
+        !failure_report
+            .with_extension("geometry.cargo-metadata.json")
+            .exists()
+    );
+
+    #[cfg(unix)]
+    {
+        let evidence_work = root.join("evidence-work");
+        fs::create_dir(&evidence_work).unwrap();
+        let blocked_report = root.join("blocked.json");
+        let sentinel = sdk.join("Cargo.toml");
+        let original = fs::read(&sentinel).unwrap();
+        std::os::unix::fs::symlink(
+            &sentinel,
+            blocked_report.with_extension("recognition.cargo-metadata.json"),
+        )
+        .unwrap();
+        let error = super::super::check_declared_consumer(
+            &sdk,
+            super::super::ConsumerOptions {
+                evidence: Some(blocked_report.clone()),
+                ..Default::default()
+            },
+            &environment,
+            &evidence_work,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("evidence output already exists"));
+        assert_eq!(fs::read(sentinel).unwrap(), original);
+        assert!(!blocked_report.exists());
+        assert!(!evidence_work.join("cargo-home").exists());
+    }
+}
+
+#[test]
+fn installs_the_same_external_git_package_from_explicit_host_and_locked_sources() {
+    use super::super::{ConsumerOptions, check_declared_consumer};
+    const DEPENDENCY: &str = "https://git.example.org/team/support.git";
+    let temp = tempfile::tempdir().unwrap();
+    let root = super::super::prepare::canonical_local(temp.path()).unwrap();
+    let sdk = root.join("sdk");
+    let dependency = root.join("support");
+    let config = root.join("gitconfig");
+    let git = |directory: &Path, args: &[&str]| {
+        run(isolated_git("git", &config)
+            .current_dir(directory)
+            .args([
+                "-c",
+                "core.hooksPath=.",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args))
+    };
+    write(
+        &dependency,
+        "Cargo.toml",
+        "[package]\nname = \"support\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+    );
+    write(&dependency, "src/lib.rs", "pub const SUPPORT: u8 = 7;\n");
+    write(&dependency, "ThirdParty/LICENSE", "Fixture license\n");
+    git(
+        &dependency,
+        &["init", "--quiet", "--object-format=sha1", "--template="],
+    );
+    git(&dependency, &["add", "."]);
+    git(&dependency, &["commit", "--quiet", "-m", "Support fixture"]);
+    let pinned = git(&dependency, &["rev-parse", "HEAD"]);
+    let pinned = pinned.trim();
+    write(
+        &sdk,
+        "Cargo.toml",
+        &format!(
+            r#"
+[workspace]
+resolver = "3"
+members = ["example"]
+[workspace.dependencies]
+support = {{ git = "{DEPENDENCY}", rev = "{pinned}" }}
+"#
+        ),
+    );
+    write(
+        &sdk,
+        "example/Cargo.toml",
+        "[package]\nname = \"example\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[dependencies]\nsupport.workspace = true\n",
+    );
+    write(
+        &sdk,
+        "example/src/lib.rs",
+        "pub fn value() -> u8 { support::SUPPORT }\n",
+    );
+    write(&sdk, "ThirdParty/LICENSE", "Fixture license\n");
+    write(
+        &sdk,
+        "sdk-tooling.toml",
+        &format!(
+            r#"
+[checks.rust_c]
+git_url = "{ORIGIN}"
+rust_packages = ["example"]
+rust_git_dependencies = ["support"]
+rust_inherited_notice = {{ package = "support", directory = "ThirdParty" }}
+"#
+        ),
+    );
+    write(
+        &sdk,
+        "fixtures/consumers/rust/src/main.rs",
+        "fn main() { assert_eq!(example::value(), support::SUPPORT); println!(\"support passed\"); }\n",
+    );
+    let rustc = run(Command::new("rustc").arg("-vV"));
+    let channel = rustc
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .unwrap();
+    write(
+        &sdk,
+        "rust-toolchain.toml",
+        &format!("[toolchain]\nchannel = {channel:?}\n"),
+    );
+    // Prepare the producer's cache using the exact same pin and local Git
+    // delivery. The locked-source check subsequently resolves it offline.
+    let uri = super::super::prepare::file_uri(&dependency).unwrap();
+    fs::write(
+        &config,
+        format!("[url \"{uri}\"]\n  insteadOf = {DEPENDENCY}\n"),
+    )
+    .unwrap();
+    let home = root.join("producer-cargo");
+    run(isolated_git(env!("CARGO"), &config)
+        .current_dir(&sdk)
+        .env("CARGO_HOME", &home)
+        .env("CARGO_NET_OFFLINE", "false")
+        .env("CARGO_NET_GIT_FETCH_WITH_CLI", "true")
+        .arg("fetch"));
+    git(
+        &sdk,
+        &["init", "--quiet", "--object-format=sha1", "--template="],
+    );
+    git(&sdk, &["add", "."]);
+    git(&sdk, &["commit", "--quiet", "-m", "SDK fixture"]);
+    let identity = format!("git+{DEPENDENCY}?rev={pinned}#{pinned}");
+    let mut environment: std::collections::BTreeMap<String, String> = env::vars().collect();
+    environment.remove("VM_RUNNER_SOURCE_MANIFEST");
+    environment.insert("CARGO_HOME".into(), home.to_str().unwrap().to_owned());
+    // Use the selected file rewrite for the host case and no rewrite for the
+    // other modes, proving their precedence and isolated dependency discovery.
+    for mode in ["explicit", "host", "locked"] {
+        let work = root.join(mode);
+        fs::create_dir(&work).unwrap();
+        if mode == "host" {
+            environment.insert(
+                "GIT_CONFIG_GLOBAL".into(),
+                config.to_str().unwrap().to_owned(),
+            );
+        } else {
+            environment.remove("GIT_CONFIG_GLOBAL");
+        }
+        let evidence = root.join(format!("{mode}.json"));
+        check_declared_consumer(
+            &sdk,
+            ConsumerOptions {
+                git_dependency_sources: if mode == "explicit" {
+                    vec![format!("{DEPENDENCY}={}", dependency.display())]
+                } else {
+                    Vec::new()
+                },
+                git_dependencies_from_lock: mode == "locked",
+                evidence: Some(evidence.clone()),
+                ..Default::default()
+            },
+            &environment,
+            &work,
+        )
+        .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(evidence).unwrap()).unwrap();
+        assert_eq!(report["state"], "passed");
+        assert_eq!(report["rust"]["gitDependencies"]["support"], identity);
+        assert_eq!(report["rust"]["runtimeOutput"], "support passed\n");
     }
 }

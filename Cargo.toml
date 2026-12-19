@@ -3,9 +3,11 @@ members = [
   "crates/c-declarations",
   "crates/cargo-consumer-identity",
   "crates/cargo-registry",
+  "crates/distribution",
   "crates/macos-inspector",
   "crates/quality",
   "crates/rust-runtime",
+  "crates/sdk-tooling",
   "crates/windows-pe",
 ]
 resolver = "3"

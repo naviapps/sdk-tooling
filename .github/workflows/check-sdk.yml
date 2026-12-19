@@ -6,56 +6,65 @@ on:
         description: Platform selection from the caller.
         type: string
         default: all
-      source-macos:
-        description: macOS version that runs source checks.
+      macos-versions:
+        description: JSON array of macOS versions for Rust source checks.
         type: string
-        default: "27"
-      prepare-native:
-        description: Build the SDK's local framework before macOS checks.
-        type: boolean
-        default: false
-      swift:
-        description: Test the Swift package on both supported macOS toolchains.
-        type: boolean
-        default: false
-      windows:
-        description: Windows x64 check mode (off or rust).
-        type: string
-        default: "off"
+        default: '["27"]'
 
 permissions:
   contents: read
 
 jobs:
   docs:
-    if: ${{ github.event_name != 'workflow_dispatch' }}
+    if: github.event_name != 'workflow_dispatch'
     uses: ./.github/workflows/check-docs.yml
-    with:
-      format: ${{ !inputs.prepare-native }}
 
-  native:
-    name: ${{ inputs.swift && 'Swift' || 'Native' }}
-    if: ${{ inputs.platform != 'windows' }}
-    uses: ./.github/workflows/check-swift.yml
-    with:
-      source-macos: ${{ inputs.source-macos }}
-      prepare-native: ${{ inputs.prepare-native }}
-      swift: ${{ inputs.swift }}
+  macos:
+    name: macOS ${{ matrix.macos }}
+    if: inputs.platform != 'windows'
+    strategy:
+      fail-fast: false
+      matrix:
+        macos: ${{ fromJSON(inputs.macos-versions) }}
+    runs-on: ${{ matrix.macos == '26' && 'macos-26' || 'xcode-27' }}
+    timeout-minutes: 65
+    env:
+      DEVELOPER_DIR: ${{ matrix.macos == '26' && '/Applications/Xcode_26.6.app/Contents/Developer' || '/Applications/Xcode_27.2.app/Contents/Developer' }}
+      GIT_TERMINAL_PROMPT: "0"
+      MISE_AUTO_INSTALL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check selected macOS toolchain
+        env:
+          SOURCE_MACOS: ${{ matrix.macos }}
+        run: |
+          case "$SOURCE_MACOS" in
+            26|27) ;;
+            *) echo "macOS version must be 26 or 27" >&2; exit 1 ;;
+          esac
+          sw_vers
+          xcodebuild -version
+      - name: Install SDK tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: "2026.11.14"
+          cache: true
+          cache_save: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          cache_key: "{{default}}-${{ matrix.macos }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('rust-toolchain.toml') }}"
+          add_shims_to_path: false
+      - name: Fetch Rust dependencies
+        run: mise exec -- cargo fetch --locked
+      - name: Check SDK source
+        run: mise run check-source
 
   windows:
     name: Test Rust
-    if: ${{ inputs.platform != 'macos' && inputs.windows != 'off' }}
+    if: inputs.platform != 'macos'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
-      - name: Check Windows configuration
-        shell: pwsh
-        env:
-          SDK_WINDOWS_MODE: ${{ inputs.windows }}
-        run: |
-          if ($env:SDK_WINDOWS_MODE -ne 'rust') {
-            throw 'Select rust or off for the Windows checks.'
-          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

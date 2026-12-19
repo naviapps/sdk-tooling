@@ -7,6 +7,7 @@ mod source;
 mod tools;
 
 use clap::{Parser, ValueEnum};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -93,7 +94,12 @@ struct Arguments {
 
 /// Parses the command line and executes the selected checks.
 pub fn run(policy: Policy) -> ExitCode {
-    match execute(Arguments::parse(), policy) {
+    run_from(policy, std::env::args_os())
+}
+
+/// Execute the quality command from an enclosing CLI's arguments.
+pub fn run_from(policy: Policy, arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
+    match execute(Arguments::parse_from(arguments), policy) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("sdk-quality: {error}");

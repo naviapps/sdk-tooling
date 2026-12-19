@@ -1,141 +1,87 @@
 use super::{
-    Mode, ascii_name, fixture_dependencies, select_executable, verify_lock, verify_metadata,
+    Mode, ascii_name, evidence::Evidence, fixture_dependencies, select_executable, verify_lock,
+    verify_metadata,
 };
 use crate::{Result, git_consumer::Delivery};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    env, fs,
-    io::{BufRead, Write},
+    fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    delivery: Delivery,
-    cargo: PathBuf,
-    environment: BTreeMap<String, String>,
-    platform: Option<String>,
-    target: Option<String>,
-    modes: Vec<Selection>,
+pub(super) struct Request {
+    pub(super) delivery: Delivery,
+    pub(super) cargo: PathBuf,
+    pub(super) environment: BTreeMap<String, String>,
+    pub(super) platform: Option<String>,
+    pub(super) target: Option<String>,
+    pub(super) modes: Vec<Selection>,
+    pub(super) evidence: Option<PathBuf>,
+    pub(super) host: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Selection {
-    name: String,
-    features: Vec<String>,
-    graph: Mode,
+pub(super) struct Selection {
+    pub(super) name: String,
+    pub(super) features: Vec<String>,
+    pub(super) graph: Mode,
 }
 
-#[derive(Serialize)]
-#[serde(tag = "event", rename_all = "kebab-case")]
-enum Progress<'a> {
-    Prepared,
-    Resolved {
-        mode: Option<&'a str>,
-        lock: Option<&'a str>,
-        metadata: &'a str,
-        package_count: usize,
-        normal_dependencies: Option<&'a [String]>,
-    },
-    Runtime {
-        mode: Option<&'a str>,
-        output: &'a str,
-    },
-    CommandFailed {
-        command: Vec<String>,
-        returncode: i32,
-        stdout: String,
-        stderr: String,
-    },
-    Complete,
-}
-
-struct ProgressStream<R, W> {
-    input: R,
-    output: W,
-}
-
-impl<R: BufRead, W: Write> ProgressStream<R, W> {
-    fn send(&mut self, progress: Progress<'_>) -> Result<()> {
-        serde_json::to_writer(&mut self.output, &progress)?;
-        writeln!(self.output)?;
-        self.output.flush()?;
-        Ok(())
+fn command_output(mut command: Command) -> Result<String> {
+    let result = command.output()?;
+    if result.status.success() {
+        return Ok(normalize_output(String::from_utf8(result.stdout)?));
     }
-
-    fn checkpoint(&mut self, progress: Progress<'_>) -> Result<()> {
-        self.send(progress)?;
-        let mut ack = String::new();
-        self.input.read_line(&mut ack)?;
-        if ack != "ok\n" {
-            return Err("The installed consumer evidence was not retained".into());
-        }
-        Ok(())
-    }
-
-    fn command(&mut self, mut command: Command) -> Result<String> {
-        let result = command.output()?;
-        if result.status.success() {
-            return Ok(normalize_output(String::from_utf8(result.stdout)?));
-        }
-        #[cfg(unix)]
-        use std::os::unix::process::ExitStatusExt as _;
-        #[cfg(unix)]
-        let returncode = result
-            .status
-            .code()
-            .or_else(|| result.status.signal().map(|n| -n));
-        #[cfg(not(unix))]
-        let returncode = result.status.code();
-        self.send(Progress::CommandFailed {
-            command: std::iter::once(command.get_program())
-                .chain(command.get_args())
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect(),
-            returncode: returncode.unwrap_or(1),
-            stdout: normalize_output(String::from_utf8_lossy(&result.stdout).into_owned()),
-            stderr: normalize_output(String::from_utf8_lossy(&result.stderr).into_owned()),
-        })?;
-        Err(format!("Installed Rust consumer command failed ({})", result.status).into())
-    }
+    eprint!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Err(format!("Installed Rust consumer command failed ({})", result.status).into())
 }
 
 fn normalize_output(output: String) -> String {
     output.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Deliver, resolve, admit and execute an installed consumer in one session.
-pub fn run_installed_consumer<R: BufRead, W: Write>(mut input: R, output: W) -> Result<()> {
-    let mut message = String::new();
-    input.read_line(&mut message)?;
-    let request: Request = serde_json::from_str(&message)
-        .map_err(|_| "Invalid installed Rust consumer run request")?;
-    let mut stream = ProgressStream { input, output };
-    run(request, &env::current_dir()?, &mut stream)?;
-    stream.send(Progress::Complete)
+pub(super) fn run_prepared(request: Request, work: &Path, mut output: impl Write) -> Result<()> {
+    if request
+        .modes
+        .iter()
+        .any(|mode| !ascii_name(&mode.name, b"-"))
+    {
+        return Err("Invalid installed Rust consumer mode name".into());
+    }
+    let mut evidence = Evidence::new(
+        request.evidence.as_deref(),
+        &request.delivery,
+        &request.modes,
+    )?;
+    let result = run(&request, work, &mut evidence);
+    evidence.finish(&result)?;
+    result?;
+    write!(output, "{}", evidence.output())?;
+    writeln!(
+        output,
+        "Exact SDK Git revision/tree: {} / {}",
+        request.delivery.revision,
+        request.delivery.tree.as_deref().unwrap_or("")
+    )?;
+    Ok(())
 }
 
-fn run(
-    request: Request,
-    work: &Path,
-    stream: &mut ProgressStream<impl BufRead, impl Write>,
-) -> Result<()> {
+fn run(request: &Request, work: &Path, evidence: &mut Evidence) -> Result<()> {
     let Request {
         delivery,
         cargo,
-        mut environment,
+        environment,
         platform,
         target,
         modes,
+        ..
     } = request;
-    if modes.iter().any(|mode| !ascii_name(&mode.name, b"-")) {
-        return Err("Invalid installed Rust consumer mode name".into());
-    }
-
+    let mut environment = environment.clone();
     let cargo_home = work.join("cargo-home");
     let target_directory = work.join("target");
     fs::create_dir(&cargo_home)?;
@@ -159,7 +105,12 @@ fn run(
     let dependencies = fixture_dependencies(&delivery.pins, &delivery.optional)?;
     delivery.prepare(work)?;
     fs::write(manifest_path, format!("{manifest}\n\n{dependencies}"))?;
-    stream.checkpoint(Progress::Prepared)?;
+    if let Some((package, directory)) = &delivery.inherited_notice {
+        eprintln!(
+            "Inherited Git notice {directory} matches {package} at {}.",
+            delivery.dependencies[package].rev
+        );
+    }
 
     let command = |program: &Path| {
         let mut command = Command::new(program);
@@ -172,19 +123,19 @@ fn run(
         .flat_map(|target| ["--target", target])
         .collect();
     let metadata_command = || {
-        let mut command = command(&cargo);
+        let mut command = command(cargo);
         command.args(["metadata", "--format-version", "1"]);
-        if let Some(platform) = &platform {
+        if let Some(platform) = platform {
             command.args(["--filter-platform", platform]);
         }
         command
     };
     let default_metadata = if modes.is_empty() {
-        Some(stream.command(metadata_command())?)
+        Some(command_output(metadata_command())?)
     } else {
-        let mut fetch = command(&cargo);
+        let mut fetch = command(cargo);
         fetch.arg("fetch").args(&target_flags);
-        stream.command(fetch)?;
+        command_output(fetch)?;
         None
     };
     let lock = fs::read_to_string(client.join("Cargo.lock"))?;
@@ -193,7 +144,6 @@ fn run(
     let roots = [client.clone(), cargo_home];
     let owned = work.join("files");
     fs::create_dir(&owned)?;
-    let mut first = true;
     let default_mode = modes.is_empty().then_some(None);
     for selection in modes.iter().map(Some).chain(default_mode) {
         let mode = selection.map(|selection| selection.name.as_str());
@@ -209,7 +159,7 @@ fn run(
         } else {
             let mut command = metadata_command();
             command.args(["--locked", "--offline"]).args(&flags);
-            stream.command(command)?
+            command_output(command)?
         };
         let admission = verify_metadata(
             &metadata,
@@ -218,14 +168,7 @@ fn run(
             selection.map(|mode| &mode.graph),
             target.is_some(),
         )?;
-        stream.checkpoint(Progress::Resolved {
-            mode,
-            lock: first.then_some(&lock),
-            metadata: &metadata,
-            package_count: admission.package_count,
-            normal_dependencies: admission.normal_dependencies.as_deref(),
-        })?;
-        first = false;
+        evidence.resolution(request, mode, &lock, &metadata, &admission)?;
         if let Some(error) = admission.graph_error {
             return Err(error.into());
         }
@@ -237,13 +180,13 @@ fn run(
         } else {
             owned.clone()
         };
-        let mut cargo = command(&cargo);
+        let mut cargo = command(cargo);
         cargo
             .arg(if target.is_some() { "build" } else { "run" })
             .args(["--locked", "--offline"])
             .args(&target_flags)
             .args(&flags);
-        let output = if let Some(target) = &target {
+        let output = if let Some(target) = target {
             let binary = admission
                 .binary
                 .ok_or("Select the external Rust fixture binary with default-run")?;
@@ -252,19 +195,34 @@ fn run(
                 &binary.name,
                 "--message-format=json-render-diagnostics",
             ]);
-            let messages = stream.command(cargo)?;
+            let messages = command_output(cargo)?;
             let executable = select_executable(&target_directory, target, &binary, &messages)?;
             let mut fixture = command(&executable);
             fixture.arg(&runtime_dir);
-            stream.command(fixture)?
+            command_output(fixture)?
         } else {
             cargo.arg("--").arg(&runtime_dir);
-            stream.command(cargo)?
+            command_output(cargo)?
         };
-        stream.checkpoint(Progress::Runtime {
-            mode,
-            output: &output,
-        })?;
+        evidence.runtime(mode, &output)?;
     }
+    verify_producer(&delivery.producer_root, Some(&delivery.revision))?;
     Ok(())
+}
+
+pub(super) fn verify_producer(root: &Path, revision: Option<&str>) -> Result<String> {
+    let head = crate::git_checkout::strict_checkout_revision(root, Path::new("git"))
+        .map_err(|_| "The producer source must be a clean committed SDK tree")?;
+    if !crate::git_checkout::is_commit_id(&head) {
+        return Err("The producer source must be a clean committed SDK tree".into());
+    }
+    if let Some(revision) = revision {
+        if !crate::git_checkout::is_commit_id(revision) {
+            return Err("Provide a full 40-character SDK commit ID".into());
+        }
+        if head != revision {
+            return Err("The producer source HEAD must equal the requested SDK revision".into());
+        }
+    }
+    Ok(head)
 }

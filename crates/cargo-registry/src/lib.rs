@@ -13,6 +13,7 @@ use std::{
 };
 use tar::Archive;
 
+mod cleanup;
 mod git_build;
 mod git_checkout;
 mod git_consumer;
@@ -27,6 +28,8 @@ mod support_inputs;
 mod windows_acceptance;
 mod workspace;
 
+#[doc(hidden)]
+pub use cleanup::clean_builds;
 pub use git_build::{
     GitBuildRequest, GitNoticeRequest, VerifiedGitBuild, verify_git_build_sources,
     verify_git_package_notices,
@@ -36,7 +39,7 @@ pub use git_consumer::verify_inherited_notice;
 #[doc(hidden)]
 pub use graph::{select_graphs, select_locked_graph_from_metadata};
 #[doc(hidden)]
-pub use installed_consumer::run_installed_consumer;
+pub use installed_consumer::{ConsumerOptions, check_declared_consumer, installed_consumer_cli};
 #[doc(hidden)]
 pub use native_outputs::native_output_inventory;
 #[doc(hidden)]
@@ -47,13 +50,13 @@ pub use retained::{
 };
 #[doc(hidden)]
 pub use snapshot::{
-    capture_snapshot, prepare_native, prepare_native_from_workspace, verify_selected_notices,
-    verify_selected_notices_from_workspace,
+    capture_snapshot, prepare_native, prepare_native_from_workspace, verify_registry_notices,
+    verify_selected_notices, verify_selected_notices_from_workspace,
 };
 #[doc(hidden)]
 pub use support_inputs::support_inputs;
 #[doc(hidden)]
-pub use windows_acceptance::run_windows_rust_admission;
+pub use windows_acceptance::check_windows_rust;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

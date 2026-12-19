@@ -188,6 +188,7 @@ fn verify_signed_framework(fixture: &Fixture, library: &Path) {
                 abi_macro: OsStr::new("FIXTURE_ABI_VERSION"),
             },
             expected_abi,
+            &std::env::vars_os().collect(),
         )
     };
     assert_eq!(inspect(&framework.join("CInspector"), Some(2)), Ok(2));

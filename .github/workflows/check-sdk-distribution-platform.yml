@@ -18,13 +18,6 @@ on:
       platform:
         type: string
         required: true
-      xcframeworks:
-        type: boolean
-        default: false
-      windows-cbindgen:
-        type: string
-      windows-rust:
-        type: string
 
 permissions:
   contents: read
@@ -50,10 +43,9 @@ jobs:
         with:
           path: dispatcher
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.2"
-          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      - name: Select dispatcher Rust toolchain
+        working-directory: dispatcher
+        run: rustup show
       - name: Check out the candidate SDK
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,46 +60,6 @@ jobs:
           ref: ${{ inputs.tooling-revision }}
           path: sdk-tooling
           persist-credentials: false
-      - name: Restore pinned Windows cbindgen
-        id: windows-cbindgen
-        if: >-
-          inputs.platform == 'windows' && inputs.windows-cbindgen != '' && inputs.windows-rust != '' &&
-          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-          github.event.repository.default_branch == 'main' && runner.arch == 'X64' &&
-          hashFiles('sdk/rust-toolchain.toml') != '' &&
-          hashFiles('sdk-tooling/sdk_tooling/hosted_windows.py') == hashFiles('dispatcher/sdk_tooling/hosted_windows.py')
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/sdk-cbindgen/${{ inputs.windows-cbindgen }}/bin/cbindgen.exe
-          key: cbindgen-v1-x86_64-pc-windows-msvc-${{ inputs.windows-cbindgen }}-${{ inputs.windows-rust }}-${{ hashFiles('dispatcher/sdk_tooling/hosted_windows.py') }}
-      - name: Prepare pinned Windows cbindgen
-        id: prepare-cbindgen
-        if: steps.windows-cbindgen.outcome == 'success'
-        working-directory: ${{ runner.temp }}
-        env:
-          CBINDGEN_VERSION: ${{ inputs.windows-cbindgen }}
-          CBINDGEN_CACHE_HIT: ${{ steps.windows-cbindgen.outputs.cache-hit }}
-          RUST_VERSION: ${{ inputs.windows-rust }}
-        run: |
-          python -I -B -S - <<'PY'
-          import os
-          import sys
-          from pathlib import Path
-
-          sys.path.insert(0, str(Path(os.environ["GITHUB_WORKSPACE"]) / "dispatcher"))
-          from sdk_tooling.hosted_windows import prepare_cbindgen_cache
-
-          prepare_cbindgen_cache(
-              Path.cwd(), os.environ["CBINDGEN_VERSION"], os.environ["RUST_VERSION"],
-              warm=os.environ["CBINDGEN_CACHE_HIT"] == "true",
-          )
-          PY
-      - name: Save pinned Windows cbindgen
-        if: steps.prepare-cbindgen.outcome == 'success' && steps.windows-cbindgen.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/sdk-cbindgen/${{ inputs.windows-cbindgen }}/bin/cbindgen.exe
-          key: ${{ steps.windows-cbindgen.outputs.cache-primary-key }}
       - name: Install mise
         if: inputs.platform != 'windows' && hashFiles('sdk/mise.toml') != ''
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
@@ -118,30 +70,8 @@ jobs:
           cache: false
           add_shims_to_path: false
       - name: Run SDK distribution checks
-        env:
-          SDK_XCFRAMEWORK_OUTPUT: ${{ inputs.xcframeworks && format('{0}/sdk-xcframeworks', runner.temp) || '' }}
-          SDK_TOOLING_HOSTED_CBINDGEN_CACHE: ${{ steps.prepare-cbindgen.outcome == 'success' && 'true' || '' }}
-        run: |
-          python_cli=python
-          if [[ "$SDK_PLATFORM" == macos ]]; then
-            python_cli=python3
-            "$python_cli" -I -B -c 'import platform, sys; assert sys.version_info >= (3, 13) and platform.machine() == "arm64", "Distribution requires native ARM64 Python 3.13 or newer"'
-          fi
-          options=()
-          if [[ -n "$SDK_XCFRAMEWORK_OUTPUT" ]]; then
-            options+=(--xcframework-output "$SDK_XCFRAMEWORK_OUTPUT")
-          fi
-          "$python_cli" -I -B ../dispatcher/ci/check_distribution.py "$SDK_PLATFORM" "$SDK_NAME" "$SDK_REVISION" \
-            --tooling ../sdk-tooling "${options[@]}"
-      - name: Upload verified XCFramework archives
-        if: inputs.xcframeworks
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ inputs.sdk }}-xcframeworks-${{ inputs.revision }}
-          path: ${{ runner.temp }}/sdk-xcframeworks
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        working-directory: dispatcher
+        run: cargo run --quiet --locked --target host-tuple -p sdk-tooling -- hosted --root ../sdk "$SDK_PLATFORM" "$SDK_NAME" "$SDK_REVISION" --tooling ../sdk-tooling
 
       - name: Upload Windows native builds and acceptance evidence
         if: inputs.platform == 'windows'

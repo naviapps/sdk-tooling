@@ -197,3 +197,41 @@ pub(super) fn isolated_command(git: &Path, root: &Path) -> Command {
     ]);
     command
 }
+
+pub(super) fn strict_checkout_revision(root: &Path, git: &Path) -> Result<String> {
+    let mut command = isolated_command(git, root);
+    command.args([
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--no-ahead-behind",
+        "--untracked-files=all",
+        "-z",
+        "--",
+    ]);
+    let raw =
+        crate::inspection::capture_limited(command, "Windows source checkout", 2 * 1024 * 1024)?;
+    let mut revision = None;
+    for record in raw
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        if let Some(value) = record.strip_prefix(b"# branch.oid ") {
+            revision = Some(std::str::from_utf8(value)?.to_owned());
+        } else if !record.starts_with(b"# ") {
+            return Err("Windows x64 acceptance requires a clean committed checkout".into());
+        }
+    }
+    revision.ok_or_else(|| "Windows x64 acceptance requires a clean committed checkout".into())
+}
+
+pub(super) fn verify_strict_checkout(root: &Path, commit: &str, git: &Path) -> Result<()> {
+    let mut command = isolated_command(git, root);
+    command.args(["rev-parse", "--show-toplevel"]);
+    let location = capture(command, "Windows source root", None)?;
+    let location = Path::new(std::str::from_utf8(&location)?.trim_end_matches(['\r', '\n']));
+    if location.canonicalize()? != root || strict_checkout_revision(root, git)? != commit {
+        return Err("The SDK checkout differs from its accepted revision".into());
+    }
+    Ok(())
+}

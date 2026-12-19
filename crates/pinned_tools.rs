@@ -2,7 +2,10 @@
 
 use crate::Error;
 use std::{
-    env, fs,
+    collections::BTreeMap,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -23,6 +26,7 @@ pub(crate) fn resolve(
     pins: &Table,
     name: &str,
     setting: &str,
+    environment: &BTreeMap<OsString, OsString>,
 ) -> Result<PathBuf, Error> {
     let pin = pins.get(setting).ok_or_else(|| {
         format!(
@@ -34,9 +38,15 @@ pub(crate) fn resolve(
         .as_str()
         .or_else(|| pin.get("version").and_then(Value::as_str))
         .ok_or_else(|| format!("{setting} must declare a tool version"))?;
-    let command = from_path(root, name)
+    let command = from_path(root, name, environment)
         .ok_or_else(|| format!("Missing {name}; run mise install in {}", root.display()))?;
-    let actual = output(Command::new(&command).arg("--version").current_dir(root))?;
+    let actual = output(
+        Command::new(&command)
+            .arg("--version")
+            .current_dir(root)
+            .env_clear()
+            .envs(environment),
+    )?;
     if !matches_version(&actual, version) {
         return Err(format!("{name} differs from mise.toml: {actual}").into());
     }
@@ -59,25 +69,43 @@ pub(crate) fn output(command: &mut Command) -> Result<String, Error> {
         .to_owned())
 }
 
-fn from_path(root: &Path, name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path).find_map(|directory| {
+pub(crate) fn environment_value<'a>(
+    environment: &'a BTreeMap<OsString, OsString>,
+    name: &str,
+) -> Option<&'a OsStr> {
+    #[cfg(windows)]
+    return environment
+        .iter()
+        .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_os_str());
+    #[cfg(not(windows))]
+    environment.get(OsStr::new(name)).map(OsString::as_os_str)
+}
+
+fn from_path(
+    root: &Path,
+    name: &str,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Option<PathBuf> {
+    let path = environment_value(environment, "PATH")?;
+    env::split_paths(path).find_map(|directory| {
         let candidate = root.join(directory).join(name);
-        find_executable(candidate)
+        find_executable(candidate, environment)
     })
 }
 
 #[cfg(not(windows))]
-fn find_executable(candidate: PathBuf) -> Option<PathBuf> {
+fn find_executable(candidate: PathBuf, _: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
     is_executable(&candidate).then_some(candidate)
 }
 
 #[cfg(windows)]
-fn find_executable(candidate: PathBuf) -> Option<PathBuf> {
-    use std::ffi::OsString;
-
-    let extensions =
-        env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+fn find_executable(
+    candidate: PathBuf,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Option<PathBuf> {
+    let extensions = environment_value(environment, "PATHEXT")
+        .unwrap_or_else(|| OsStr::new(".COM;.EXE;.BAT;.CMD"));
     if candidate.extension().is_some() && is_executable(&candidate) {
         return Some(candidate);
     }

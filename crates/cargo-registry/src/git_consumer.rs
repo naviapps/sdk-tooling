@@ -21,26 +21,26 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Delivery {
-    producer_root: PathBuf,
-    source: PathBuf,
-    url: String,
-    revision: String,
-    tree: Option<String>,
-    dependencies: BTreeMap<String, Pin>,
-    dependency_sources: Option<BTreeMap<String, PathBuf>>,
-    require_dependency_head: bool,
-    locked: Option<LockedDonors>,
-    inherited_notice: Option<(String, String)>,
-    work_uri: String,
+    pub(super) producer_root: PathBuf,
+    pub(super) source: PathBuf,
+    pub(super) url: String,
+    pub(super) revision: String,
+    pub(super) tree: Option<String>,
+    pub(super) dependencies: BTreeMap<String, Pin>,
+    pub(super) dependency_sources: Option<BTreeMap<String, PathBuf>>,
+    pub(super) require_dependency_head: bool,
+    pub(super) locked: Option<LockedDonors>,
+    pub(super) inherited_notice: Option<(String, String)>,
+    pub(super) work_uri: String,
     pub(super) pins: crate::installed_consumer::Pins,
     pub(super) optional: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LockedDonors {
-    cargo_metadata: CargoMetadata,
-    target: String,
+pub(super) struct LockedDonors {
+    pub(super) cargo_metadata: CargoMetadata,
+    pub(super) target: String,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +62,47 @@ struct Package {
     version: String,
     source: Option<String>,
     manifest_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceManifest {
+    workspace: Workspace,
+}
+
+#[derive(Deserialize)]
+struct Workspace {
+    dependencies: BTreeMap<String, toml::Value>,
+}
+
+pub(super) fn git_pins(root: &Path, packages: &[String]) -> Result<BTreeMap<String, Pin>> {
+    if packages.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let declarations: WorkspaceManifest = toml::from_slice(
+        &crate::workspace::read_input(root, Path::new("Cargo.toml"))?
+            .ok_or("Expected an ordinary Cargo.toml")?
+            .bytes,
+    )
+    .map_err(|_| "Select Git packages declared in Cargo workspace.dependencies")?;
+    packages
+        .iter()
+        .map(|name| {
+            let declared = declarations
+                .workspace
+                .dependencies
+                .get(name)
+                .ok_or("Select Git packages declared in Cargo workspace.dependencies")?;
+            let pin: Pin = declared
+                .clone()
+                .try_into()
+                .map_err(|_| "Workspace Git dependencies must declare their URL and revision")?;
+            if !git_checkout::is_commit_id(&pin.rev) {
+                return Err("Cargo Git dependencies require full immutable revisions".into());
+            }
+            require_canonical_git_url(&pin.git)?;
+            Ok((name.clone(), pin))
+        })
+        .collect()
 }
 
 impl Delivery {

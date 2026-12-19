@@ -33,7 +33,8 @@ fn rejects_dependency_parsing_for_a_windows_source_file() {
     fs::write(&config, "[parse]\nparse_deps = true\n").unwrap();
     fs::write(&source, "").unwrap();
 
-    let mut renderer = Renderer::new(&root, Path::new("unused"));
+    let environment = BTreeMap::new();
+    let mut renderer = Renderer::new(&root, Path::new("unused"), &environment);
     let error = renderer.header(&config, &source, "fixture").unwrap_err();
     assert!(
         error

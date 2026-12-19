@@ -34,19 +34,19 @@ type NoticeCatalog = &'static [(&'static str, &'static [u8])];
 const BUNDLED_1_100_0: NoticeCatalog = &[
     (
         PROVENANCE,
-        include_bytes!("../../../sdk_tooling/rust-notices/1.100.0/provenance.json"),
+        include_bytes!("../../../resources/rust-notices/1.100.0/provenance.json"),
     ),
     (
         "LICENSE-APACHE",
-        include_bytes!("../../../sdk_tooling/rust-notices/1.100.0/LICENSE-APACHE"),
+        include_bytes!("../../../resources/rust-notices/1.100.0/LICENSE-APACHE"),
     ),
     (
         "LICENSE-MIT",
-        include_bytes!("../../../sdk_tooling/rust-notices/1.100.0/LICENSE-MIT"),
+        include_bytes!("../../../resources/rust-notices/1.100.0/LICENSE-MIT"),
     ),
     (
         "COPYRIGHT",
-        include_bytes!("../../../sdk_tooling/rust-notices/1.100.0/COPYRIGHT"),
+        include_bytes!("../../../resources/rust-notices/1.100.0/COPYRIGHT"),
     ),
 ];
 

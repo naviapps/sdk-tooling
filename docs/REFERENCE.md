@@ -4,599 +4,143 @@
 
 ## Quality checks
 
-### Run static checks
+Run `sdk-tooling quality check` in the SDK root with the repository's pinned
+mise tools. Use `quality format` to format owned sources and
+`--language data` to select Markdown, JSON, TOML, YAML and workflow checks.
+Rust formatting belongs to rustfmt, dependency checks to Cargo Machete, and
+runtime verification to the SDK's own Clippy and workspace tests.
 
-The shared driver selects Git
-source and new files, excludes ignored output, vendored code, binary artifacts
-and original notices, and rejects linked inputs. It never launches the product,
-repairs an artifact or installs tools implicitly.
-Directory exclusions preserve case and apply only to directories, so source
-targets such as `Sources/Target` and extensionless tool files remain eligible.
-
-```sh
-mise run lint
-mise run format
-```
-
-To run the Markdown, structured data and workflow gate from this checkout:
-
-```sh
-mise exec -- cargo run --locked -p sdk-quality -- check --language data
-```
-
-Source CI uses the same Rust driver. Existing distribution plans can call
-`sdk-tooling quality`. That command builds the same driver from the pinned
-producer sources with Cargo and reuses the build under `target/sdk-tooling`.
+The Rust quality driver selects tracked and unignored source files, rejects
+linked inputs and skips generated output, vendored files and original notices.
+It supports shell checks with ShellCheck, workflow checks with Jactionlint,
+structured data with dprint and optional Python and Swift source checks when
+those languages and their tools are declared by the caller. The embedded
+[dprint defaults](../.dprint.json) and [SwiftLint defaults](../.swiftlint.yml)
+can be overridden by a checkout's own configuration.
 
 ### Source selection
 
-Direct CI workspaces without Git metadata can supply `VM_RUNNER_SOURCE_FILES` and
-`VM_RUNNER_SOURCE_FILES_SHA256` together. Set the path to an ordinary manifest
-file at the workspace root. The SHA-256 binds the exact UTF-8 JSON bytes, bounded
-to 16 MiB, with shape `{"version":1,"files":["sorted/relative/name.py"]}`.
-Parent directory aliases resolving to that same workspace are accepted, including
-macOS `/tmp` and `/private/tmp`; the manifest itself must not be a symlink.
-The nonempty, sorted, unique POSIX list (at most 100,000 names) records CI's
-captured tracked and unignored working files, including dirty edits. It applies the same directory and
-linked-input policy as Git selection. Missing selected inputs, invalid metadata
-or a mismatched hash fail without falling back to Git. The metadata file itself
-is transport data and cannot be selected as source. Both variables absent retain
-normal Git discovery, including skipped deleted files. Existing pinned consumers
-must adopt a tooling revision with this support before using direct CI selection.
-
-SDK fixtures can use `sdk_tooling.vm_environment` to read `VM_RUNNER_*` settings.
-Use `artifacts_dir` and `source_manifest` for absolute paths, `source_files` for
-the source inventory and digest, and `source_identity` for the captured commit
-and workspace fingerprint. `set_value` replaces or removes a selected
-`VM_RUNNER_*` value in a child environment.
-
-The digest binds selection metadata, not source contents. Checks and formatting
-read the current selected file bytes, so formatting and subsequent edits remain
-possible. Files added after capture require a fresh direct-workspace invocation;
-the selection is never expanded by a recursive scan. Source immutability and
-producer acceptance remain the caller's separate checks.
-
-### Language and tool policy
-
-#### Python and Swift
-
-Python uses Ruff's default error checks, import hygiene and mutable-default detection;
-assigning a local lambda remains a style choice. Swift uses swift-format's official
-defaults for layout and identifier style, plus SourceKit-independent bug checks
-selected from SwiftLint's built-in rules, including unused parameters. SwiftLint
-does not add metrics, TODO policy or encoding preferences.
-
-The quality gate uses the [shared SwiftLint rules](../.swiftlint.yml) included in
-its pinned SDK Tooling revision. A checkout can supply its own `.swiftlint.yml`
-when it needs different rules. To run SwiftLint directly with the shared rules,
-pass `--config` with the path to the rules in the matching SDK Tooling checkout.
-
-Whole-program unused Swift declarations require separate clean-build analysis and
-are not an incremental gate. The configured SwiftLint analyzer rules can inspect a
-complete verbose compiler log:
-
-```sh
-swiftlint analyze --config /path/to/sdk-tooling/.swiftlint.yml --compiler-log-path BUILD_LOG --reporter json
-```
-
-Use the same source, build configuration and Xcode as the log. Keep its referenced
-response files and build products available until analysis finishes; the log alone
-is not a self-contained input. A partial log only covers the compilation commands
-it contains. Public SDK declarations are retained. Review dynamic/Objective-C/Codable
-findings before deleting code; analyzer output is a review report, not evidence that
-all configurations or external callers are covered.
-
-#### Shell and workflows
-
-For repositories with shell scripts, configure the shfmt Wasm plugin in dprint.
-Bash syntax checks and ShellCheck validate the same scripts.
-
-Jactionlint checks selected workflows and composite actions with its correctness
-profile. It runs ShellCheck for inline shell and Ruff's `F` rules for inline
-Python when the repository pins them for the current platform. The quality gate
-passes the verified executable paths and the selected `.github/jactionlint.yaml`
-(or `.yml`) for runner labels, including in Gitless snapshots. Undeclared or
-out-of-scope integrations are disabled. A missing or mismatched tool fails the
-check.
-
-#### Markdown and structured data
-
-Dprint formats owned Markdown, JSON, JSONC, TOML and YAML with version-pinned
-Wasm plugins from the npm registry. The quality gate uses the [shared dprint
-rules](../.dprint.json) included in its pinned SDK Tooling revision. An SDK can
-override them with `dprint.json` or `dprint.jsonc` at the root or in `.config/`,
-or their hidden forms at the root. Tools that run dprint directly can point to
-the matching SDK Tooling checkout's config.
-
-#### Rust checks
-
-Rust formatting stays with rustfmt. Cargo Machete checks owned Cargo projects
-for unused dependencies without fetching packages or rewriting lockfiles.
-On Windows ARM64 it uses the upstream x64 binary under emulation.
-Clippy and workspace tests run in the SDK's acceptance gates.
+A direct VM workspace without Git metadata can supply `VM_RUNNER_SOURCE_FILES`
+and `VM_RUNNER_SOURCE_FILES_SHA256`. The ordinary file at the workspace root
+contains UTF-8 JSON up to 16 MiB with shape
+`{"version":1,"files":["sorted/relative/name.rs"]}`. The nonempty sorted,
+unique POSIX list contains at most 100,000 captured tracked and unignored files.
+Root aliases resolving to the same workspace are accepted. Missing files,
+invalid metadata and hash mismatches fail explicitly. The digest authenticates
+selection metadata. Each check reads the current selected file bytes, and new
+files require a fresh capture. With both environment variables absent, the
+normal Git selection applies.
 
 ## Shared source workflow
 
-Reference `.github/workflows/check-sdk.yml` by its full SDK Tooling commit SHA.
-For native SDKs, update that reference and the producer CLI pin in
-`sdk-tooling.toml` independently. The SDK owns triggers, tasks and
-acceptance fixtures. The called workflow selects the checks and configures
-GitHub-hosted runners.
-With `prepare-native: true`, the SDK's `check-bindings` runs lint with the
-producer's Markdown policy and the documentation job checks links.
-The default documentation job also checks formatting, using the policy at its
-own workflow commit when the checkout has no override.
-Rebuild retained native artifacts when their recorded Tooling inputs change.
-
-This workflow runs `mise run check-source` on macOS 27, or macOS 26 when selected
-by `source-macos`. Rust SDKs can run that task with Cargo alone.
-With `prepare-native: true`, provide a `check-bindings` task that depends on
-`prepare-native`. With `swift: true`, provide `test` for the package's strict
-Swift tests and `test-consumer` for its standalone Swift client. Both supported
-macOS runners run these tests. On each runner, the workflow runs
-`prepare-native` once and invokes the tasks that use the framework with
-`--skip-deps` after successful preparation. The workflow reports independent
-source, binding, and Swift failures.
-
-Set `windows` to `rust` to run x64 workspace tests. Use `platform` to select
-`all`, `macos`, or `windows`.
+Pin [check-sdk.yml](../.github/workflows/check-sdk.yml) by a full SDK Tooling
+commit. The SDK owns its triggers and `mise run check-source`. The reusable
+workflow runs source checks on macOS 27 by default and x64 workspace tests on
+Windows. Set `platform` to `all`, `macos` or `windows`; set `macos-versions`
+to a JSON array containing `"26"` and/or `"27"` to request the supported
+macOS runners. Pushes and pull requests also run documentation checks.
 
 ## Distribution CLI
 
-The examples below call `sdk-tooling` directly. See how to
-[install a reviewed revision or run it with `uvx`](../README.md#use-a-pinned-revision).
-The CLI reads `sdk-tooling.toml` from the SDK checkout. Declare the sections
-the SDK needs under `[native]`, `[checks]` and `[distribution]`. Move separate
-declarations and alternate distribution plans into those sections before
-upgrading the producer pin.
-
-```toml
-[distribution.macos]
-commands = [
-  ["cargo", "fetch", "--locked"],
-  [
-    "cargo",
-    "fetch",
-    "--locked",
-    "--manifest-path",
-    "{tooling-rust}/crates/cargo-registry/Cargo.toml",
-  ],
-  ["sdk-tooling", "rust-c-consumers", "--language", "rust"],
-]
-
-[distribution.windows]
-commands = [["sdk-tooling", "python", "distribution/check_windows.py", "{temp}"]]
-```
-
-Keep only the platforms and operations the SDK supports. The host tables are
-`macos`, `windows`, and `linux`. Each command is an argument array executed
-from the SDK root. `sdk-tooling` uses the selected CLI. `python` runs a checkout-owned
-script or `-m` module with that CLI's interpreter and SDK Tooling available for import.
-`{temp}` expands to a fresh directory shared by the commands in one check.
-`{tooling}` expands to the selected CLI's package root.
-`{tooling-rust}` expands to the pinned Cargo workspace in a source checkout or
-installed CLI.
-Accepted arguments retain leading and trailing spaces.
-
-```sh
-sdk-tooling distribution plan --root /path/to/sdk
-sdk-tooling distribution check --root /path/to/sdk
-```
-
-`plan` prints the distribution configuration as JSON. `check` executes the
-current host's commands.
-Review the checkout before executing commands from it and provision its native
-toolchains on the host. These commands can run from a local checkout with any
-remote or without a Git remote.
-
-For native frameworks, use `sdk-tooling xcframework` to build,
-`sdk-tooling xcframework --ensure` to reuse verified local frameworks or build
-them when needed, and `sdk-tooling xcframework-archive --output PATH` to archive
-the results.
-
-To collect the receipt digests from `xcframework --ensure`, set
-`SDK_TOOLING_XCFRAMEWORK_RECEIPTS` to an absolute, unused path in a private
-temporary directory. On success the command creates a JSON report with owner-only
-permissions, `schema` set to `1`, and a `receipts` object mapping each selected
-receipt's filename to the lowercase SHA-256 of the bytes it verified.
-
-For example, after checkout and toolchain setup, a GitHub Actions job can invoke
-the same host check. Set `SDK_TOOLING_REVISION` to a reviewed full commit SHA:
-
-```yaml
-- name: Verify distribution
-  run: |
-    uvx --from "git+https://github.com/naviapps/sdk-tooling.git@$SDK_TOOLING_REVISION" \
-      sdk-tooling distribution check
-```
-
-## Hosted distribution
-
-Start from the [workflow command](../README.md#sdk-distribution). The dispatcher
-selects SDKs in the workflow repository's account. An SDK in another account can
-use the local CLI in its own workflow or pin a Tooling fork in that account.
-Declare the producer revision in the SDK's `sdk-tooling.toml`:
+Declare the exact Tooling commit, distribution commands and consumer checks
+in `sdk-tooling.toml` at the SDK root. Example:
 
 ```toml
 [tooling]
-revision = "<full lowercase SDK Tooling commit SHA>"
+revision = "FULL_40_CHARACTER_COMMIT_SHA"
+
+[distribution.macos]
+commands = [
+  ["cargo", "fetch", "--locked"],
+  ["cargo", "test", "--workspace", "--locked", "--offline"],
+  ["sdk-tooling", "rust-c-consumers"],
+]
 ```
 
-The dispatcher checks out the requested SDK commit from `main`, selects the
-producer revision from the workflow repository, and runs the SDK's
-[distribution commands](#distribution-cli).
+`distribution plan` prints the validated plan. `distribution check` runs the
+current host's commands in order, stops on failure and removes its temporary
+workspace. Each command is a literal argv array. `{temp}` expands to that
+workspace, and `sdk-tooling` runs the same native executable. The remaining
+commands are resolved on the caller's PATH. Use `--platform` to require a
+particular host and `--root` to select the SDK checkout.
 
-After host setup, the dispatcher compares the pinned CLI's plan with the plan
-it approved, then runs `distribution check --platform` for that host.
-macOS and Linux use the SDK's mise environment when configured.
+Install the CLI with `cargo install --locked --git` and its exact revision, or
+use the SDK's pinned mise task. It is self-contained and can run without the
+Tooling source checkout. Fetch the SDK's locked dependencies before checks
+that use `--offline`.
 
-The SDK receives its own commit in `GITHUB_SHA`. The dispatcher clears inherited
-checkout credentials and VM Runner source settings. The Windows fixture launcher
-sets `VM_RUNNER_ARTIFACTS_DIR` for the SDK to record its results. Reproduce an
-earlier run with the dispatcher revision and producer pin recorded by that run.
+## Hosted distribution
 
-Manual distribution checks on `main` can reuse the Windows x64 cbindgen
-executable for matching Rust and cbindgen pins. The dispatcher validates its
-architecture and version before saving it, then runs the SDK's build and tests
-in the fresh checkout. Older tooling revisions install the generator for that
-run.
+The [distribution workflow](../.github/workflows/check-sdk-distribution.yml)
+accepts the repository name and its full commit SHA on `main`. It admits the
+exact clean checkout, reads the producer pin, and runs only the platforms
+listed in the distribution plan. A worker builds the locked native CLI from
+that producer revision and verifies that it reads the same plan before running
+it. The dispatcher removes credentials and unrelated Git and VM settings from
+child environments.
 
-A `[distribution.linux]` plan runs on a GitHub-hosted Ubuntu runner independently
-of the macOS and Windows jobs.
+```sh
+gh workflow run check-sdk-distribution.yml --repo naviapps/sdk-tooling \
+  --field sdk=configuration-storage --field "revision=$(git rev-parse HEAD)"
+```
 
-### Native artifacts
-
-For macOS SDKs with `[native]`, the workflow checks the committed inputs,
-prepares the XCFrameworks, and uploads
-[framework ZIPs and receipts](#archive-regenerated-xcframeworks).
-
-Commit the SDK sources and keep generated frameworks outside Git. The macOS
-plan prepares its frameworks, for example with
-`["sdk-tooling", "xcframework", "--ensure"]`.
-Declare any required setup commands in the plan, including
-`["rustup", "target", "add", "aarch64-apple-darwin", "x86_64-apple-darwin"]`
-and `["cargo", "fetch", "--locked"]` as needed. A Windows plan
-can start with `["rustup", "install", "--no-self-update"]` to prepare the
-checkout's pinned toolchain. Archiving verifies the generated outputs and receipts.
-Set `prepare-native: true` in the SDK source workflow. Provide
-`mise run prepare-native` to generate the local framework and declare it as a
-dependency of checks that use the framework.
-
-For historical Swift packages, the hosted workflow runs
-`mise run --skip-deps test` from the SDK checkout and calls
-`swift-consumer --distribution` through that revision's pinned producer.
-These checks use the frameworks from the macOS plan before archiving.
-
-The Windows plan can retain SDK-owned evidence in `VM_RUNNER_ARTIFACTS_DIR`.
-Download the Windows evidence from the successful run with
-`gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-windows-native-*'`.
-Workflow artifacts are retained for seven days.
+Windows jobs upload `RUNNER_TEMP/sdk-acceptance` when present. Desktop checks
+need an explicitly authorized interactive worker unless the selected fixture
+permits hosted execution. For a local distribution check, run the SDK's pinned
+native CLI on the selected host.
 
 ## Native artifacts and provenance
 
-### macOS builder specifications
+Applications own their native product, ABI, build selection, receipts and
+publication. A caller can pin the Rust crates directly. The
+[native source catalog](../resources/native-sources.json) identifies the small
+set of exact source and provenance inputs used by application receipts. Bundle
+sources from a reviewed immutable Git revision when the product needs replayable
+artifact verification. Use Cargo dependencies for normal linked Rust code.
 
-Declare each product in `sdk-tooling.toml`:
+### macOS assembly and inspection
 
-```toml
-[[native.artifacts]]
-id = "sdk"
-symbol_prefix = "example_"
-minimum_macos = "26.0"
-```
+The [`sdk-macos-inspector`](../crates/macos-inspector/Cargo.toml) library exposes
+`assemble_xcframework` and `inspect_signed_framework`. Assembly uses the
+application's verified arm64 and x86_64 dylibs, header names and length-prefixed
+header, module map, plist and notice bytes. It creates a versioned framework,
+combines and strips the slices, signs it ad hoc and packages it with Xcode. Pass
+the explicit child process environment. Signed-framework inspection verifies
+both slice's deployment version, install name, C exports and expected ABI
+before checking the bundle signature. The product retains its own input and
+artifact inventory and verifies that the staged and published bytes agree.
 
-Run `sdk-tooling xcframework` to build or add `--verify` to check the retained
-output. Use `--product <id>` for one declaration. Multi-product SDKs also declare
-their FFI paths, receipt filenames and shared retained notice inputs.
+The `cargo-build-receipt` catalog role supplies the standalone Cargo
+compiler-artifact verifier for product-owned native producers. Keep the exact
+selected Cargo graph, compiler identity and build flags in the product receipt.
 
-`macos_source.MacOSSourceCheckout` runs the pinned producer of a reviewed SDK
-checkout. A host selects and verifies the checkout before calling it.
-Pass `product="example"` to build or verify the declared `example` product. Use the
-same selection with `manifest.macos_artifacts(root, product="example")` to read its bundle,
-receipt and source paths. Omitting the product selects all declarations.
-`verify()` uses the installed Rust release and existing tools.
-`prepare()` installs the pinned Rust release with both Darwin targets, installs
-the SDK's Python, uv and cbindgen, fetches locked Cargo dependencies and asks the
-producer to ensure the frameworks. With `CARGO_NET_OFFLINE=true`, it attempts
-the same producer from the existing tools and caches, with uv offline and
-toolchain and tool installation disabled. The host supplies the subprocess
-environment. The helper excludes publication and signing credentials and
-inherited Python overrides. Trust for the checkout's mise config is scoped to
-the subprocesses.
+### Generated C declarations
 
-SDK-owned native specifications describe the shared `ffi.FfiProduct`.
-Cargo manifests supply package and library names.
-`package.metadata.c-bindings.module` supplies the framework's module name.
-`xcframework.XcframeworkBuilder` uses the declaration to build the macOS
-artifact. The SDK selects its C symbol prefix, minimum macOS version and
-component receipt. Set the framework's [bundle identifier] in the FFI crate's
-`Cargo.toml`:
-
-```toml
-[package.metadata.xcframework]
-bundle-identifier = "org.example.sdk.native"
-```
-
-The producer records the identifier in the signed framework and its receipt.
-When adopting a new producer pin for an existing SDK, copy the identifier
-from its framework receipt to keep the existing identity. Use the original
-producer pin to verify and archive its existing build.
-
-[bundle identifier]: https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleidentifier
-
-SDKs with several native libraries can declare a shared
-`notice_packages` union to include the same registry notices in each library.
-The builder checks locked dependencies/notices, native CPU/OS/export contracts and
-local anonymous signatures. It stages and verifies complete output before replacing the previous
-artifact directory and rolls back failed publication. A per-checkout lock excludes
-concurrent publishers without locking independent SDKs. A lock acquisition failure
-reports the lock path and preserves filesystem errors such as I/O failures.
-
-An application-owned Rust library can use the same builder with an explicit FFI
-path, `specification` script and scoped `notice_directory` such as
-`ThirdParty/ProductCore`. Only that notice tree contributes to its receipt and
-framework; unrelated application notices remain untouched. Cargo package versions
-may be declared in the FFI manifest or inherited from the workspace. Registry
-notice selection and Rust runtime validation share the optional notice directory
-and reject parent paths or symlinked ancestors.
-
-Applications with product-owned receipts can use the standalone native helpers
-from a pinned SDK Tooling revision. The [native source catalog](../sdk_tooling/native-sources.json)
-maps stable roles to source paths in that revision. Each Python source loads
-independently with the standard library. The `cargo-build-receipt`, `macos-inspector`
-and `windows-pe` roles supply Rust helpers for the caller to compile, with the
-`c-header` and `pe-header` roles supplying their shared modules.
-The `rust-copyright`, `rust-license-apache` and `rust-license-mit` roles supply
-original notice bytes from the [runtime catalog][runtime snapshots]. Check these
-bytes against the provenance for the application's pinned Rust release.
-Consumers can select these files from a Git
-source archive and verify a SHA-256 over the selected contents before use.
-File moves update the catalog while the role names and their callable interfaces
-stay stable.
-
-Use `select_build_rustc(root, env)` from the `rust-tools` role before compiling.
-It returns the selected absolute compiler launcher, sets `RUSTC` and removes
-`CARGO_BUILD_RUSTC` in the supplied environment. Paths relative to the checkout
-are resolved against `root`. An explicit `compiler` overrides the environment.
-
-`compile_darwin_slices` from the `cargo-build` role takes the selected Cargo package descriptors per
-target, library stem, install name, deployment version and build environment.
-It builds offline, admits the expected dylibs from Cargo's compiler-artifact
-messages and returns the library paths in target order and the recorded Cargo
-units per target. Callers provide their own dependency provenance and remaps.
-Compile the verified `cargo-build-receipt` source with `StandaloneTool` from
-`rust-tools`, then pass `CargoBuildReceipt(tool.run)` from `cargo-build` as
-`receipt_tool`. The Rust helper admits compiled units, emits the portable JSON
-records, and validates them for both native producers. The Python adapter reads
-Cargo's message stream and supplies the artifact and dependency evidence.
-
-Use the `c-abi` role to render cbindgen output and module declarations. The
-caller supplies the selected cbindgen executable and any locked Cargo metadata
-needed for dependency parsing.
-
-Open `macho_inspector(source, header_source, cwd=checkout, env=environment)` from
-the `rust-tools` role with the verified `macos-inspector` and `c-header` source
-bytes. The context compiles the native helper once for assembly and inspection.
-Pass the two dylib paths, relative header names and bytes, the module map and
-notice bytes to `create_xcframework` from the `macos-framework` role. Pass
-`assemble=functools.partial(
-inspector.assemble_xcframework, expected_sha256=inspector_sha256,
-expected_header_sha256=header_sha256)` with the verified source digests. The
-Rust helper stages the versioned framework, combines and strips
-the slices, signs the framework ad hoc and runs Xcode's XCFramework packager.
-
-Before publication, the helper's `inspect_c_header` method takes the
-library path, `minimum_macos`, `install_name`, `header` bytes, `symbol_prefix`,
-`abi_macro` and the source digests `expected_sha256` and `expected_header_sha256`.
-It verifies that both slices export exactly the C declarations and returns the
-ABI version. The SDK producer passes `signed_framework` to check the packaged
-signature in the same request and `expected_abi` to validate a receipt's ABI.
-Before assembly, the producer uses `native_inputs` on the same inspector to
-read both compiler rules, resolve repository-local sources and require the
-declared FFI source. It excludes target output, verifies local build-script
-roots and inventories their files and directories for the producer receipt.
-Use `verify_signature` from the `macos-framework` role to check the packaged
-framework's signature.
-Use `framework_inventory(bundle, relative_to=receipt_root)` to record and verify
-SHA-256 digests of regular files and literal in-bundle symlinks. It checks the
-same member paths and modes as the ZIP writer. The caller owns its input
-provenance, receipt and final publication.
-
-For an SDK producer's receipt, use `verify_framework_snapshot` from the same
-role to check the declared product, required input digests and full bundle
-inventory. It returns the decoded record for `verify_framework_source_snapshot`,
-which hashes the record's tracked inputs and checks that the required source
-paths are present. Supply the paths from the intended revision and pass its
-unpacked checkout as the source root. These checks require no compiler or
-producer execution.
-
-Use `macos_artifacts(root)` from the `manifest` role
-to locate frameworks and receipts in a captured checkout with explicit Cargo
-module declarations. It reads the committed SDK and Cargo manifests without
-invoking Git, Cargo, or Xcode. Its required source paths include the FFI crate's
-library and direct, unconditional local library dependencies.
-
-See [recover previous artifacts](#recover-previous-artifacts) if rollback fails.
-
-### Generated C headers and module maps
-
-Pin `cargo:cbindgen` in the SDK's `mise.toml` and declare the Swift module in the
-FFI crate's `Cargo.toml`:
-
-```toml
-[package.metadata.c-bindings]
-module = "CExample"
-generated = true
-```
-
-Ignore the exact generated source-side header and module map files. The
-XCFramework build and C fixtures generate these inputs before use.
-`c-headers check` compares freshly generated portable headers and module maps
-with the bundled copies and prepares the ignored files for C compilation.
-`xcframework --verify` performs the same comparison before checking the
-framework and receipt.
-Run `mise run sdk-tooling -- c-headers generate` to prepare the declarations
-without rebuilding the framework. Add `--product ID` to select one product
-from `[native]`.
-
-The locked Rust generator checks the cbindgen found on `PATH` against the
-`cargo:cbindgen` pin in the SDK's `mise.toml` and reuses its own Cargo build under
-`target/sdk-tooling`. It renders all requested declarations
-before writing any changes and leaves matching files untouched.
-
-The command uses the FFI crate's `cbindgen.toml` and `src/lib.rs`. For a
-configuration with `parse_deps = true` under `[parse]`, it selects the named
-Cargo crate using one locked metadata snapshot per selected platform. Set `only_target_dependencies =
-true` at the top level of `cbindgen.toml` to limit dependency resolution to
-`TARGET`, or to the Cargo host when `TARGET` is unset. Keep the default when the
-header needs types from dependencies on multiple platforms. A product with
-`symbol_prefix = "example_"` produces
-`include/example.h`. A separate `cbindgen-windows.toml` processes
-`src/windows.rs` into `include/windows/example_windows.h`. The C module map
-references the portable header. Set `umbrella = false` to emit a direct header
-declaration.
-
-Keep ABI versions, types and safety contracts with the Rust exports. SDK-owned
-C or native packaging scripts that bypass the shared commands call
-`sdk_tooling.c_headers.prepare_generated(root)` before reading their inputs.
-The hosted Windows launcher provisions cbindgen from the SDK's exact pin for
-these native checks. Consumers load the retained SwiftPM XCFramework and use
-its bundled declarations.
-
-### Production source receipts
-
-A unified manifest contributes a digest of its parsed `[native]` section to
-the build inputs. Changes to fixtures or distribution commands are outside this
-digest. Native production sources, dependencies, generator code and artifact
-bytes retain their independent provenance checks.
-
-The macOS and Windows producers record Cargo `compiler-artifact` messages in
-`cargoBuild`, grouped by requested target triple. Each entry identifies its
-verified package, Cargo target kind and name, host or target compilation, and
-enabled features. Build scripts and procedural macros compile on the host.
-Different feature sets for the same package stay separate. Paths and Cargo's
-cache freshness flag are omitted so the record describes the same build on
-another checkout. The selected linked library must appear in the build output.
-The `dependencies` section separately records the locked dependency graph and
-source bytes. Both producers check each recorded package and feature against
-that graph before the staged ABI probe. Prepared artifact verification uses
-the same receipt check against the recorded dependency graph.
-
-Each public ABI getter has a version macro in its C header. The producer links
-a small C caller to the selected library and checks the returned version against
-that header. macOS runs the caller for the host architecture and inspects both
-slices of the universal framework. Windows runs it for the DLL's target
-architecture, including x64 emulation on ARM64. The receipt records the expected
-versions and the architecture that ran the caller.
-
-The macOS producer uses its pinned Rust compiler to build the inspector. It reads
-the first Make rule from every selected target's compiler output in one
-invocation. The receipt records the inspector's source hash and the selected
-production paths.
-Changes to a separate test-only Rust file do not invalidate an accepted framework;
-editing a production module, its module declarations, manifests, notices or build
-code does.
-Inline tests share their production file's fingerprint. Selected native dependencies'
-local build-script package trees remain conservative because scripts can inspect
-directory inputs; unrelated workspace packages do not add their source trees.
-Schema-3 receipts record validated relative roots and directory inventories,
-including empty directories. Verification uses the inspector to rescan their
-files and directories without invoking Cargo. It rejects additions, removals and
-edits. Input trees reject symlinks, repository root and output overlap, and custom
-build scripts outside their package root.
-Older receipts require a rebuild with the pinned tooling. The full source and
-selected directory inventories are also checked across each build. A new tooling
-revision alone does not invalidate native output when its actual build modules
-are unchanged. Production and build-tool hashes remain recorded separately from
-the tooling revision so a test/package-driver update need not rebuild frameworks.
-
-### Archive regenerated XCFrameworks
-
-The macOS distribution workflow uses the CLI to archive verified framework
-outputs and their receipts. Each ZIP includes the named XCFramework at its root
-and retains its internal framework symlinks and executable permissions.
-The locked Rust archive writer uses the validated member list, hashes the bytes it
-writes to the ZIP, and stages the original receipt bytes. It reports the size and
-SHA-256 digest of both staged files.
-For offline archiving, fetch the writer's dependencies from the pinned tooling
-checkout with `cargo fetch --locked --manifest-path crates/xcframework-archive/Cargo.toml`.
-`xcframeworks.json` records the SDK revision and the staged file sizes and digests.
-Download the verification output from the completed run:
-
-```sh
-gh run download RUN_ID --repo naviapps/sdk-tooling --pattern '*-xcframeworks-*'
-```
-
-Build, verify, and archive with the same SDK Tooling revision. Commit source and
-retained notice inputs. Ignore generated declarations, frameworks, and receipts.
-The archive command checks the clean checkout before preparing generated
-declarations. Before publishing it rechecks the checkout, each framework's file
-identity, and the original receipts. Use a new destination outside the SDK checkout.
-Hosted distribution runs the archive with the producer that accepts the SDK's
-`[tooling]` declaration and matches its distribution plan. The archive checks
-generated declarations against the bundled copies.
-
-```sh
-sdk-tooling xcframework-archive --output /absolute/path/to/archives
-```
+[`sdk-c-declarations`](../crates/c-declarations/Cargo.toml) exposes
+`render_declarations` with `Product`, the root, an optional explicit cbindgen
+path and the selected environment. A product declares its Cargo package, FFI
+crate path, module, C symbol prefix and umbrella-header policy. Tooling resolves
+and checks the pinned generator, then returns the UTF-8 header and module map.
+The standalone Rust CLI also accepts a `render` JSON request or a `stage` array
+for publication as a batch. Preserve exact generated ABI semantics and regenerate
+headers from Rust when changing the ABI.
 
 ### Upstream notices
 
-The native builder stores the original license and notice bodies verbatim in each
-framework's `Resources/ThirdPartyNotices.txt`. Windows packages carry the individual
-originals and their generated `registry-notices.json` index. The host
-`sdk-cargo-registry` helper checks each selected archive against `Cargo.lock` and
-verifies the unpacked source tree. Each capture runs locked, offline Cargo
-metadata once per target across the build and notice selections. The helper
-selects both graphs from that metadata and verifies each shared dependency once.
-It returns the portable dependency record and the local compiler remaps from
-the same capture. Notice staging uses the captured original bytes. The capture also
-fingerprints the workspace lockfile, toolchain and Cargo
-configuration, selected manifests and build scripts. For locked Cargo Git
-dependencies, it checks the cached checkout and compares selected file bytes to
-the pinned Git tree, including ancestor manifests and build scripts. Build receipts
-record their repository-relative hashes. Compiler remaps use the local checkout paths.
-Both producers capture these inputs before compilation and again offline before
-publication. The Windows producer also verifies build inputs before opening the
-staged library for the ABI probe.
+[`sdk-cargo-registry`](../crates/cargo-registry/Cargo.toml) verifies selected locked
+Cargo archive checksums, unpacked sources and the original notice files. Call
+`verify` with the lockfile bytes and selected Cargo metadata identities, or
+`verify_with_notice_scope` using `NoticeScope::IncludeNested` for nested vendor
+notices. `verify_with_retained_notices` verifies separately retained originals.
+The native `registry-notices` command checks default-feature normal and build
+dependency graphs, with repeated `--package` and `--target` arguments. It uses
+locked offline metadata for each target and the verified registry archives.
 
-The helper is built with the pinned Rust release in `target/sdk-tooling`.
-The first invocation may fetch the helper's locked dependencies when Cargo is
-online. Offline builds require the SDK and helper dependencies in the Cargo cache.
-Receipts bind the shipped bytes and helper inputs. Artifact verification uses those
-hashes. An explicitly requested live Windows dependency check verifies the
-local registry again. Verifying a prepared artifact from its receipt alone
-requires no registry helper.
-
-Rust package producers can pin
-[`sdk-cargo-registry`](../crates/cargo-registry/Cargo.toml) and call `verify()` with
-the original lockfile bytes and the selected Cargo metadata identities and
-manifest paths. It checks the compressed archives and unpacked source trees,
-then returns owned copies of the root notices and any declared license file from
-the same verified archives. Use `verify_with_notice_scope()` with
-`NoticeScope::IncludeNested` to include vendor and other nested notices.
-`verify_with_retained_notices()` admits captured upstream inventories and original
-files from separately verified Git commits. A producer selects the dependencies
-actually built and rechecks shared inputs before publishing.
-
-For a workspace's default-feature builds, `sdk-tooling registry-notices` checks
-the locked normal and build dependency graphs for repeated `--package` and
-`--target` arguments. It runs Cargo metadata offline once per target. A single
-Rust helper invocation checks the reported workspace, selects the dependency
-graph, and verifies registry archive notices and required originals under
-`ThirdParty`.
-Pass the build's target triple to `--target`, including when building Windows
-x64 on an ARM64 host.
-
-If a selected registry crate's archive omits license bodies, check the upstream
-commit named by the archive's `.cargo_vcs_info.json`. Retain its original notices.
-If that commit declares the license but omits the body, retain the declaration
-and obtain the original body from a separately pinned, authoritative source.
-Record that source and immutable revision in the SDK's documentation.
-Add `registry-upstream-notices.json` to the product's notice directory and put
-the files under its `RegistryUpstream/` subdirectory. The index maps each exact
-crate name and version to its Cargo source, lock checksum, archive Git SHA, and
-relative paths with SHA-256 hashes:
+When an exact crate archive omits an upstream license body, retain the original
+from its declared Git commit or a separately pinned authoritative source.
+Record its provenance in the SDK documentation. Place the original files in
+`RegistryUpstream/` within the product notice directory and add
+`registry-upstream-notices.json`:
 
 ```json
 {
@@ -611,453 +155,117 @@ relative paths with SHA-256 hashes:
 }
 ```
 
-Verify each original against its recorded source before retaining it. `gitSha`
-identifies the archive's Git commit regardless of where the body was retained
-from. The builder checks the lock, the checksum-verified archive's Git metadata,
-and the exact ordinary files locally. Multiple rows may reference the same
-retained file. Delete stale rows and their unreferenced files when the dependency
-graph changes. The retained originals ship in native and managed packages, and
-the index remains a build input. A crate with an archived notice uses that notice.
+Remove stale rows and unreferenced files when the selected dependency graph
+changes. A crate with an archived notice uses that notice. Native products
+can also use the verified Git source and compiler remap inputs returned by the
+Rust registry library, and must recheck those inputs before publication.
 
-SDK Tooling ships [the original Rust runtime notices and their provenance][runtime snapshots]
-for the stable releases in its catalog. A build selects the exact release from
-`rust-toolchain.toml` when the product's `ThirdParty/Rust` directory is absent.
-A local directory takes precedence and must provide a complete, valid snapshot.
-Use an explicit verified public release tree or prepared source manifest for
-a release that the catalog does not cover:
+The [Rust runtime snapshots](../resources/rust-notices/) retain the original
+release licenses and provenance. [`sdk-rust-runtime`](../crates/rust-runtime/Cargo.toml)
+verifies the selected release's compiler report, sysroot and
+`COPYRIGHT-library.html`. A product's retained `ThirdParty/Rust` directory
+must contain a complete valid snapshot. If absent, Tooling selects a bundled
+release using `rust-toolchain.toml`. A release outside the bundled catalog
+requires an explicitly verified source tree or release archive:
 
 ```sh
-sdk-tooling retain-rust-notices --source /absolute/path/to/verified-rust-source
+cargo run --locked --manifest-path /path/to/sdk-tooling/crates/rust-runtime/Cargo.toml -- \
+  retain ThirdParty /absolute/path/to/verified-rust-source
 ```
 
-Use `--product ID` when the manifest declares multiple products. The command
-uses that product's notice directory and preserves previously retained bytes.
-Run it with the SDK's pinned Rust toolchain on `PATH`. It builds the locked
-Rust helper and publishes `provenance.json` after the original files. If
-interrupted before that step, rerun it with the same verified source to adopt
-any original files already written.
-For a Rust compiler distribution archive, verify the archive checksum first.
-Place its `version`, `git-commit-hash`, `COPYRIGHT`, `LICENSE-APACHE`,
-`LICENSE-MIT` and `COPYRIGHT-library.html` in the selected source directory.
-The library notice is in the archive's `rustc/share/doc/rust` directory.
-The catalog keeps the original bytes once in the pinned Tooling source and wheel.
-Rust producers can use `sdk-rust-runtime` to read the pinned originals and
-verify the installed library notice against the selected `rustc`. The returned
-compiler identity preserves the normalized verbose report and the reported
-sysroot for build path remapping and native receipts. Consumers that already
-hold authenticated original bytes can pass them to `read_retained_manifest`
-with their repository-relative provenance path. Verify captured library
-notice bytes with `verify_library_notice` without invoking the compiler.
-For a local snapshot, retain the three originals and `ThirdParty/Rust/provenance.json`.
-During packaging, the builder reads `COPYRIGHT-library.html` from the
-selected compiler's `share/doc/rust` directory and verifies its version, commit,
-size and SHA-256 against the retained provenance. The `rustc` component provides
-this file in a minimal toolchain. The native macOS and Windows producers run the
-host `sdk-rust-runtime` helper with the SDK's pinned Rust release (1.99 or newer)
-and locked Cargo dependencies before compiling the SDK. This first invocation
-prepares the helper in `target/sdk-tooling` and fills the Cargo dependency cache
-when network access is enabled. The notice recheck before publication uses Cargo
-offline. A fully offline build needs the cached helper dependencies from an
-earlier preparation. Receipts record the
-helper sources, Cargo manifests and lockfile, and the embedded notice catalog.
-Artifact verification uses the receipt without compiling the helper or
-downloading Rust source.
-
-To verify an existing snapshot without invoking a compiler, use `read_retained_in`
-in the Rust library. `read_bundled_manifest` uses the same catalog to verify a
-consumer-owned provenance file. For framework replay with an independently
-verified helper bundle, the `rust-provenance` role carries the canonical
-release provenance and its library notice digest.
-
-[runtime snapshots]: ../sdk_tooling/rust-notices/
+Keep `version`, `git-commit-hash`, `COPYRIGHT`, `LICENSE-APACHE`, `LICENSE-MIT`
+and `COPYRIGHT-library.html` in the prepared source directory. The last file
+comes from the compiler archive's `rustc/share/doc/rust` directory. Verify
+its archive checksum before use. The tool publishes provenance after the
+originals and accepts the same verified bytes on retry. `read_retained_in`,
+`read_bundled_manifest` and `verify_library_notice` support offline replay.
 
 ### Windows builds and inspection
 
-The native Windows verifier and `windows.inspect_pe` use a Rust helper to read
-PE metadata directly from the DLL. They check the target CPU, ordered public C names, and the complete
-export address table. A named alias may share an ordinal, and unused ordinal slots
-may be zero. Each populated slot must have an approved public name. Forwarded
-exports and delay imports fail verification. The native verifier asks the Rust
-helper to reject separately installed VC/UCRT runtime dependencies. SDKs can
-set `require_static_crt=True` or supply their own `allow_import` policy to
-`windows.inspect_pe`.
+[`sdk-windows-pe`](../crates/windows-pe/Cargo.toml) reads PE machine and DLL export
+and import metadata without loading the file. The optional `msvc` feature
+selects a native Windows host, discovers Visual Studio, checks the host and
+target linker/compiler, verifies selected libraries and sets Cargo's linker
+and optional compiler flags. Owned Windows ARM64 workers need the native Rust
+compiler, both ARM64 and x64 Visual Studio C++ components and the x64 Rust
+target; x64 product fixtures can run under Windows emulation on ARM64.
 
-Drivers that inspect several times during one product's acceptance can open
-`windows.pe_inspector` with the selected environment and target. It compiles the
-inspector on the first request and checks its source and executable bytes before
-and after every scan. Use `inspect_c_header` on that inspector to verify a DLL
-against its declared headers. It returns a `PEContract` containing the inspection
-and ABI versions. Use `windows.inspect_pe` when the caller already has explicit
-export names.
+`windows-rust` accepts SDK policy from `[checks.windows_rust]` and runs the
+locked fetch, offline Clippy/tests and fixture builds with verified x64 MSVC.
+Declare `name`, Cargo `check` and `build` argument arrays, and one of:
 
-Windows builds use a shared `FfiProduct` and `windows.build_library` for native
-MSVC compilation. Native selection verifies that the developer shell puts
-the chosen toolchain's `cl.exe` and `link.exe` first on its search path and that
-their PE machine matches the worker architecture. Cross-target selection also
-checks the first target libraries. An application can use the standalone
-`sdk_tooling/windows_msvc.py` module from a pinned tooling revision. Its
-resource-compiler option also verifies the target libraries and `rc.exe` for
-native builds. Multi-library SDKs select separate
-`output_root` paths under their `.native-build` directory. The lock remains per checkout. SDK callbacks
-supply source-policy fingerprints, portable PE/import inspection and extra package
-layout. Shared code checks compiler pins, static CRT flags, source/dependency drift,
-owned output membership and transactional publication. It inspects the staged DLL
-after arranging the package and matches the DLL and import library to the build
-outputs before running the ABI probe. The PE inspector parses the C headers and
-supplies the version macros to the single runtime ABI probe. Acceptance checks
-the installed bytes and receipt against that publication before and after its
-fixtures, reusing the same PE inspection. `native-build.json` records the
-backend. Windows runtime acceptance
-is a separate check. `verify_artifact` rechecks retained bytes, source/tool
-policy and DLL metadata. The locked Rust helper inventories the native output
-and receipt for build, verification and export. For a standalone verification,
-prepare the `sdk-cargo-registry` [helper's Cargo dependencies](#installed-rust-consumers)
-in the active Cargo home. The inventory records ordinary files and literal
-symbolic links and rejects other reparse points. Pass `inspect` for SDK-specific
-import rules and `environment` for dependency-source verification.
-SDKs still own native input/rendering fixtures. See
-[recover previous artifacts](#recover-previous-artifacts) if rollback fails.
+- `executable` for a single owned program, optionally `packaged_desktop = true`
+  for `--packaged-desktop` MSIX verification on a disposable hosted worker.
+- `controller` and `target` in one directory, optionally `desktop_report = true`
+  for `--desktop` to run the controller and require `desktop/result.json`
+  with `status = passed`.
+- `desktop_probes` mapping relative executable paths in one build directory to
+  literal argv arrays. These run in declaration order with `--desktop` only
+  on an owned interactive worker outside GitHub Actions.
 
-Single-library SDKs can use `sdk-tooling windows accept` to build an x64 DLL
-with native MSVC, check the Rust workspace, and run independent C callers
-against the staged headers, DLL and import library. The same command works in
-the local checkout and in the hosted Windows distribution plan.
+Optional `static_crt`, `disable_incremental`, `detached_source`,
+`allow_hosted_desktop`, `rust_consumer`, `input_packages`, `git_dependencies`
+and `acceptance` control the selected build and receipt. A detached source uses
+a shallow clean checkout of the exact committed SDK. `git_dependencies`
+selects workspace pins verified against locked Cargo metadata.
+`rust_consumer = true` runs the independent x64 consumer; `--workspace-only`
+permits skipping it only for an owned captured source with its fingerprint
+outside hosted Actions. The native checker records the linked Tooling executable
+hash, source and fixture hashes, checked architecture and receipts. It rechecks
+those inputs before evidence publication.
 
-```toml
-[checks.windows]
-c_fixtures = ["crates/ffi/tests/c/abi.c"]
-c_standard = "c11"
-
-[distribution.windows]
-commands = [
-  ["rustup", "install", "--no-self-update"],
-  ["sdk-tooling", "windows", "accept"],
-]
-```
-
-Omit `c_fixtures` to use `[checks.bindings].abi_fixture`. The C standard defaults
-to `c17`. Set `minimum_windows_build` when the SDK's fixture requires a newer
-Windows API.
-
-SDK-owned drivers can call `windows_delivery.accept_x64` to supply additional
-options, such as `/MT` for a packaged fixture. Run a custom driver with
-`sdk-tooling windows SCRIPT [ARGS ...]`.
-`additional_c_fixtures` selects more C callers, each run in its own working
-directory. `c_arguments` can supply arguments derived from each source file
-and its working directory. `configure_environment` can select SDK-specific
-build options after MSVC detection. `validate_dependencies` can verify locked
-dependency sources in that environment after Cargo fetch and before building.
-
-For a workspace with several native libraries, pass `X64Acceptance` selections
-to `windows_delivery.accept_x64_batch`. The batch selects MSVC, fetches locked
-dependencies, generates headers and initializes its native helpers once. Each
-product retains its own C callers, SDK fixture, minimum Windows build, PE import
-policy (`allow_import`) and acceptance receipt. The batch requires a static
-CRT for each product. A product builds under
-`.native-build/windows/<product>/win-x64` and exports under
-`sdk-windows/<product>/win-x64` in the evidence directory. Drivers can supply
-`source_inputs` for the source inventory and `stage_extra` to arrange published
-headers and notices. An individual `accept_x64` call also accepts a declared
-`product` and a custom `inspect` callback.
-When the package has an `include/` directory, C callers use those headers after
-verifying the bytes against the source hashes.
-
-A callback can run desktop checks with a timeout and return extra receipt
-fields. The helper verifies the inputs and artifact bytes around those checks.
-A named receipt enables evidence export. SDKs can select build-only mode or
-run the workspace checks in a separate step.
-
-Custom x64 drivers can use `windows_delivery.locked_fetch_args` to select locked
-dependencies, `stage_verified_library` to stage the DLL and MSVC import library,
-and `export_native` to copy the verified inventory to an evidence directory.
-
-Run `sdk-tooling windows-rust` from a clean SDK checkout or an exact source
-capture on an owned Windows worker. The `[checks.windows_rust]` declaration in
-`sdk-tooling.toml` gives the receipt `name`, Cargo `check` and `build` argument
-arrays, and executable paths relative to Cargo's x64 target directory. The
-gate builds SDK Tooling's locked Rust helper once, using the host Rust target.
-One helper process validates the declaration, schedules the fixture build and
-commands, verifies the source, tooling and fixture hashes, checks the x64 PE
-machines, and publishes the receipt. The host runs the commands with the
-selected x64 MSVC environment. The gate fetches the SDK's locked graph, runs
-offline Clippy and tests, and builds the selected fixtures in a fresh target
-directory.
-
-The gate stages a single executable in a directory of its own and runs it
-without arguments. Set `static_crt = true` to add the static CRT flag to the
-fixture build. Set `packaged_desktop = true` when the executable also implements
-an MSIX lifecycle check. `--packaged-desktop` runs the same executable with
-`--verify-msix` in a separate working directory with a 180-second timeout. This
-requires a disposable GitHub-hosted Windows runner. The fixture owns installation,
-verification and removal. The receipt records `fixtureExecutables` and, when
-MSIX is declared, whether `packagedDesktop` ran.
-
-Declare `controller` and `target` in the same build directory to run the controller
-with the target executable as its argument. Set `desktop_report = true` when the
-owned desktop is optional. In that mode, pass `--desktop` on an owned graphical
-worker to run the controller with
-the target executable and an evidence directory. The controller writes
-`desktop/result.json` in the receipt directory. The gate requires
-`"status": "passed"` and records the result and its SHA-256. With the optional
-fixture skipped, the receipt records `desktopFixture` as null. Set
-`allow_hosted_desktop = false` when `--desktop` requires an owned worker outside
-GitHub Actions.
-
-Declare `desktop_probes` when executables run independently. Map each relative
-executable path to its literal arguments in execution order. Use the same build
-directory for every path. The gate builds and runs these probes only with
-`--desktop` on an owned interactive worker outside GitHub Actions. It records
-the completed probe names and verified executable hashes.
-
-Set `rust_consumer = true` to run an independent x64 Rust consumer at the
-accepted revision. The gate retains its evidence and records the hashes under
-`rustConsumer`. An owner can pass `--workspace-only` when checking a source
-capture with its workspace fingerprint outside GitHub Actions. That mode
-skips the independent consumer and retains the workspace and selected fixture
-checks. Source captures in this mode of acceptance require the fingerprint.
-
-Set `detached_source = true` to build from a shallow checkout of the exact clean
-local SDK revision, then stage the checked executables in a clean directory. The
-gate rechecks both checkouts before publishing. `git_dependencies` lists
-packages declared in Cargo's `workspace.dependencies`. After the locked fetch,
-the same helper uses locked offline x64 Cargo metadata to verify the resolved
-checkouts against the manifest and lockfile. The receipt records the verified
-revisions under `gitSources`.
-
-Set `input_packages` to record the workspace lockfile, manifest and toolchain
-file, plus files under the selected input directories, excluding Cargo `target`
-directories. `acceptance` records SDK-defined check descriptions.
-`disable_incremental = true` sets `CARGO_INCREMENTAL=0`. The gate rechecks source,
-support inputs and fixture hashes before publishing the named receipt.
-
-Run the [isolated CLI at the producer revision](../README.md#use-a-pinned-revision)
-declared in the SDK's `sdk-tooling.toml` on each build host.
-
-Windows receipts use schema 2; macOS framework receipts use schema 3.
-
-For a local x64 build on Windows 11 ARM64, install ARM64 Python, the SDK-pinned
-ARM64 Rust toolchain with the `x86_64-pc-windows-msvc` target, Visual Studio C++
-components for both ARM64 and x64, and the Windows SDK. The SDK's Windows driver
-builds x64 binaries and runs x64 native fixtures under emulation.
-
-Select ARM64-hosted MSVC for the x64 target with
-`windows.native_msvc_environment("arm64", target_architecture="x64")`.
-The helper selects the matching Visual Studio components and checks that
-the compiler and linker are ARM64 executables from `HostARM64/x64`. It verifies
-the first VC and Windows SDK libraries on `LIB` against the selected x64
-directories and sets the target-specific Cargo linker and C compiler paths.
-Pass the resulting environment and
-tools to `windows.build_library(..., architecture="x64", native_host="arm64")`.
-The builder rechecks the selected ARM64 host and its x64 MSVC environment,
-requires the pinned ARM64 Rust compiler and installed x64 standard library, and
-records their host and target triples in `toolchain`. Runtime acceptance remains
-the SDK's responsibility. SDK entry points use the host architecture by default.
-
-For hosted Windows checks, the SDK's tooling loader verifies the pinned checkout
-and calls `hosted_windows` with the SDK's acceptance command. The launcher gives
-the command the verified tooling checkout and revision and an evidence directory
-under `RUNNER_TEMP`. The workflow selects Python and Rust, and the SDK's command
-verifies the architecture and artifacts.
-
-Local Windows runs can use the same distribution plan without `RUNNER_TEMP`.
-The launcher disposes of its temporary outputs after the check.
-An existing VM Runner job can retain evidence in its `VM_RUNNER_ARTIFACTS_DIR`.
-
-The launcher makes the pinned cbindgen available on `PATH` for SDKs that
-generate C headers. The acceptance driver prepares its headers with its chosen
-target environment before building or checking the native artifacts.
-
-### Recover previous artifacts
-
-An XCFramework build replaces only the selected bundle and its build receipt.
-Other products under `Artifacts` remain in place. An unsuccessful replacement
-restores the previous accepted outputs. If rollback also fails, the error
-identifies a retained rollback directory beside the destination. The build's
-temporary staging cleanup preserves that directory.
-
-Stop publishers for the affected output and resolve the reported filesystem
-error. Recover the framework bundle or Windows native output directory with its
-matching build receipt. Verify the recovered outputs against the SDK revision
-that produced them and remove the rollback directory.
+Evidence is written under `RUNNER_TEMP/sdk-acceptance`, the controller-selected
+`VM_RUNNER_ARTIFACTS_DIR` or the SDK's `.native-build` directory. Each attempt
+gets its own directory.
 
 ## Consumer verification
 
-Declare each SDK's fixture inputs in `[checks]` in `sdk-tooling.toml`. Run SDK-owned scripts
-with `sdk-tooling python SCRIPT` or modules with `sdk-tooling python -m MODULE`.
-
-### Contributor workflows
-
-The shared source workflow runs [local documentation link checks](../.github/workflows/check-docs.yml)
-alongside source checks on pushes and pull requests. For native SDKs, the
-source runner checks Markdown formatting in `check-bindings`. A manual run
-uses its selected platform checks.
-Use a distinct concurrency group for each push so each pushed revision completes
-its checks. Pull request runs can supersede each other.
-
-Hosts can pin `sdk-quality` as a Git dependency and call `sdk_quality::run`
-from their development command. The Rust policy selects the tool resolver,
-workflow linter, and the repository's data include rules.
-
-Run the relevant checks locally while iterating. For shared changes, verify the
-affected SDKs with the updated Tooling checkout before pushing the related
-commits together. Use distribution checks for changes to package contents,
-packaging or installation.
-
-The [shared source workflow](#shared-source-workflow) calls the
-[macOS source and binding checks](../.github/workflows/check-swift.yml) and the
-[Windows x64 check step](../.github/actions/test-rust-windows/action.yml).
-
-### C ABI checks
-
-On Windows, run `sdk-tooling windows accept` or the SDK's declared Windows
-fixture. The x64 acceptance gate uses verified MSVC tools and runs C fixtures
-with the receipt-verified DLL, import library and headers. ARM64 hosts execute
-these x64 fixtures under emulation. The SDK selects its fixtures and acceptance
-policy.
-Native x64 delivery clears the inherited Cargo runner for the x64 MSVC target
-before applying SDK-specific build options, so a launcher runner is not used
-for the hosted or local Windows checks.
-
 ### Installed Rust consumers
 
-`rust-c-consumers` runs an independent Git Rust fixture from the SDK's
-`[checks.rust_c]` declaration. SDKs select their canonical repository and public
-Rust packages. The Rust fixture owns `fixtures/consumers/rust/src/`.
-Tooling creates the independent Cargo workspace and appends its dependency table.
-Fixtures with custom features, binary targets, or package metadata can supply an
-optional `Cargo.toml.in` in the same directory. It declares the fixture package
-and its workspace, features and targets. Remove dependency tables and revision
-tokens from existing templates when adopting this version of SDK Tooling.
-The Rust fixture owns the public API assertions and receives an absolute empty
-directory for runtime data.
+`rust-c-consumers` creates an independent Git consumer from a clean committed
+SDK and runs its public API fixture in `fixtures/consumers/rust/src/`.
+The SDK declares canonical `git_url` and `rust_packages` in `[checks.rust_c]`.
+An optional `Cargo.toml.in` provides fixture package, workspace, features and
+binary targets; Tooling supplies the dependency table. The fixture receives an
+absolute empty runtime-data directory. `--revision` defaults to clean HEAD and
+must match it if specified.
 
-The producer must be a clean committed SDK tree, including no untracked files.
-`--revision` defaults to that HEAD; an explicit revision must equal HEAD.
-
-With mise-managed tools, start producer verification from the SDK root. Use the
-SDK's `mise run check-distribution` task or run the pinned `rust-c-consumers`
-command in the mise environment. This keeps the selected Rust tools on `PATH`
-when the check enters the external Cargo client's directory. Existing
-`--language rust` arguments are optional. Historical copied-framework C
-distribution checks use the tooling pinned by the SDK revision. Installing
-or using the SDK does not require this check or mise.
+Use the SDK's pinned mise task to keep the correct Rust tools on PATH. On a
+native Windows worker use `--windows-architecture arm64` or `x64`; Tooling
+checks the Rust compiler and target stdlib, then selects the correct native
+MSVC tools and matches the Cargo build messages and PE executable machine.
+The SDK fixture owns its API and behavior assertions.
 
 #### Git and registry Rust packages
 
-The Rust gate makes a complete local mirror of the exact committed SDK, resolves
-the ordinary Git dependency through a job-private file rewrite and checks its
-revision in both a fresh consumer lock and Cargo metadata. Public registry
-resolution may use the network; execution is locked and offline. A shallow
-checkout requires a complete explicit `--git-source` repository or bundle.
-An SDK that uses additional Git packages lists their names in
-`rust_git_dependencies` and pins their canonical URLs and full revisions in
-the Cargo workspace. Tooling uses those pins in the fixture manifest.
-Packages from the same repository share a mirror and must use the same URL
-and revision. Use canonical HTTPS URLs for the SDK and its dependencies.
-They may point to different hosts and include a nondefault port or nested
-repository path. Pass `--git-dependency-source HTTPS_URL=PATH` once per
-repository, using its exact URL and a complete checkout, mirror, or bundle.
-For example, `--git-dependency-source https://git.example.org/group/library=/tmp/library.git`.
-When upgrading an SDK's tooling pin, expand its existing local source arguments
-to this URL-to-path form.
+The native consumer prepares complete local Git mirrors for the exact producer
+and its selected `rust_git_dependencies` from Cargo workspace pins. Use
+`--git-source PATH`, repeated `--git-dependency-source HTTPS_URL=PATH`,
+`--git-dependencies-from-lock` after fetching locked dependencies, or the VM
+Runner's delivered exact local mirrors. It verifies the revision, tree, lockfile,
+Cargo metadata and manifest paths from the job-private client and Cargo cache.
+The client uses an isolated file-only Git rewrite and a fresh Cargo home.
 
-A host can instead supply an absolute Git configuration file in `GIT_CONFIG_GLOBAL`.
-Each dependency URL must have one exact `insteadOf` entry pointing to a local
-repository by `file:///` URI. Its HEAD must match the declared revision. The
-launcher reads those entries with includes disabled. Cargo uses a private
-configuration containing only the newly cloned and verified mirrors. Hosts that
-deliver bundles check their transport checksums before preparing those repositories.
+Declare `rust_registry_dependencies` as a table of package names and feature
+arrays. The verifier uses the exact version from the producer's Cargo.lock and
+requires the crates.io source in the independent client's resolution. Add
+`rust_inherited_notice = {package = "support-crate", directory = "ThirdParty/Example"}`
+when the SDK retains notices from a selected Git dependency. Both trees must
+match verified contents and include a nonempty LICENSE.
 
-Use `--git-dependencies-from-lock` after fetching the producer's locked dependencies
-to find their Git checkouts in the current Cargo cache. Tooling verifies the locked
-package identities and checkout revisions offline before building the independent
-fixture with a fresh Cargo home. Explicit source arguments and VM Runner's captured
-mirrors take precedence.
-
-The launcher builds the pinned `sdk-cargo-registry` helper offline with the SDK's
-selected Rust compiler. The helper generates the fixture dependency table, resolves
-locked dependency checkouts when requested, verifies the complete mirrors and
-inherited notices, and runs the installed consumer in one session. Fetch the
-helper's locked dependencies into the host Cargo home before the build by adding
-the following argument array to the distribution plan after Rust setup.
-
-```json
-["cargo", "fetch", "--locked", "--manifest-path", "{tooling-rust}/crates/cargo-registry/Cargo.toml"]
-```
-
-For a standalone run, point `cargo fetch --locked --manifest-path` at
-`crates/cargo-registry/Cargo.toml` in the selected Tooling revision. The installed
-wheel includes that manifest and lockfile under `sdk_tooling/rust-source`.
-A preceding `registry-notices` check prepares the same helper dependencies.
-The Windows `windows-rust` command reuses its already built helper when it
-launches the installed consumer.
-
-An SDK that retains a notice directory from one of those same Git packages can
-declare `rust_inherited_notice = {package = "support-crate", directory = "ThirdParty/Example"}`
-under `[checks.rust_c]`. The Rust gate checks the retained files against the same
-directory in the dependency's verified Git mirror. Both sides must contain the
-same tree with a nonempty `LICENSE`.
-
-On Windows, if the consumer reports a long checkout path, use short writable
-`TEMP` and `TMP` paths. The verifier creates its own Cargo home in temporary
-storage. A separate `cargo fetch` uses `CARGO_HOME`, which may also need a short
-writable path.
-
-The fresh, file-only Git configuration contains the declared mirrors. The lock
-and metadata accept Git packages only from the exact declared SDK revisions,
-including workspace crates from those revisions.
-For the default consumer check, one Cargo metadata command produces the complete
-lock and the consumer graph, filtered to the selected target on Windows. The
-Rust helper checks both against the same pins and selects the fixture binary
-on Windows.
-
-The Rust helper confirms package manifests are inside the client or its cache.
-On Windows it reads Cargo build messages and checks the selected executable path
-and PE machine. The launcher retains the verified lockfile and original metadata
-before the helper runs the SDK's fixture. The fixture owns its API and feature
-assertions.
-
-For a client that needs one public registry library, declare its exact version
-and explicit features through `rust_registry_dependencies`. Cargo's lock and
-metadata must record the selected version from crates.io. This uses the same
-fresh client cache, initial resolution and locked offline execution as the other Rust
-fixtures.
-
-Use `[checks.rust_c.rust_modes.<name>]` to declare each fixture feature selection.
-Set `features` to the enabled fixture features (empty by default) and `packages`
-to the exact subset of `rust_packages` expected in the normal dependency graph.
-Declare additional `required_packages` or `excluded_packages` by name and
-`required_features` or `excluded_features` as tables of package names to feature
-lists. `rust_excluded_package_affixes` in `[checks.rust_c]` applies to all modes.
-Each entry excludes any package matching both its `prefix` and `suffix`.
-
-The gate prepares one mirror, cache and lockfile, then verifies and runs each
-mode with locked offline Cargo commands and `--no-default-features`. The Rust
-verifier walks normal dependencies for the selected target and checks declarations
-against the active graph. Optional packages remain pinned in the common lockfile.
-With `--evidence`, the gate retains metadata, normal dependency names and runtime
-output separately for each mode.
-
-On a native Windows worker, pass `--windows-architecture arm64` or
-`--windows-architecture x64` to the SDK's installed consumer command to run the
-same external Cargo fixture.
-Prepare native Python, the SDK-pinned native Rust compiler, and Visual Studio
-C++ tools with the Windows SDK. On Windows ARM64, `--windows-architecture x64`
-uses ARM64-hosted MSVC and the pinned x64 Rust standard library. Cargo resolves
-metadata for x64 and produces the fixture executable. The Rust verifier selects
-the root package's `default-run` target or its sole binary and identifies the
-unique matching Cargo build artifact. It checks the executable's path and PE
-machine before the launcher runs it. The report records the Rust host and target
-triples and adds the execution mode after the fixture passes.
+Declare modes under `[checks.rust_c.rust_modes.<name>]` with `features`, the
+expected public `packages`, optional `required_packages`, `excluded_packages`,
+`required_features` and `excluded_features`. `rust_excluded_package_affixes`
+entries contain a prefix and suffix, excluding packages matching both.
+Each mode uses the same mirror, cache and lock, with locked offline Cargo
+commands and `--no-default-features`. The Rust verifier checks the selected
+normal dependency graph and runs that mode's fixture.
 
 #### Retained evidence
 
-Choose a fresh `--evidence` path outside the SDK. The report and selected Rust
-sidecars refuse existing files or links. Once opened, the report records failures.
-Rust sidecars are written after verifying the lock file and dependency identities.
-Each resolved Rust feature mode records whether its graph checks and runtime
-execution completed, even if a later mode fails. Temporary SDK and client state
-is removed.
-
-A receipt or cached test success does not establish execution on another platform.
-These gates do not test remote publication, feed reachability or private Git authentication.
+Choose a new `--evidence` path outside the SDK. The report, lock and metadata
+sidecars refuse existing paths or links. The native consumer retains verified
+metadata and lock before running the fixture, records each completed mode and
+retains failure details even when a subsequent mode fails. Disposable client
+files are removed. The SDK's native worker and distribution jobs provide the
+platform-specific runtime evidence.

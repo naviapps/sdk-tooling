@@ -1,7 +1,7 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_notices, capture_snapshot, native_output_inventory,
-    prepare_native_from_workspace, read_workspace_lock, require_remote_source,
-    run_installed_consumer, run_windows_rust_admission, support_inputs, verify_retained,
+    PackageRequest, Result, capture_notices, capture_snapshot, check_windows_rust, clean_builds,
+    installed_consumer_cli, native_output_inventory, prepare_native_from_workspace,
+    read_workspace_lock, require_remote_source, support_inputs, verify_retained,
     verify_selected_notices_from_workspace,
 };
 use serde::Deserialize;
@@ -37,6 +37,18 @@ fn notice_directory(directory: &OsStr) -> Result<&str> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, arguments @ ..] = args.as_slice()
+        && command == "rust-c-consumers"
+    {
+        return installed_consumer_cli(arguments.iter().cloned());
+    }
+
+    if let [command, root, paths @ ..] = args.as_slice()
+        && command == "clean-builds"
+        && !paths.is_empty()
+    {
+        return clean_builds(Path::new(root), paths);
+    }
     if let [command, directory] = args.as_slice()
         && command == "native-output-inventory"
     {
@@ -46,17 +58,15 @@ fn run() -> Result<()> {
         writeln!(stdout)?;
         return Ok(());
     }
-    if matches!(args.as_slice(), [command] if command == "windows-rust") {
-        return run_windows_rust_admission(io::stdin().lock(), io::stdout().lock());
+    if let [command, root, options @ ..] = args.as_slice()
+        && command == "windows-rust-check"
+    {
+        return check_windows_rust(Path::new(root), options);
     }
-    if let [command, root, tooling_root, rust_root] = args.as_slice()
+    if let [command, root] = args.as_slice()
         && command == "support-inputs"
     {
-        let inputs = support_inputs(
-            Path::new(root),
-            Path::new(tooling_root),
-            Path::new(rust_root),
-        )?;
+        let inputs = support_inputs(Path::new(root), &env::current_exe()?.canonicalize()?)?;
         let mut stdout = io::stdout().lock();
         serde_json::to_writer(&mut stdout, &inputs)?;
         writeln!(stdout)?;
@@ -80,8 +90,8 @@ fn run() -> Result<()> {
                 "[verify-selected-notices | capture notice-directory | ",
                 "snapshot [notice-directory] | ",
                 "prepare-native [notice-directory]] < request.json\n",
-                "       sdk-cargo-registry windows-rust < requests.jsonl\n",
-                "       sdk-cargo-registry support-inputs sdk-root tooling-root rust-root",
+                "       sdk-cargo-registry windows-rust-check sdk-root [options]\n",
+                "       sdk-cargo-registry support-inputs sdk-root",
             )
             .into());
         }
@@ -136,15 +146,6 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    if env::args_os().skip(1).eq(["installed-consumer-run"]) {
-        return match run_installed_consumer(io::stdin().lock(), io::stdout().lock()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(2)
-            }
-        };
-    }
     if let Err(error) = run() {
         eprintln!("Registry notices: {error}");
         return ExitCode::FAILURE;

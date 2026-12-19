@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use render::{Renderer, module_map};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -49,23 +50,28 @@ struct Context {
 }
 
 impl Context {
-    fn executable(&self, root: &Path) -> Result<PathBuf, Error> {
+    fn executable(
+        &self,
+        root: &Path,
+        environment: &BTreeMap<OsString, OsString>,
+    ) -> Result<PathBuf, Error> {
         if let Some(executable) = &self.cbindgen {
             return Ok(std::path::absolute(executable)?);
         }
         let pins = pinned_tools::read_pins(root)?;
-        pinned_tools::resolve(root, &pins, "cbindgen", "cargo:cbindgen")
+        pinned_tools::resolve(root, &pins, "cbindgen", "cargo:cbindgen", environment)
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Product {
-    ffi: String,
-    package: String,
-    module: String,
-    prefix: String,
-    umbrella: bool,
+/// A native declaration product rooted in a caller's Cargo checkout.
+pub struct Product {
+    pub ffi: String,
+    pub package: String,
+    pub module: String,
+    pub prefix: String,
+    pub umbrella: bool,
 }
 
 impl Product {
@@ -121,9 +127,27 @@ impl Product {
 }
 
 #[derive(Serialize)]
-struct Declarations {
-    header: String,
-    module_map: String,
+/// Portable C header and Clang module map generated for one product.
+pub struct Declarations {
+    pub header: String,
+    pub module_map: String,
+}
+
+/// Render a project's native declarations with its pinned generator.
+pub fn render_declarations(
+    root: &Path,
+    cbindgen: Option<PathBuf>,
+    product: Product,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<Declarations, Error> {
+    product.validate()?;
+    let root = root.canonicalize()?;
+    let context = Context {
+        root: root.clone(),
+        cbindgen,
+    };
+    let executable = context.executable(&root, environment)?;
+    product.portable(&root, &mut Renderer::new(&root, &executable, environment))
 }
 
 /// Runs the standalone command-line tool.
@@ -145,10 +169,12 @@ fn execute(arguments: Arguments) -> Result<(), Error> {
         }
         Operation::Render { context } => {
             let product: Product = serde_json::from_reader(io::stdin().lock())?;
-            product.validate()?;
-            let root = context.root.canonicalize()?;
-            let executable = context.executable(&root)?;
-            let declarations = product.portable(&root, &mut Renderer::new(&root, &executable))?;
+            let declarations = render_declarations(
+                &context.root,
+                context.cbindgen,
+                product,
+                &std::env::vars_os().collect(),
+            )?;
             let mut output = io::stdout().lock();
             serde_json::to_writer(&mut output, &declarations)?;
             output.write_all(b"\n")?;
@@ -178,8 +204,9 @@ fn stage(context: &Context, products: Vec<Product>, verify: bool) -> Result<(), 
             .into());
         }
     }
-    let executable = context.executable(&root)?;
-    let mut renderer = Renderer::new(&root, &executable);
+    let environment = std::env::vars_os().collect();
+    let executable = context.executable(&root, &environment)?;
+    let mut renderer = Renderer::new(&root, &executable, &environment);
     let mut outputs = BTreeMap::new();
     let mut bundled = BTreeMap::new();
     for product in products {

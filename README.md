@@ -1,10 +1,11 @@
 # SDK tooling
 
-Developer tools for native SDK build, packaging and consumer verification.
-The CLI uses standard-library Python. Rust helpers select Cargo dependency
-graphs, verify registry snapshots and compiler provenance, and inspect macOS
-framework libraries and Windows DLLs.
-Consumers can use the prepared SDK packages directly.
+Developer tools for Rust SDK source checks, distribution and consumer verification,
+with reusable native build and inspection helpers for applications.
+The native Rust CLI checks distribution plans, Cargo dependency graphs,
+registry notices, and installed Rust consumers. Rust libraries and helpers
+also support compiler provenance, macOS frameworks, and Windows DLL inspection.
+SDK consumers can depend on their Cargo packages directly.
 
 ## Documentation
 
@@ -12,45 +13,33 @@ Consumers can use the prepared SDK packages directly.
 - [Configure distribution and find its artifacts][hosted distribution]
 - [Build and verify SDK packages on Windows on Arm](#windows-on-arm)
 - [Verify installed Rust consumers][consumer verification]
-- [Recover artifacts after a failed replacement][artifact recovery]
+- [Build and inspect application-owned native artifacts][native helpers]
 
 ## Use a pinned revision
 
-Install uv. SDK Tooling requires Python 3.13 or newer and has no third-party
-Python runtime dependencies. Replace `FULL_COMMIT_SHA` with a reviewed Tooling
-commit. Use `uvx` for a one-off command from the SDK checkout.
+Install the Rust toolchain declared by the selected Tooling revision. Replace
+`FULL_COMMIT_SHA` with a reviewed Tooling commit. Install the native CLI with
+Cargo from Git:
 
 ```sh
-uvx --from "git+https://github.com/naviapps/sdk-tooling.git@FULL_COMMIT_SHA" sdk-tooling --help
+cargo install --locked --git https://github.com/naviapps/sdk-tooling.git --rev FULL_COMMIT_SHA sdk-tooling
 ```
 
-Install that revision to run the reference's `sdk-tooling` commands directly.
-
-```sh
-uv tool install "git+https://github.com/naviapps/sdk-tooling.git@FULL_COMMIT_SHA"
-```
-
-If the tool directory is missing from `PATH`, run `uv tool update-shell` and
-open a new terminal. Verify the installation with `sdk-tooling --help`.
+Put Cargo's bin directory on `PATH`. Verify the installation with
+`sdk-tooling --help`.
 
 The CLI reads `sdk-tooling.toml` in the working directory. To try it in a
 new directory, save this file as `sdk-tooling.toml`:
 
 ```toml
 [distribution.macos]
-commands = [["python", "check.py"]]
+commands = [["cargo", "--version"]]
 
 [distribution.windows]
-commands = [["python", "check.py"]]
+commands = [["cargo", "--version"]]
 
 [distribution.linux]
-commands = [["python", "check.py"]]
-```
-
-Save a check next to it as `check.py`:
-
-```python
-print("SDK check ran")
+commands = [["cargo", "--version"]]
 ```
 
 ```sh
@@ -59,9 +48,9 @@ sdk-tooling distribution check
 ```
 
 Replace the example commands with your SDK's checks. Add
-[native products][native products] and [consumer checks][consumer verification]
-for the packages you ship. `distribution check` runs the current host's
-[declared commands][distribution CLI] in the working directory.
+[consumer checks][consumer verification] for the packages you ship.
+`distribution check` runs the current host's [declared commands][distribution CLI]
+in the working directory.
 
 ## Developer bootstrap
 
@@ -77,7 +66,7 @@ mise run check
 ```
 
 `mise install` may download the pinned tools. `mise run check` selects the pinned
-Python and Rust and tests both command paths without third-party Python dependencies.
+Rust compiler and verifies the workspace.
 
 The [CI workflow][checks workflow] also runs these tests on standard
 macOS ARM64 and Windows x64 runners.
@@ -87,9 +76,10 @@ After changing a workflow's action dependencies, regenerate its
 Run `gh actions-lock --verify` to check it.
 
 Use `mise run clean` in this tooling checkout. For an SDK checkout, follow its
-contributor guide for local build outputs. Finish local builds and tests before
-cleaning. The cleaner preserves native build recovery directories and acquires
-native publisher locks before removing output.
+contributor guide for local build outputs. `sdk-tooling clean target` removes
+a declared build tree ignored by a tracked `.gitignore`. Finish local builds
+and tests before cleaning. The cleaner preserves native build recovery
+directories and acquires native publisher locks before removing output.
 
 ## SDK distribution
 
@@ -122,41 +112,22 @@ Use the SDK's contributor setup and pinned tools. Select the targets required
 by its distribution plan and fetch locked Cargo dependencies for offline checks.
 The [shared source workflow] runs the SDK's checks on GitHub-hosted runners.
 
-### Shared macOS frameworks
-
-Use the installed CLI from the same environment as the cache consumer, before
-entering the SDK's mise environment. Set the same absolute private cache
-directory and SDK package name for both checkouts.
-
-```sh
-SDK_MACOS_FRAMEWORK_CACHE=/absolute/path/to/private-cache \
-  sdk-tooling prepare-macos-source /path/to/sdk \
-  --package example-sdk --revision FULL_SDK_COMMIT
-```
-
-The command selects the checkout's pinned producer and verifies the framework
-on each reuse. A cold checkout with matching tools and settings can reuse the
-published framework and receipt. Use `--product <id>` to prepare one declared
-macOS product. Reuse requires the same product selection.
-
 ### Windows on Arm
 
 For local x64 builds on Windows 11 ARM64, follow the [shared Windows setup]
-and run the `mise run sdk-tooling -- python` command documented by the SDK.
-Run the declared Windows plan on its required fixture with
+and the SDK's documented fixture command. Run its declared Windows plan with
 `sdk-tooling distribution check`.
 
 ## SDK repository layout
 
-Use the language conventions for Swift targets, Rust package tests and optional
-web bindings. Keep installed consumers in `fixtures/consumers` and live platform
-checks in `fixtures/acceptance`. Declare SDK-specific packaging and verification
-in `[distribution]`.
+Follow Cargo workspace and package conventions. Keep installed consumers
+in `fixtures/consumers` and live platform checks in `fixtures/acceptance`.
+Declare SDK-specific packaging and verification in `[distribution]`.
 
-Ignore generated output including `.native-build`, `Artifacts` and `target`.
+Ignore generated output including `.native-build` and `target`.
 Preserve active native build locks during cleanup. `ThirdParty` retains originals
 absent from locked Cargo archives and any SDK-specific notice inputs. SDK Tooling
-ships [shared Rust release snapshots](sdk_tooling/rust-notices/) for pinned runtime notices.
+ships [shared Rust release snapshots](resources/rust-notices/) for pinned runtime notices.
 
 ## Ownership boundaries
 
@@ -171,8 +142,7 @@ SDK Tooling is available under the [MIT License](LICENSE).
 [quality checks]: https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.md#quality-checks
 [hosted distribution]: https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.md#hosted-distribution
 [consumer verification]: https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.md#consumer-verification
-[artifact recovery]: https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.md#recover-previous-artifacts
-[native products]: https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.md#macos-builder-specifications
+[native helpers]: https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.md#native-artifacts-and-provenance
 [distribution CLI]: https://github.com/naviapps/sdk-tooling/blob/main/docs/REFERENCE.md#distribution-cli
 [checks workflow]: https://github.com/naviapps/sdk-tooling/blob/main/.github/workflows/check.yml
 [distribution workflow]: https://github.com/naviapps/sdk-tooling/blob/main/.github/workflows/check-sdk-distribution.yml

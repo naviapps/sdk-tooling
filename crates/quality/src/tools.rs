@@ -53,7 +53,13 @@ impl<'a> Tools<'a> {
         }
         let command = match self.source {
             ToolSource::Mise => from_mise(self.root, name)?,
-            ToolSource::Path => pinned_tools::resolve(self.root, self.pins()?, name, setting)?,
+            ToolSource::Path => pinned_tools::resolve(
+                self.root,
+                self.pins()?,
+                name,
+                setting,
+                &std::env::vars_os().collect(),
+            )?,
         };
         self.commands.insert(key, command.clone());
         Ok(command)

@@ -568,10 +568,16 @@ pub fn inspect_signed_framework(
     header: impl Read,
     contract: FrameworkContract<'_>,
     expected_abi: Option<u32>,
+    environment: &std::collections::BTreeMap<OsString, OsString>,
 ) -> Result<u32, String> {
-    inspect_signed_framework_matching(library, framework, header, contract, |version| {
-        expected_abi.is_none_or(|expected| expected == version)
-    })
+    inspect_signed_framework_matching(
+        library,
+        framework,
+        header,
+        contract,
+        |version| expected_abi.is_none_or(|expected| expected == version),
+        environment,
+    )
 }
 
 fn inspect_signed_framework_matching(
@@ -580,6 +586,7 @@ fn inspect_signed_framework_matching(
     header: impl Read,
     contract: FrameworkContract<'_>,
     abi_matches: impl FnOnce(u32) -> bool,
+    environment: &std::collections::BTreeMap<OsString, OsString>,
 ) -> Result<u32, String> {
     let root = framework
         .canonicalize()
@@ -592,14 +599,19 @@ fn inspect_signed_framework_matching(
     if !abi_matches(version) {
         return Err("Native ABI receipt differs from the public headers".into());
     }
-    verify_framework_signature(&root)?;
+    verify_framework_signature(&root, environment)?;
     Ok(version)
 }
 
-fn verify_framework_signature(framework: &Path) -> Result<(), String> {
+fn verify_framework_signature(
+    framework: &Path,
+    environment: &std::collections::BTreeMap<OsString, OsString>,
+) -> Result<(), String> {
     let result = Command::new("codesign")
         .args(["--verify", "--strict"])
         .arg(framework)
+        .env_clear()
+        .envs(environment)
         .output()
         .map_err(|error| format!("Cannot verify the native framework signature: {error}"))?;
     if !result.status.success() {
@@ -613,9 +625,14 @@ fn verify_framework_signature(framework: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn run_framework_tool(command: &mut Command) -> Result<(), String> {
+fn run_framework_tool(
+    command: &mut Command,
+    environment: &std::collections::BTreeMap<OsString, OsString>,
+) -> Result<(), String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let result = command
+        .env_clear()
+        .envs(environment)
         .output()
         .map_err(|error| format!("Cannot run {program}: {error}"))?;
     if !result.status.success() {
@@ -644,16 +661,21 @@ fn write_framework_member(path: &Path, input: &mut impl Read) -> io::Result<()> 
     Ok(())
 }
 
+/// Assemble and sign a universal framework from verified caller-supplied slices.
+/// Input contains the length-prefixed header, module map, plist and notice bytes.
 #[cfg(target_os = "macos")]
-fn assemble_xcframework(arguments: &[OsString]) -> Result<(), String> {
+pub fn assemble_xcframework(
+    output: &Path,
+    work: &Path,
+    module: &OsStr,
+    libraries: [&Path; 2],
+    headers: &[&OsStr],
+    mut input: impl Read,
+    environment: &std::collections::BTreeMap<OsString, OsString>,
+) -> Result<(), String> {
     use std::os::unix::fs::symlink;
 
-    let [_, output, work, module, arm64, x86_64, headers @ ..] = arguments else {
-        return Err("Usage: sdk-macos-inspector --assemble-xcframework OUTPUT WORK MODULE ARM64 X86_64 [HEADER ...]".into());
-    };
     let module = c_header::identifier(module).ok_or("A C module name is required")?;
-    let output = Path::new(output);
-    let work = Path::new(work);
     for directory in [work, output.parent().unwrap_or(Path::new(""))] {
         if !directory.is_absolute()
             || !directory.is_dir()
@@ -697,7 +719,6 @@ fn assemble_xcframework(arguments: &[OsString]) -> Result<(), String> {
             framework.join(module),
         )?;
 
-        let mut input = io::stdin().lock();
         for name in headers {
             let header = version.join("Headers").join(name);
             fs::create_dir_all(header.parent().expect("header has a parent"))?;
@@ -723,15 +744,20 @@ fn assemble_xcframework(arguments: &[OsString]) -> Result<(), String> {
     run_framework_tool(
         Command::new("xcrun")
             .args(["lipo", "-create"])
-            .args([arm64, x86_64])
+            .args(libraries)
             .arg("-output")
             .arg(&library),
+        environment,
     )?;
-    run_framework_tool(Command::new("xcrun").args(["strip", "-S"]).arg(&library))?;
+    run_framework_tool(
+        Command::new("xcrun").args(["strip", "-S"]).arg(&library),
+        environment,
+    )?;
     run_framework_tool(
         Command::new("codesign")
             .args(["--force", "--sign", "-", "--timestamp=none"])
             .arg(&framework),
+        environment,
     )?;
     run_framework_tool(
         Command::new("xcodebuild")
@@ -739,6 +765,7 @@ fn assemble_xcframework(arguments: &[OsString]) -> Result<(), String> {
             .arg(framework)
             .arg("-output")
             .arg(output),
+        environment,
     )
 }
 
@@ -748,7 +775,19 @@ fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
         .first()
         .is_some_and(|mode| mode == "--assemble-xcframework")
     {
-        return assemble_xcframework(arguments);
+        let [_, output, work, module, arm64, x86_64, headers @ ..] = arguments else {
+            return Err("Usage: sdk-macos-inspector --assemble-xcframework OUTPUT WORK MODULE ARM64 X86_64 [HEADER ...]".into());
+        };
+        let headers: Vec<_> = headers.iter().map(OsString::as_os_str).collect();
+        return assemble_xcframework(
+            Path::new(output),
+            Path::new(work),
+            module,
+            [Path::new(arm64), Path::new(x86_64)],
+            &headers,
+            io::stdin().lock(),
+            &env::vars_os().collect(),
+        );
     }
     let version = match arguments {
         [mode, library, minimum, install, prefix, abi_macro] if mode == "--inspect-c-header" => {
@@ -780,6 +819,7 @@ fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
                     expected_abi.is_empty()
                         || expected_abi.to_str().and_then(|value| value.parse().ok()) == Some(version)
                 },
+                &env::vars_os().collect(),
             )
         }
         [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO".into()),

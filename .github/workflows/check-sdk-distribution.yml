@@ -28,27 +28,25 @@ env:
 jobs:
   plan:
     name: Read the distribution plan
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       repository: ${{ steps.source.outputs.repository }}
       platforms: ${{ steps.plan.outputs.platforms }}
       tooling-revision: ${{ steps.plan.outputs.revision }}
-      xcframeworks: ${{ steps.plan.outputs.xcframeworks }}
-      windows-cbindgen: ${{ steps.plan.outputs.windows-cbindgen }}
-      windows-rust: ${{ steps.plan.outputs.windows-rust }}
     steps:
       - name: Check out the dispatcher
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: dispatcher
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.15.2"
+      - name: Select dispatcher Rust toolchain
+        working-directory: dispatcher
+        run: rustup show
       - name: Validate the requested source identity
         id: source
-        run: python3 -I -B dispatcher/ci/check_distribution.py identity "$SDK_NAME" "$SDK_REVISION"
+        working-directory: dispatcher
+        run: cargo run --quiet --locked --target host-tuple -p sdk-tooling -- hosted identity "$SDK_NAME" "$SDK_REVISION"
       - name: Check out the candidate SDK
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,8 +62,8 @@ jobs:
           persist-credentials: false
       - name: Read the verified SDK plan
         id: plan
-        working-directory: sdk
-        run: python3 -I -B ../dispatcher/ci/check_distribution.py plan "$SDK_NAME" "$SDK_REVISION"
+        working-directory: dispatcher
+        run: cargo run --quiet --locked --target host-tuple -p sdk-tooling -- hosted --root ../sdk plan "$SDK_NAME" "$SDK_REVISION"
 
   distribution:
     name: Distribution
@@ -81,6 +79,3 @@ jobs:
       revision: ${{ inputs.revision }}
       tooling-revision: ${{ needs.plan.outputs.tooling-revision }}
       platform: ${{ matrix.platform }}
-      xcframeworks: ${{ matrix.platform == 'macos' && needs.plan.outputs.xcframeworks == 'true' }}
-      windows-cbindgen: ${{ needs.plan.outputs.windows-cbindgen }}
-      windows-rust: ${{ needs.plan.outputs.windows-rust }}

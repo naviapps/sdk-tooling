@@ -1,12 +1,10 @@
 //! Plan the SDK's declared Windows Rust verification and admit its evidence.
 
 use crate::{
-    Result, check_relative_path, git_checkout,
-    git_consumer::{Pin, resolve_pinned_checkouts},
+    Result, check_relative_path,
+    git_consumer::{Pin, git_pins, resolve_pinned_checkouts},
     graph::CargoMetadata,
-    is_link,
-    remote::require_canonical_git_url,
-    sha256_hex, support_inputs,
+    is_link, sha256_hex, support_inputs,
     workspace::input_file,
 };
 use serde::Deserialize;
@@ -14,46 +12,18 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, Write},
     path::{Path, PathBuf},
 };
 use toml::Table;
 
+mod driver;
 mod inputs;
+pub use driver::check_windows_rust;
 mod schedule;
 
 const MANIFEST: &str = "sdk-tooling.toml";
 const TARGET: &str = "x86_64-pc-windows-msvc";
 const SOURCE_CHANGED: &str = "Windows Rust sources or tools changed during acceptance";
-
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
-enum Request {
-    Plan {
-        root: PathBuf,
-        workspace: PathBuf,
-        tooling_root: PathBuf,
-        rust_root: PathBuf,
-        options: Options,
-    },
-    CaptureSource {
-        root: PathBuf,
-    },
-    VerifyGitSources {
-        cargo_metadata: CargoMetadata,
-        git: PathBuf,
-    },
-    VerifySupport {},
-    CaptureConsumer {},
-    CaptureFixtures {},
-    NextFixture {
-        output: Option<PathBuf>,
-    },
-    Finish {
-        output: PathBuf,
-        context: ReceiptContext,
-    },
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,8 +101,7 @@ struct AdmittedPlan {
 }
 
 struct SupportInputs {
-    tooling_root: PathBuf,
-    rust_root: PathBuf,
+    executable: PathBuf,
     hashes: BTreeMap<String, String>,
 }
 
@@ -157,16 +126,6 @@ struct Probe {
     arguments: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct WorkspaceManifest {
-    workspace: Workspace,
-}
-
-#[derive(Deserialize)]
-struct Workspace {
-    dependencies: BTreeMap<String, toml::Value>,
-}
-
 #[derive(Default)]
 struct Acceptance {
     admitted: Option<AdmittedPlan>,
@@ -185,92 +144,30 @@ struct SourceInputs {
     git_sources: BTreeMap<String, String>,
 }
 
-#[doc(hidden)]
-pub fn run_windows_rust_admission(input: impl BufRead, mut output: impl Write) -> Result<()> {
-    let mut acceptance = Acceptance::default();
-    for line in input.split(b'\n') {
-        let result = serde_json::from_slice(&line?)
-            .map_err(Into::into)
-            .and_then(|request| acceptance.request(request));
-        let failed = result.is_err();
-        let response = match result {
-            Ok(result) => json!({ "result": result }),
-            Err(error) => json!({ "error": error.to_string() }),
-        };
-        serde_json::to_writer(&mut output, &response)?;
-        writeln!(output)?;
-        output.flush()?;
-        if failed {
-            break;
-        }
-    }
-    Ok(())
-}
-
 impl Acceptance {
-    fn request(&mut self, request: Request) -> Result<Value> {
-        match request {
-            Request::Plan {
+    fn admit(
+        root: PathBuf,
+        workspace: PathBuf,
+        executable: PathBuf,
+        options: Options,
+    ) -> Result<Self> {
+        let manifest = read_input(&root, MANIFEST)?;
+        let normalized = normalized_manifest(&manifest)?;
+        let plan = plan(&normalized, options)?;
+        let hashes = support_inputs(&root, &executable)?;
+        if hashes.get(MANIFEST) != Some(&sha256_hex(&manifest)) {
+            return Err(SOURCE_CHANGED.into());
+        }
+        Ok(Self {
+            admitted: Some(AdmittedPlan {
+                plan,
                 root,
                 workspace,
-                tooling_root,
-                rust_root,
-                options,
-            } => {
-                let manifest = read_input(&root, MANIFEST)?;
-                let normalized = normalized_manifest(&manifest)?;
-                let plan = plan(&normalized, options)?;
-                let hashes = support_inputs(&root, &tooling_root, &rust_root)?;
-                if hashes.get(MANIFEST) != Some(&sha256_hex(&manifest)) {
-                    return Err(SOURCE_CHANGED.into());
-                }
-                let build = (!matches!(&plan.fixtures, Fixtures::Probes { run } if run.is_empty()))
-                    .then(|| {
-                        json!({
-                            "selection": plan.build,
-                            "target_dir": workspace.join("target"),
-                            "static_crt": plan.static_crt,
-                        })
-                    });
-                let response = json!({
-                    "name": plan.name,
-                    "check": plan.check,
-                    "build": build,
-                    "disable_incremental": plan.disable_incremental,
-                    "detached_source": plan.detached_source,
-                    "consumer_report": plan.run_consumer.then(|| inputs::consumer_report(&workspace)),
-                });
-                let admitted = AdmittedPlan {
-                    plan,
-                    root,
-                    workspace,
-                    normalized_sha256: sha256_hex(normalized.as_bytes()),
-                    support: SupportInputs {
-                        tooling_root,
-                        rust_root,
-                        hashes,
-                    },
-                };
-                *self = Self {
-                    admitted: Some(admitted),
-                    ..Self::default()
-                };
-                Ok(response)
-            }
-            Request::CaptureSource { root } => self.capture_source(root),
-            Request::VerifyGitSources {
-                cargo_metadata,
-                git,
-            } => self.verify_git_sources(&cargo_metadata, &git),
-            Request::VerifySupport {} => {
-                self.admitted()?.verify_support()?;
-                Ok(Value::Null)
-            }
-            Request::CaptureConsumer {} => self.capture_consumer(),
-            Request::CaptureFixtures {} => self.capture_fixtures(),
-            Request::NextFixture { output } => self.next_fixture(output.as_deref()),
-            Request::Finish { output, context } => self.finish(&output, context),
-        }
+                normalized_sha256: sha256_hex(normalized.as_bytes()),
+                support: SupportInputs { executable, hashes },
+            }),
+            ..Self::default()
+        })
     }
 
     fn admitted(&self) -> Result<&AdmittedPlan> {
@@ -279,7 +176,7 @@ impl Acceptance {
             .ok_or("Admit the Windows Rust plan first".into())
     }
 
-    fn capture_source(&mut self, root: PathBuf) -> Result<Value> {
+    fn capture_source(&mut self, root: PathBuf) -> Result<bool> {
         let admitted = self.admitted()?;
         admitted.verify_support()?;
         let plan = &admitted.plan;
@@ -299,10 +196,10 @@ impl Acceptance {
             pending_git_pins,
             git_sources: BTreeMap::new(),
         });
-        Ok(json!({ "needs_metadata": needs_metadata }))
+        Ok(needs_metadata)
     }
 
-    fn verify_git_sources(&mut self, cargo: &CargoMetadata, git: &Path) -> Result<Value> {
+    fn verify_git_sources(&mut self, cargo: &CargoMetadata, git: &Path) -> Result<()> {
         let source = self
             .source
             .as_mut()
@@ -322,7 +219,7 @@ impl Acceptance {
             .into_iter()
             .map(|(name, pin)| (name, pin.rev))
             .collect();
-        Ok(Value::Null)
+        Ok(())
     }
 
     fn verified_source(&self) -> Result<&SourceInputs> {
@@ -345,14 +242,14 @@ impl Acceptance {
         Ok(source)
     }
 
-    fn capture_consumer(&mut self) -> Result<Value> {
+    fn capture_consumer(&mut self) -> Result<()> {
         let admitted = self.admitted()?;
         self.verified_source()?;
         if !admitted.plan.run_consumer || self.consumer.is_some() {
             return Err("Expected a pending Windows Rust consumer check".into());
         }
         self.consumer = Some(inputs::ConsumerEvidence::capture(&admitted.workspace)?);
-        Ok(Value::Null)
+        Ok(())
     }
 
     fn consumer_evidence(&self, plan: &Plan) -> Result<Option<&inputs::ConsumerEvidence>> {
@@ -365,7 +262,7 @@ impl Acceptance {
             .transpose()
     }
 
-    fn capture_fixtures(&mut self) -> Result<Value> {
+    fn capture_fixtures(&mut self) -> Result<Option<bool>> {
         let admitted = self.admitted()?;
         self.verified_source()?;
         let plan = &admitted.plan;
@@ -391,13 +288,13 @@ impl Acceptance {
         };
         self.next_fixture = run.map(|_| 0);
         self.fixtures = Some(fixtures);
-        Ok(run.map_or(
-            Value::Null,
-            |needs_output| json!({ "needs_output": needs_output }),
-        ))
+        Ok(run)
     }
 
-    fn next_fixture(&mut self, output: Option<&Path>) -> Result<Value> {
+    fn next_scheduled_fixture(
+        &mut self,
+        output: Option<&Path>,
+    ) -> Result<Option<schedule::Command>> {
         let index = self
             .next_fixture
             .ok_or("Prepare the Windows Rust fixtures first")?;
@@ -412,13 +309,13 @@ impl Acceptance {
             inventory.verify_unchanged()?;
             self.fixture_output = output.map(Path::to_owned);
             self.next_fixture = Some(index + 1);
-            return Ok(serde_json::to_value(command)?);
+            return Ok(Some(command));
         }
         if let Some(output) = output {
             self.desktop_report = Some(inputs::desktop_report(&output.join("desktop"))?);
         }
         self.next_fixture = None;
-        Ok(Value::Null)
+        Ok(None)
     }
 
     fn fixtures(&self) -> Result<&inputs::FixtureInventory> {
@@ -427,7 +324,7 @@ impl Acceptance {
             .ok_or("Capture the Windows Rust fixture executables first".into())
     }
 
-    fn finish(&self, output: &Path, context: ReceiptContext) -> Result<Value> {
+    fn finish(&self, output: &Path, context: ReceiptContext) -> Result<PathBuf> {
         if self.next_fixture.is_some() {
             return Err("Complete the Windows Rust fixtures first".into());
         }
@@ -513,15 +410,14 @@ impl Acceptance {
             fields.insert("rustConsumer".into(), Value::Null);
         }
         inputs::publish_receipt(output, &filename, &Value::Object(fields))?;
-        Ok(serde_json::to_value(output.join(filename))?)
+        Ok(output.join(filename))
     }
 }
 
 impl AdmittedPlan {
     fn verify_support(&self) -> Result<()> {
         let support = &self.support;
-        if support_inputs(&self.root, &support.tooling_root, &support.rust_root)? != support.hashes
-        {
+        if support_inputs(&self.root, &support.executable)? != support.hashes {
             return Err(SOURCE_CHANGED.into());
         }
         Ok(())
@@ -743,33 +639,6 @@ fn plan(text: &str, options: Options) -> Result<Plan> {
         rust_consumer: declaration.rust_consumer,
         run_consumer: declaration.rust_consumer && !options.workspace_only,
     })
-}
-
-fn git_pins(root: &Path, packages: &[String]) -> Result<BTreeMap<String, Pin>> {
-    if packages.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let declarations: WorkspaceManifest = toml::from_slice(&read_input(root, "Cargo.toml")?)
-        .map_err(|_| "Select Git packages declared in Cargo workspace.dependencies")?;
-    packages
-        .iter()
-        .map(|name| {
-            let declared = declarations
-                .workspace
-                .dependencies
-                .get(name)
-                .ok_or("Select Git packages declared in Cargo workspace.dependencies")?;
-            let pin: Pin = declared
-                .clone()
-                .try_into()
-                .map_err(|_| "Workspace Git dependencies must declare their URL and revision")?;
-            if !git_checkout::is_commit_id(&pin.rev) {
-                return Err("Cargo Git dependencies require full immutable revisions".into());
-            }
-            require_canonical_git_url(&pin.git)?;
-            Ok((name.clone(), pin))
-        })
-        .collect()
 }
 
 fn lower_hex(value: &str, length: usize) -> bool {
