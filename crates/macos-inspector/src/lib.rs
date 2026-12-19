@@ -1,4 +1,4 @@
-//! Assemble macOS frameworks and inspect Mach-O images, C headers and compiler inputs.
+//! Assemble macOS frameworks and inspect Mach-O images and C headers.
 
 use std::{
     collections::BTreeSet,
@@ -6,7 +6,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitCode},
 };
 
@@ -647,30 +647,27 @@ fn run_framework_tool(
 }
 
 #[cfg(target_os = "macos")]
-fn write_framework_member(path: &Path, input: &mut impl Read) -> io::Result<()> {
-    let mut length = [0; 8];
-    input.read_exact(&mut length)?;
-    let length = u64::from_le_bytes(length);
-    let mut file = fs::File::create_new(path)?;
-    if io::copy(&mut input.take(length), &mut file)? != length {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "Truncated framework member",
-        ));
-    }
-    Ok(())
+fn write_framework_member(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::File::create_new(path)?.write_all(bytes)
+}
+
+/// Public headers and metadata to include in a universal macOS framework.
+#[cfg(target_os = "macos")]
+pub struct FrameworkMembers<'a> {
+    pub headers: &'a [(&'a OsStr, &'a [u8])],
+    pub module_map: &'a [u8],
+    pub info_plist: &'a [u8],
+    pub notices: &'a [u8],
 }
 
 /// Assemble and sign a universal framework from verified caller-supplied slices.
-/// Input contains the length-prefixed header, module map, plist and notice bytes.
 #[cfg(target_os = "macos")]
 pub fn assemble_xcframework(
     output: &Path,
     work: &Path,
     module: &OsStr,
     libraries: [&Path; 2],
-    headers: &[&OsStr],
-    mut input: impl Read,
+    members: FrameworkMembers<'_>,
     environment: &std::collections::BTreeMap<OsString, OsString>,
 ) -> Result<(), String> {
     use std::os::unix::fs::symlink;
@@ -689,14 +686,16 @@ pub fn assemble_xcframework(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("Cannot check XCFramework output path: {error}")),
     }
-    let headers = headers
+    let headers = members
+        .headers
         .iter()
-        .map(|name| {
+        .map(|(name, bytes)| {
             name.to_str()
                 .filter(|name| {
                     !name.contains('\\')
                         && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
                 })
+                .map(|name| (name, *bytes))
                 .ok_or("Framework header names must be canonical relative paths")
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -719,23 +718,17 @@ pub fn assemble_xcframework(
             framework.join(module),
         )?;
 
-        for name in headers {
+        for (name, bytes) in headers {
             let header = version.join("Headers").join(name);
             fs::create_dir_all(header.parent().expect("header has a parent"))?;
-            write_framework_member(&header, &mut input)?;
+            write_framework_member(&header, bytes)?;
         }
-        for name in [
-            "Modules/module.modulemap",
-            "Resources/Info.plist",
-            "Resources/ThirdPartyNotices.txt",
+        for (name, bytes) in [
+            ("Modules/module.modulemap", members.module_map),
+            ("Resources/Info.plist", members.info_plist),
+            ("Resources/ThirdPartyNotices.txt", members.notices),
         ] {
-            write_framework_member(&version.join(name), &mut input)?;
-        }
-        if input.read(&mut [0])? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Unexpected framework input bytes",
-            ));
+            write_framework_member(&version.join(name), bytes)?;
         }
         Ok(())
     };
@@ -769,6 +762,68 @@ pub fn assemble_xcframework(
     )
 }
 
+#[cfg(target_os = "macos")]
+fn read_framework_member(input: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut length = [0; 8];
+    input.read_exact(&mut length)?;
+    let length = u64::from_le_bytes(length);
+    let mut bytes = Vec::new();
+    if input.take(length).read_to_end(&mut bytes)? as u64 != length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Truncated framework member",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn assemble_command(
+    output: &Path,
+    work: &Path,
+    module: &OsStr,
+    libraries: [&Path; 2],
+    names: &[OsString],
+    mut input: impl Read,
+) -> Result<(), String> {
+    let mut read_members = || -> io::Result<_> {
+        let headers = names
+            .iter()
+            .map(|_| read_framework_member(&mut input))
+            .collect::<io::Result<Vec<_>>>()?;
+        let module_map = read_framework_member(&mut input)?;
+        let info_plist = read_framework_member(&mut input)?;
+        let notices = read_framework_member(&mut input)?;
+        if input.read(&mut [0])? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unexpected framework input bytes",
+            ));
+        }
+        Ok((headers, module_map, info_plist, notices))
+    };
+    let (header_bytes, module_map, info_plist, notices) =
+        read_members().map_err(|error| format!("Cannot read framework members: {error}"))?;
+    let headers = names
+        .iter()
+        .zip(&header_bytes)
+        .map(|(name, bytes)| (name.as_os_str(), bytes.as_slice()))
+        .collect::<Vec<_>>();
+    assemble_xcframework(
+        output,
+        work,
+        module,
+        libraries,
+        FrameworkMembers {
+            headers: &headers,
+            module_map: &module_map,
+            info_plist: &info_plist,
+            notices: &notices,
+        },
+        &env::vars_os().collect(),
+    )
+}
+
 fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if arguments
@@ -778,15 +833,13 @@ fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
         let [_, output, work, module, arm64, x86_64, headers @ ..] = arguments else {
             return Err("Usage: sdk-macos-inspector --assemble-xcframework OUTPUT WORK MODULE ARM64 X86_64 [HEADER ...]".into());
         };
-        let headers: Vec<_> = headers.iter().map(OsString::as_os_str).collect();
-        return assemble_xcframework(
+        return assemble_command(
             Path::new(output),
             Path::new(work),
             module,
             [Path::new(arm64), Path::new(x86_64)],
-            &headers,
+            headers,
             io::stdin().lock(),
-            &env::vars_os().collect(),
         );
     }
     let version = match arguments {
@@ -824,402 +877,19 @@ fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
         }
         [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO".into()),
         [mode, ..] if mode == "--inspect-signed-framework" => Err("Usage: sdk-macos-inspector --inspect-signed-framework LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO FRAMEWORK EXPECTED_ABI".into()),
-        _ => Err("Expected --inspect-c-header, --inspect-signed-framework, --production-sources, --build-script-inputs, --native-inputs or --verify-clang-dependencies".into()),
+        _ => Err("Expected --inspect-c-header, --inspect-signed-framework or --assemble-xcframework".into()),
     }?;
     write!(io::stdout(), "{version}").map_err(|error| error.to_string())
-}
-
-fn rust_dependencies(text: &str) -> Result<Vec<String>, &'static str> {
-    let flattened = text.replace("\\\n", "");
-    let first = flattened
-        .lines()
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .unwrap_or_default();
-    let (_, dependencies) = first
-        .split_once(": ")
-        .ok_or("Rust dependency information has no dependency rule")?;
-    let words = dependency_words(dependencies);
-    if words.is_empty() {
-        return Err("Rust dependency information contains no sources");
-    }
-    Ok(words)
-}
-
-fn clang_dependencies(text: &str, target: &str) -> Result<Vec<String>, &'static str> {
-    let flattened = text.replace("\\\n", " ");
-    let (_, dependencies) = flattened
-        .trim_end_matches('\n')
-        .split_once(':')
-        .filter(|(name, dependencies)| *name == target && !dependencies.contains('\n'))
-        .ok_or("Expected one Clang dependency rule for the C consumer")?;
-    Ok(dependency_words(dependencies))
-}
-
-fn dependency_words(dependencies: &str) -> Vec<String> {
-    // Make rules use ASCII separators; Unicode whitespace can be part of a filename.
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut characters = dependencies.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character == '\\'
-            && let Some(escaped @ (' ' | '\\' | '#' | '\t')) = characters.peek().copied()
-        {
-            word.push(escaped);
-            characters.next();
-        } else if matches!(character, ' ' | '\t') {
-            if !word.is_empty() {
-                words.push(word.replace("$$", "$"));
-                word.clear();
-            }
-        } else {
-            word.push(character);
-        }
-    }
-    if !word.is_empty() {
-        words.push(word.replace("$$", "$"));
-    }
-    words
-}
-
-fn read_rule(path: &Path) -> io::Result<String> {
-    fs::read_to_string(path)
-        .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"))
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
-}
-
-enum SourceError {
-    Read(io::Error),
-    Invalid(&'static str),
-}
-
-impl From<io::Error> for SourceError {
-    fn from(error: io::Error) -> Self {
-        Self::Read(error)
-    }
-}
-
-fn canonical_source_path(path: &Path) -> io::Result<PathBuf> {
-    // A dep-info file can also mention absent generated or external paths.
-    // Resolve their existing ancestors before checking the source boundary.
-    match path.canonicalize() {
-        Ok(path) => Ok(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-                Ok(canonical_source_path(parent)?.join(name))
-            } else {
-                Err(error)
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn input_root(root: &Path, name: &OsStr) -> Result<PathBuf, SourceError> {
-    let invalid =
-        SourceError::Invalid("Build-script input root must be a canonical relative directory");
-    let name_bytes = name.as_encoded_bytes();
-    if name_bytes.iter().any(|byte| matches!(byte, b'\\' | b':'))
-        || name_bytes
-            .split(|&byte| byte == b'/')
-            .any(|part| matches!(part, b"" | b"." | b".."))
-    {
-        return Err(invalid);
-    }
-    let mut path = root.to_path_buf();
-    for part in Path::new(name).components() {
-        path.push(part);
-        let metadata = fs::symlink_metadata(&path).map_err(|_| {
-            SourceError::Invalid("Build-script input root must be an existing directory")
-        })?;
-        if metadata.is_symlink() {
-            return Err(SourceError::Invalid(
-                "Build-script input root contains a symlink",
-            ));
-        }
-        if !metadata.is_dir() {
-            return Err(SourceError::Invalid(
-                "Build-script input root must be an existing directory",
-            ));
-        }
-    }
-    Ok(path)
-}
-
-#[cfg(unix)]
-fn directory_ancestry(path: &Path) -> io::Result<Vec<Option<(u64, u64)>>> {
-    use std::os::unix::fs::MetadataExt;
-
-    path.ancestors()
-        .map(|ancestor| match fs::metadata(ancestor) {
-            Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        })
-        .collect()
-}
-
-fn overlaps_output(path: &Path, outputs: &[PathBuf]) -> io::Result<bool> {
-    let path = path.canonicalize()?;
-    if outputs
-        .iter()
-        .any(|output| path.starts_with(output) || output.starts_with(&path))
-    {
-        return Ok(true);
-    }
-    #[cfg(unix)]
-    {
-        // Filesystems can preserve different case spellings for one directory.
-        // Compare existing ancestors even if the output does not exist yet.
-        let sources = directory_ancestry(&path)?;
-        for output in outputs {
-            let outputs = directory_ancestry(output)?;
-            if sources[0].is_some() && outputs.contains(&sources[0])
-                || outputs[0].is_some() && sources.contains(&outputs[0])
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn write_build_script_inputs(
-    root: &Path,
-    target: &Path,
-    roots: &[OsString],
-    mut output: impl Write,
-) -> Result<(), SourceError> {
-    let root = root.canonicalize()?;
-    let outputs = [
-        Path::new(".git"),
-        Path::new("Artifacts"),
-        Path::new("target"),
-        Path::new(".native-build"),
-        target,
-    ]
-    .into_iter()
-    .map(|path| canonical_source_path(&root.join(path)))
-    .collect::<io::Result<Vec<_>>>()?;
-    let mut pending = Vec::new();
-    for name in roots {
-        let path = input_root(&root, name)?;
-        if overlaps_output(&path, &outputs)? {
-            return Err(SourceError::Invalid(
-                "Build-script input root overlaps repository metadata or output",
-            ));
-        }
-        pending.push(path);
-    }
-    let mut files = BTreeSet::new();
-    let mut directories = BTreeSet::new();
-    while let Some(path) = pending.pop() {
-        let relative = path
-            .strip_prefix(&root)
-            .expect("paths below the source root");
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.is_symlink() {
-            return Err(SourceError::Invalid(
-                "Build-script input tree contains a symlink",
-            ));
-        }
-        if metadata.is_dir() {
-            if directories.insert(relative.to_path_buf()) {
-                for entry in fs::read_dir(&path)? {
-                    pending.push(entry?.path());
-                }
-            }
-        } else if !metadata.is_file() {
-            return Err(SourceError::Invalid(
-                "Build-script input tree contains a non-regular file",
-            ));
-        } else if path.file_name() != Some(OsStr::new(".DS_Store")) {
-            files.insert(relative.to_path_buf());
-        }
-    }
-    write_input_members(b"f", files, &mut output)?;
-    write_input_members(b"d", directories, &mut output)?;
-    Ok(())
-}
-
-fn write_input_members(
-    kind: &[u8],
-    paths: BTreeSet<PathBuf>,
-    mut output: impl Write,
-) -> io::Result<()> {
-    for path in paths {
-        output.write_all(kind)?;
-        output.write_all(path.as_os_str().as_encoded_bytes())?;
-        output.write_all(b"\0")?;
-    }
-    Ok(())
-}
-
-fn production_sources(
-    root: &Path,
-    target: &Path,
-    required: &Path,
-    rules: &[OsString],
-) -> Result<BTreeSet<PathBuf>, SourceError> {
-    if rules.is_empty() {
-        return Err(SourceError::Invalid(
-            "Production dependency information requires rules",
-        ));
-    }
-    let root = root.canonicalize()?;
-    let target = canonical_source_path(&root.join(target))?;
-    let mut selected = BTreeSet::new();
-    for rule in rules {
-        let text = read_rule(&root.join(rule))?;
-        for word in rust_dependencies(&text).map_err(SourceError::Invalid)? {
-            let path = canonical_source_path(&root.join(word))?;
-            if let Ok(relative) = path.strip_prefix(&root)
-                && !path.starts_with(&target)
-            {
-                selected.insert(relative.to_path_buf());
-            }
-        }
-    }
-    if !selected.contains(required) {
-        return Err(SourceError::Invalid(
-            "Production dependency information omits the FFI root",
-        ));
-    }
-    Ok(selected)
-}
-
-fn write_production_sources(
-    root: &Path,
-    target: &Path,
-    required: &Path,
-    rules: &[OsString],
-    mut output: impl Write,
-) -> Result<(), SourceError> {
-    let mut paths = production_sources(root, target, required, rules)?
-        .into_iter()
-        .peekable();
-    while let Some(path) = paths.next() {
-        output.write_all(path.as_os_str().as_encoded_bytes())?;
-        if paths.peek().is_some() {
-            output.write_all(b"\0")?;
-        }
-    }
-    Ok(())
-}
-
-fn write_native_inputs(
-    root: &Path,
-    target: &Path,
-    required: &Path,
-    inputs: &[OsString],
-    mut output: impl Write,
-) -> Result<(), SourceError> {
-    let separator =
-        inputs
-            .iter()
-            .position(|argument| argument == "--")
-            .ok_or(SourceError::Invalid(
-                "Separate production dependency rules and build-script roots with --",
-            ))?;
-    let (rules, roots) = inputs.split_at(separator);
-    let sources = production_sources(root, target, required, rules)?;
-    // Emit a complete inventory only after both selectors have succeeded.
-    let mut scripts = Vec::new();
-    if !roots[1..].is_empty() {
-        write_build_script_inputs(root, target, &roots[1..], &mut scripts)?;
-    }
-    write_input_members(b"s", sources, &mut output)?;
-    output.write_all(&scripts)?;
-    Ok(())
-}
-
-fn verify_clang_sources(
-    target: &str,
-    client: &Path,
-    checkout: &Path,
-    header: &Path,
-) -> Result<(), SourceError> {
-    const INVALID_HEADER: SourceError = SourceError::Invalid(
-        "The C compiler must consume only the installed SDK header, not SDK sources",
-    );
-    let text = io::read_to_string(io::stdin())?;
-    let sources = clang_dependencies(&text, target).map_err(SourceError::Invalid)?;
-    let checkout = checkout.canonicalize()?;
-    let required = header.canonicalize()?;
-    let mut found = false;
-    for source in sources {
-        let path = client.join(source);
-        let resolved = path.canonicalize().map_err(|error| {
-            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-        })?;
-        if resolved.starts_with(&checkout) {
-            return Err(INVALID_HEADER);
-        }
-        found |= resolved == required;
-    }
-    if !found {
-        return Err(INVALID_HEADER);
-    }
-    io::stdout().write_all(required.as_os_str().as_encoded_bytes())?;
-    Ok(())
 }
 
 /// Entrypoint for Cargo and standalone `rustc` builds of this source.
 pub fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
-    let dependencies = match arguments.as_slice() {
-        [mode, target, client, checkout, header] if mode == "--verify-clang-dependencies" => {
-            verify_clang_sources(
-                target.to_str().unwrap_or_default(),
-                Path::new(client),
-                Path::new(checkout),
-                Path::new(header),
-            )
-        }
-        [mode, root, target, required, rules @ ..] if mode == "--production-sources" => {
-            write_production_sources(
-                Path::new(root),
-                Path::new(target),
-                Path::new(required),
-                rules,
-                io::stdout().lock(),
-            )
-        }
-        [mode, root, target, roots @ ..] if mode == "--build-script-inputs" => {
-            write_build_script_inputs(
-                Path::new(root),
-                Path::new(target),
-                roots,
-                io::stdout().lock(),
-            )
-        }
-        [mode, root, target, required, inputs @ ..] if mode == "--native-inputs" => {
-            write_native_inputs(
-                Path::new(root),
-                Path::new(target),
-                Path::new(required),
-                inputs,
-                io::stdout().lock(),
-            )
-        }
-        _ => {
-            return match inspect_command(&arguments) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("{error}");
-                    ExitCode::from(2)
-                }
-            };
-        }
-    };
-    match dependencies {
+    match inspect_command(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(SourceError::Invalid(message)) => {
-            eprintln!("{message}");
+        Err(error) => {
+            eprintln!("{error}");
             ExitCode::from(2)
-        }
-        Err(SourceError::Read(error)) => {
-            eprintln!("Error: {error:?}");
-            ExitCode::FAILURE
         }
     }
 }

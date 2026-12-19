@@ -173,7 +173,7 @@ pub fn capture_notices(
     )
 }
 
-pub(super) fn render_notices<'a>(
+fn render_notices<'a>(
     archives: impl Iterator<Item = (VerifiedArchive, &'a str)>,
     retained: NoticeFiles,
 ) -> Result<CapturedNotices> {
@@ -235,10 +235,7 @@ fn verify_selected(
     Ok((archives, files))
 }
 
-pub(super) fn load_retained(
-    workspace_root: &Path,
-    notice_directory: &str,
-) -> Result<(Index, NoticeFiles)> {
+fn load_retained(workspace_root: &Path, notice_directory: &str) -> Result<(Index, NoticeFiles)> {
     check_relative_path(notice_directory)?;
     let mut directory = workspace_root.canonicalize()?;
     for component in notice_directory.split('/') {
@@ -344,9 +341,7 @@ impl Index {
         Ok(archives)
     }
 
-    pub(super) fn check_selection<'a>(
-        packages: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<()> {
+    fn check_selection<'a>(packages: impl Iterator<Item = (&'a str, &'a str)>) -> Result<()> {
         let mut selected = BTreeSet::new();
         for (name, version) in packages {
             if !selected.insert(format!("{name}-{version}")) {
@@ -356,7 +351,7 @@ impl Index {
         Ok(())
     }
 
-    pub(super) fn require_consumed(&self) -> Result<()> {
+    fn require_consumed(&self) -> Result<()> {
         if !self.0.is_empty() {
             return Err("Registry upstream notices name crates outside the selected graph".into());
         }

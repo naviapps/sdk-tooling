@@ -1,4 +1,6 @@
-use sdk_cargo_consumer_identity::{record_request, verify_request};
+use sdk_cargo_consumer_identity::{
+    BuildPackage, completed_artifacts, record, record_request, verify_request,
+};
 use std::{
     io::Write,
     path::Path,
@@ -51,6 +53,41 @@ fn records_the_same_ordered_units_as_the_cli() {
         r#"[{"name":"ffi","version":"1.0.0","source":"workspace","targetName":"ffi_lib","#,
         r#""compilation":"target","kind":["cdylib"],"features":["alpha","zeta"]}]"#,
     );
+    let message = serde_json::json!({
+        "reason": "compiler-artifact",
+        "package_id": "ffi-id",
+        "manifest_path": &manifest,
+        "target": {"name": "ffi_lib", "kind": ["cdylib"], "crate_types": ["cdylib"]},
+        "filenames": [&artifact],
+        "features": ["zeta", "alpha"],
+    });
+    let messages =
+        format!("{message}\n{{\"reason\":\"build-finished\",\"success\":true}}\n{message}");
+    let artifacts = completed_artifacts(messages.as_bytes()).unwrap();
+    assert_eq!(artifacts.len(), 1);
+    let packages = [BuildPackage {
+        id: "ffi-id",
+        manifest_path: &manifest,
+        name: "ffi",
+        version: "1.0.0",
+        source: None,
+    }];
+    let units = record("ffi", "src", output, &artifact, &packages, &artifacts).unwrap();
+    assert_eq!(serde_json::to_string(&units).unwrap(), expected);
+    assert!(record("ffi", "src", output, &artifact, &[], &artifacts).is_err());
+    assert!(
+        record(
+            "ffi",
+            "wrong-target",
+            output,
+            &artifact,
+            &packages,
+            &artifacts
+        )
+        .is_err()
+    );
+    assert!(completed_artifacts(message.to_string().as_bytes()).is_err());
+    assert!(completed_artifacts(br#"{"reason":"build-finished","success":false}"#).is_err());
     assert_eq!(record_request(request.as_bytes()).unwrap(), expected);
     let output = run_cli("record", request.as_bytes());
     assert!(output.status.success());

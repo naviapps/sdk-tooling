@@ -26,7 +26,7 @@ pub(super) fn capture_owned(
 }
 
 pub(super) fn capture_limited(command: Command, operation: &str, limit: u64) -> Result<Vec<u8>> {
-    capture_with_timeout(command, operation, None, TIMEOUT, Some(limit), false)
+    capture_with_timeout(command, operation, None, TIMEOUT, Some(limit), true)
 }
 
 #[cfg(feature = "consumer-checks")]
@@ -125,6 +125,10 @@ fn capture_inner(
     // can exit while a descendant still owns one of its pipe descriptors.
     let received = if own_group {
         match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::FileTooLarge => {
+                terminate(&mut child);
+                return Err(failed("output limit exceeded").into());
+            }
             Ok(result) => Some(result),
             Err(error) => {
                 terminate(&mut child);
@@ -243,5 +247,32 @@ mod tests {
             error.to_string(),
             "Offline Cargo dependency inspection failed (Cargo metadata): output limit exceeded"
         );
+    }
+
+    #[test]
+    fn oversized_metadata_terminates_its_running_process_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let sentinel = directory.path().join("late-write");
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "(sleep 1; touch \"$1\") >&2 & printf '%s' 12345; sleep 5",
+                "fixture",
+            ])
+            .arg(&sentinel)
+            .stderr(Stdio::piped());
+        let error = capture_with_timeout(
+            command,
+            "Cargo metadata",
+            None,
+            Duration::from_millis(100),
+            Some(4),
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().ends_with("output limit exceeded"));
+        thread::sleep(Duration::from_millis(1100));
+        assert!(!sentinel.exists());
     }
 }

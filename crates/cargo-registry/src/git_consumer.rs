@@ -78,8 +78,7 @@ pub(super) fn git_pins(root: &Path, packages: &[String]) -> Result<BTreeMap<Stri
     }
     let declarations: WorkspaceManifest = toml::from_slice(
         &crate::workspace::read_input(root, Path::new("Cargo.toml"))?
-            .ok_or("Expected an ordinary Cargo.toml")?
-            .bytes,
+            .ok_or("Expected an ordinary Cargo.toml")?,
     )
     .map_err(|_| "Select Git packages declared in Cargo workspace.dependencies")?;
     packages

@@ -4,7 +4,8 @@ Developer tools for Rust SDK source checks, distribution and consumer verificati
 with reusable native build and inspection helpers for applications.
 The native Rust CLI checks distribution plans, Cargo dependency graphs,
 registry notices, and installed Rust consumers. Rust libraries and helpers
-also support compiler provenance, macOS frameworks, and Windows DLL inspection.
+also support compiler provenance, macOS frameworks, Windows DLL inspection and
+Sparkle release verification.
 SDK consumers can depend on their Cargo packages directly.
 
 ## Documentation

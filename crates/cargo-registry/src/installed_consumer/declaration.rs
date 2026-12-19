@@ -68,7 +68,7 @@ pub(super) struct DeclaredPlan {
 pub(super) fn read_plan(root: &Path, revision: &str) -> Result<DeclaredPlan> {
     let input = workspace::read_input(root, Path::new(sdk_manifest::MANIFEST))?
         .ok_or("Expected an ordinary sdk-tooling.toml")?;
-    let document = sdk_manifest::parse(std::str::from_utf8(&input.bytes)?)?;
+    let document = sdk_manifest::parse(std::str::from_utf8(&input)?)?;
     let declaration = document
         .get("checks")
         .and_then(|checks| checks.get("rust_consumers"))

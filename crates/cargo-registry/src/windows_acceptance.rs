@@ -135,6 +135,18 @@ enum Fixtures {
     },
 }
 
+impl Fixtures {
+    fn names(&self) -> Vec<String> {
+        match self {
+            Self::Single { executable, .. } => vec![executable.clone()],
+            Self::Pair {
+                controller, target, ..
+            } => vec![controller.clone(), target.clone()],
+            Self::Probes { run } => run.iter().map(|probe| probe.executable.clone()).collect(),
+        }
+    }
+}
+
 struct Probe {
     executable: String,
     arguments: Vec<String>,
@@ -282,13 +294,7 @@ impl Acceptance {
         let plan = &admitted.plan;
         self.consumer_evidence(plan)?;
         let workspace = &admitted.workspace;
-        let names = match &plan.fixtures {
-            Fixtures::Single { executable, .. } => vec![executable.clone()],
-            Fixtures::Pair {
-                controller, target, ..
-            } => vec![controller.clone(), target.clone()],
-            Fixtures::Probes { run } => run.iter().map(|probe| probe.executable.clone()).collect(),
-        };
+        let names = plan.fixtures.names();
         let stage = plan.stage.then(|| workspace.join("consumer"));
         let fixtures = inputs::fixture_inventory(
             &workspace.join("target").join(TARGET),

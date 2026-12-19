@@ -1,7 +1,6 @@
 use crate::{
     Lock, LockIndex, Notice, PackageRequest, Result, VerifiedPackage, git_checkout, is_link,
-    sha256_hex,
-    workspace::{build_path, fallback_build_script, input_file, read_input, strip_source_root},
+    workspace::{input_file, strip_source_root},
 };
 use sha1::{Digest, Sha1};
 use std::{
@@ -11,19 +10,11 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) struct GitPackage {
-    pub(crate) name: String,
-    pub(crate) version: String,
-    pub(crate) source: String,
-    pub(crate) manifest_path: String,
-    pub(crate) build_scripts: Vec<PathBuf>,
-}
-
-pub(crate) struct GitSource {
-    pub(crate) package: GitPackage,
-    pub(crate) checkout: PathBuf,
-    pub(crate) cache_id: String,
-    pub(crate) inputs: BTreeMap<String, String>,
+struct GitPackage {
+    name: String,
+    version: String,
+    source: String,
+    manifest_path: String,
 }
 
 /// A locked Git package and explicit paths to verify outside or inside its crate.
@@ -78,7 +69,7 @@ fn verify_git_build_sources_in_environment(
         .iter()
         .map(|request| Selection::request(&request.package, SelectionMode::Build(request)))
         .collect::<Result<Vec<_>>>()?;
-    let mut captured = capture(&lock.index(), selected, &[".git"], environment)?;
+    let mut captured = capture(&lock.index(), selected, environment)?;
     captured.sort_unstable_by_key(|source| source.position);
     Ok(captured
         .into_iter()
@@ -109,7 +100,7 @@ pub fn verify_git_package_notices(
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut captured = capture(&lock.index(), selected, &[".git"], None)?;
+    let mut captured = capture(&lock.index(), selected, None)?;
     captured.sort_unstable_by_key(|source| source.position);
     Ok(captured
         .into_iter()
@@ -127,7 +118,6 @@ struct Selection<'a> {
 }
 
 enum SelectionMode<'a> {
-    Snapshot,
     Build(&'a GitBuildRequest<'a>),
     Notices(Option<&'a str>),
 }
@@ -144,7 +134,6 @@ impl<'a> Selection<'a> {
                     .to_str()
                     .ok_or("Git source names must be UTF-8")?
                     .to_owned(),
-                build_scripts: Vec::new(),
             },
             mode,
         })
@@ -155,7 +144,6 @@ struct PackageScope {
     directory: PathBuf,
     extras: BTreeSet<String>,
     required: BTreeSet<String>,
-    manifest: Option<(String, Vec<u8>)>,
     original_paths: BTreeSet<String>,
     notice_scope: Option<GitNoticeScope>,
     captured: CapturedSource,
@@ -182,20 +170,8 @@ struct CapturedSource {
     position: usize,
     package: GitPackage,
     checkout: PathBuf,
-    inputs: BTreeMap<String, String>,
     notices: Vec<Notice>,
 }
-
-// Build products and source-control internals are outside the crate's source scope.
-const SNAPSHOT_EXCLUDED: &[&str] = &[
-    ".git",
-    ".jj",
-    "target",
-    ".native-build",
-    "Artifacts",
-    "ThirdParty",
-    "__pycache__",
-];
 
 impl PackageScope {
     fn new(
@@ -215,19 +191,16 @@ impl PackageScope {
             directory,
             extras: BTreeSet::new(),
             required: BTreeSet::from([tree_name(manifest)?]),
-            manifest: None,
             original_paths: BTreeSet::new(),
             notice_scope: None,
             captured: CapturedSource {
                 position,
                 package,
                 checkout: checkout.to_owned(),
-                inputs: BTreeMap::new(),
                 notices: Vec::new(),
             },
         };
         match mode {
-            SelectionMode::Snapshot => scope.configure_snapshot()?,
             SelectionMode::Build(request) => {
                 scope.original_paths = explicit_paths(request.required_files)?;
                 scope.required.extend(scope.original_paths.iter().cloned());
@@ -239,32 +212,6 @@ impl PackageScope {
         }
         scope.extras.extend(scope.required.iter().cloned());
         Ok(scope)
-    }
-
-    fn configure_snapshot(&mut self) -> Result<()> {
-        let checkout = &self.captured.checkout;
-        let package = &self.captured.package;
-        let directory = &self.directory;
-        let manifest = directory.join("Cargo.toml");
-        let input = read_input(checkout, &manifest)?
-            .ok_or("Build input must be a regular file in the pinned Git tree")?;
-        if let Some(script) =
-            fallback_build_script(checkout, directory, &input.bytes, &package.build_scripts)?
-            && (script.required || input_file(checkout, &script.relative, false)?.is_some())
-        {
-            self.required.insert(tree_name(&script.relative)?);
-        }
-        for script in &package.build_scripts {
-            let source = build_path(checkout, directory, script)?;
-            self.required.insert(tree_name(&source)?);
-        }
-        self.extras = directory
-            .ancestors()
-            .skip(1)
-            .map(|ancestor| tree_name(&ancestor.join("Cargo.toml")))
-            .collect::<Result<_>>()?;
-        self.manifest = Some((tree_name(&manifest)?, input.bytes));
-        Ok(())
     }
 
     fn configure_notices(
@@ -304,13 +251,11 @@ impl PackageScope {
         Ok(())
     }
 
-    fn selects(&self, path: &Path, name: &str, excluded: &[&str]) -> bool {
+    fn selects(&self, path: &Path, name: &str) -> bool {
         self.extras.contains(name)
-            || path.strip_prefix(&self.directory).is_ok_and(|suffix| {
-                !suffix
-                    .iter()
-                    .any(|part| excluded.iter().any(|name| part == *name))
-            })
+            || path
+                .strip_prefix(&self.directory)
+                .is_ok_and(|suffix| !suffix.iter().any(|part| part == ".git"))
     }
 
     fn notice_path(&mut self, path: &Path, name: &str) -> Result<Option<String>> {
@@ -392,32 +337,9 @@ impl NoticeInputs {
     }
 }
 
-pub(crate) fn capture_git(
-    index: &LockIndex<'_>,
-    selected: Vec<GitPackage>,
-) -> Result<Vec<GitSource>> {
-    let selected = selected
-        .into_iter()
-        .map(|package| Selection {
-            package,
-            mode: SelectionMode::Snapshot,
-        })
-        .collect();
-    Ok(capture(index, selected, SNAPSHOT_EXCLUDED, None)?
-        .into_iter()
-        .map(|source| GitSource {
-            package: source.package,
-            cache_id: sha256_hex(source.checkout.as_os_str().as_encoded_bytes()),
-            checkout: source.checkout,
-            inputs: source.inputs,
-        })
-        .collect())
-}
-
 fn capture(
     index: &LockIndex<'_>,
     selected: Vec<Selection<'_>>,
-    excluded: &[&str],
     environment: Option<&git_checkout::Environment>,
 ) -> Result<Vec<CapturedSource>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -433,7 +355,7 @@ fn capture(
                 package.manifest_path.clone(),
             ))
         {
-            return Err("Cargo Git snapshot contains duplicate package requests".into());
+            return Err("Cargo Git source verification contains duplicate package requests".into());
         }
         index.package((&package.name, &package.version, Some(&package.source)))?;
         let revision = package
@@ -477,7 +399,6 @@ fn capture(
             &root,
             &revision,
             scopes,
-            excluded,
             &notice_inputs.manifests,
             environment,
         )?);
@@ -489,7 +410,6 @@ fn capture_checkout(
     root: &Path,
     revision: &str,
     mut scopes: Vec<PackageScope>,
-    excluded: &[&str],
     notice_manifests: &BTreeMap<String, Option<WorkspaceManifest>>,
     environment: Option<&git_checkout::Environment>,
 ) -> Result<Vec<CapturedSource>> {
@@ -498,7 +418,7 @@ fn capture_checkout(
     let mut query = BTreeSet::new();
     for scope in &scopes {
         if searched.insert(scope.directory.as_path()) {
-            inventory(root, &scope.directory, excluded, &mut worktree)?;
+            inventory(root, &scope.directory, &mut worktree)?;
         }
         if !scope.directory.as_os_str().is_empty() {
             query.insert(tree_name(&scope.directory)?);
@@ -519,7 +439,7 @@ fn capture_checkout(
         }
         let selections: Vec<_> = scopes
             .iter_mut()
-            .filter(|scope| scope.selects(path, name, excluded))
+            .filter(|scope| scope.selects(path, name))
             .collect();
         if selections.is_empty() {
             continue;
@@ -547,22 +467,10 @@ fn capture_checkout(
         };
         check_blob(&bytes, digest)?;
         worktree.remove(name);
-        let mut digest = None;
         for scope in selections {
             scope.extras.remove(name);
             scope.required.remove(name);
-            if let Some((manifest, manifest_bytes)) = &scope.manifest {
-                if name == manifest && bytes.as_ref() != manifest_bytes {
-                    return Err(
-                        "Git source bytes differ from the manifest used to select build inputs"
-                            .into(),
-                    );
-                }
-                scope.captured.inputs.insert(
-                    name.to_owned(),
-                    digest.get_or_insert_with(|| sha256_hex(&bytes)).clone(),
-                );
-            } else if let Some(path) = scope.notice_path(path, name)? {
+            if let Some(path) = scope.notice_path(path, name)? {
                 scope.captured.notices.push(Notice {
                     path,
                     contents: bytes.to_vec(),
@@ -588,10 +496,9 @@ fn capture_checkout(
         if !scope.required.is_empty() {
             return Err("Build input must be a regular file in the pinned Git tree".into());
         }
-        let require_parent_directories = scope.manifest.is_none();
         for path in scope.extras {
             if notice_manifests.get(&path).is_some_and(Option::is_some)
-                || input_file(root, Path::new(&path), require_parent_directories)?.is_some()
+                || input_file(root, Path::new(&path), true)?.is_some()
             {
                 return Err("Git source includes uncommitted build inputs".into());
             }
@@ -693,18 +600,13 @@ fn explicit_paths(names: &[String]) -> Result<BTreeSet<String>> {
         .collect()
 }
 
-pub(super) fn inventory(
-    root: &Path,
-    directory: &Path,
-    excluded: &[&str],
-    names: &mut BTreeSet<String>,
-) -> Result<()> {
+pub(super) fn inventory(root: &Path, directory: &Path, names: &mut BTreeSet<String>) -> Result<()> {
     let mut directories = vec![directory.to_owned()];
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(root.join(&directory))? {
             let entry = entry?;
             let leaf = entry.file_name();
-            if excluded.iter().any(|name| leaf == *name) {
+            if leaf == ".git" {
                 continue;
             }
             let path = directory.join(leaf);

@@ -38,7 +38,7 @@ pub fn verify_inherited_notice(
     let listing = git_checkout::notice_tree(&repository, revision, directory)?;
     let entries = notice_entries(&listing, directory)?;
     let mut paths = BTreeSet::new();
-    inventory(&repository, relative, &[".git"], &mut paths)?;
+    inventory(&repository, relative, &mut paths)?;
     let license = format!("{directory}/LICENSE");
     let mut license_present = false;
     let mut blobs = Vec::new();

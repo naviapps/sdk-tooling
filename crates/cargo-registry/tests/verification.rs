@@ -1,6 +1,6 @@
 use flate2::{Compression, write::GzEncoder};
 use sdk_cargo_registry::{
-    Notice, NoticeScope, PackageRequest, Result, RetainedNoticeDocument, select_graphs,
+    DependencyPackage, Notice, NoticeScope, PackageRequest, Result, RetainedNoticeDocument,
     select_locked_graph_from_metadata, verify, verify_retained, verify_with_notice_scope,
     verify_with_retained_notices,
 };
@@ -112,7 +112,7 @@ fn registry_command(
 }
 
 #[test]
-fn selects_native_and_notice_graphs_from_locked_local_cargo_metadata() {
+fn verifies_notice_graph_from_locked_local_cargo_metadata() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();
     fs::create_dir(root.join("src")).unwrap();
@@ -136,12 +136,6 @@ fn selects_native_and_notice_graphs_from_locked_local_cargo_metadata() {
         },
         "selections": [{"roots": ["fixture-sdk"], "targets": ["host-tuple"]}],
     });
-    let result = json_output(registry_command(root, &["prepare-native"], &request));
-    assert_eq!(result["graph"]["packages"][0]["name"], "fixture-sdk");
-    assert_eq!(
-        result["snapshot"]["lock_digest"],
-        sha256_hex(lock.as_bytes())
-    );
     let result = registry_command(root, &["verify-selected-notices"], &request);
     assert!(
         result.status.success(),
@@ -152,41 +146,42 @@ fn selects_native_and_notice_graphs_from_locked_local_cargo_metadata() {
 }
 
 #[test]
-fn selects_the_same_graph_from_raw_and_embedded_metadata() {
+fn selects_typed_packages_and_features_from_platform_metadata() {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
-    let metadata = |feature: &str| {
+    let manifest = root.join("Cargo.toml");
+    let metadata = |feature: &str, description: &str| {
         json!({
             "workspace_root": root,
             "workspace_members": ["fixture"],
-            "packages": [{"id": "fixture", "name": "fixture", "version": "0.1.0"}],
+            "packages": [{"id": "fixture", "name": "fixture", "version": "0.1.0", "manifest_path": manifest, "description": description}],
             "resolve": {"nodes": [{"id": "fixture", "deps": [], "features": [feature]}]},
         })
         .to_string()
     };
-    let macos = metadata("macos");
-    let windows = metadata("windows");
+    let macos = metadata("macos", "fixture package");
+    let windows = metadata("windows", "fixture package");
     let documents = [("macos", macos.as_bytes()), ("windows", windows.as_bytes())];
-    let selected = select_locked_graph_from_metadata(
-        &root,
-        b"[[package]]\nname = 'fixture'\nversion = '0.1.0'\n",
-        &["fixture"],
-        documents,
-    )
-    .unwrap();
-    let embedded = json!({
-        "metadata": {"macos": macos, "windows": windows},
-        "selections": [{"roots": ["fixture"], "targets": ["macos", "windows"]}],
-    });
-    let embedded = select_graphs(&root, &serde_json::to_vec(&embedded).unwrap()).unwrap();
-    let selected: Value = serde_json::from_slice(&selected).unwrap();
+    let lock = b"[[package]]\nname = 'fixture'\nversion = '0.1.0'\n";
+    let selected = select_locked_graph_from_metadata(&root, lock, &["fixture"], documents).unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&embedded).unwrap(),
-        json!([selected])
+        selected.packages,
+        [DependencyPackage {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            version: "0.1.0".into(),
+            source: None,
+            license: None,
+            license_file: None,
+            manifest_path: manifest.clone(),
+        }]
     );
     assert_eq!(
-        selected["features"]["fixture"],
-        json!({"macos": ["macos"], "windows": ["windows"]}),
+        selected.features["fixture"],
+        BTreeMap::from([
+            ("macos".into(), vec!["macos".into()]),
+            ("windows".into(), vec!["windows".into()]),
+        ]),
     );
     let duplicate = [documents[0], documents[0]];
     assert_eq!(
@@ -195,6 +190,48 @@ fn selects_the_same_graph_from_raw_and_embedded_metadata() {
             .to_string(),
         "Duplicate Cargo metadata target",
     );
+    let different = metadata("windows", "changed package");
+    assert_eq!(
+        select_locked_graph_from_metadata(
+            &root,
+            lock,
+            &["fixture"],
+            [documents[0], ("windows", different.as_bytes())]
+        )
+        .unwrap_err()
+        .to_string(),
+        "Cargo package descriptor changed between targets",
+    );
+
+    #[cfg(unix)]
+    {
+        use sdk_cargo_registry::acquire_locked_graph;
+        use std::os::unix::fs::PermissionsExt;
+
+        // The helper must use the caller's environment and locked offline flags.
+        fs::write(root.join("macos.json"), macos).unwrap();
+        fs::write(root.join("windows.json"), windows).unwrap();
+        let cargo = root.join("cargo-fixture");
+        fs::write(&cargo, r#"#!/bin/sh
+[ "$#" = 7 ] && [ "$1" = metadata ] && [ "$2" = --locked ] && [ "$3" = --offline ] && [ "$4" = --format-version ] && [ "$5" = 1 ] && [ "$6" = --filter-platform ] || exit 1
+[ "${HOME+x}" != x ] && [ "$CARGO_NET_OFFLINE" = true ] && [ "$RUSTUP_AUTO_INSTALL" = 0 ] || exit 1
+exec /bin/cat "$METADATA_DIR/$7.json"
+"#).unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+        let environment = BTreeMap::from([("METADATA_DIR".into(), root.clone().into_os_string())]);
+        assert_eq!(
+            acquire_locked_graph(
+                &root,
+                lock,
+                &["fixture"],
+                &["macos", "windows"],
+                cargo.as_os_str(),
+                &environment
+            )
+            .unwrap(),
+            selected
+        );
+    }
 }
 
 fn json_output(output: Output) -> Value {
@@ -204,17 +241,6 @@ fn json_output(output: Output) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
-}
-
-fn snapshot_request(cache: &Cache, sources: bool, notices: bool) -> Value {
-    json!({
-        "name": cache.name,
-        "version": VERSION,
-        "source": SOURCE,
-        "manifest_path": cache.crate_path().join("Cargo.toml"),
-        "sources": sources,
-        "notices": notices,
-    })
 }
 
 fn archive_bytes(root: &str, files: &[(&str, &[u8])], extra: &[(&str, EntryType)]) -> Vec<u8> {
@@ -869,193 +895,40 @@ fn captures_archive_and_retained_notices_in_distribution_format() {
             },
         })
     );
-    let registry = json_output(registry_command(
-        root,
-        &["snapshot", notice_directory],
-        &[
-            snapshot_request(&retained.cache, false, true),
-            snapshot_request(&archive, true, true),
-        ],
-    ));
-    assert_eq!(registry["lock_digest"], sha256_hex(lock.as_bytes()));
-    assert_eq!(registry["files"], capture["files"]);
-    assert_eq!(registry["retained"], capture["retained"]);
-    assert_eq!(
-        registry["packages"],
-        json!([
-            {
-                "cache_id": sha256_hex(retained.cache.crate_path().canonicalize().unwrap().as_os_str().as_encoded_bytes()),
-                "checksum": sha256_hex(&fs::read(retained.cache.archive()).unwrap()),
-                "inputs": null,
-            },
-            {
-                "cache_id": sha256_hex(archive.crate_path().canonicalize().unwrap().as_os_str().as_encoded_bytes()),
-                "checksum": checksum,
-                "inputs": {
-                    "Cargo.toml": sha256_hex(&fs::read(archive.crate_path().join("Cargo.toml")).unwrap()),
-                    license_path: notice_checksum,
-                },
-            },
-        ])
-    );
 }
 
 #[test]
-fn registry_snapshot_binds_cache_paths_and_applies_notice_labels_to_notice_rows() {
-    let files = [("Cargo.toml", MANIFEST), ("LICENSE", b"Original license\n")];
-    let first = Cache::new(NAME, &files);
-    let alternate = Cache::new(NAME, &files);
-    let root = first.home();
-    fs::write(root.join("Cargo.lock"), first.lock()).unwrap();
-    let first_request = snapshot_request(&first, true, true);
-    let alternate_request = snapshot_request(&alternate, true, false);
-    let registry = json_output(registry_command(
-        root,
-        &["snapshot", "ThirdParty"],
-        &[first_request.clone(), alternate_request.clone()],
-    ));
-    let packages = registry["packages"].as_array().unwrap();
-    assert_ne!(packages[0]["cache_id"], packages[1]["cache_id"]);
-    assert_eq!(packages[0]["checksum"], packages[1]["checksum"]);
-    assert_eq!(packages[0]["inputs"], packages[1]["inputs"]);
-
-    let expect_error = |args: &[&str], requests: &[Value], reason: &str| {
-        let output = registry_command(root, args, requests);
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(reason), "{stderr}");
-    };
-    expect_error(
-        &["snapshot", "ThirdParty"],
-        &[
-            first_request.clone(),
-            snapshot_request(&alternate, false, true),
-        ],
-        "conflicting package identities",
-    );
-    expect_error(
-        &["snapshot"],
-        &[alternate_request.clone(), alternate_request],
-        "duplicate package requests",
-    );
-    expect_error(&["snapshot"], &[first_request], "need a notice directory");
-    expect_error(
-        &["snapshot"],
-        &[snapshot_request(&first, false, false)],
-        "needs sources or notices",
-    );
-}
-
-#[test]
-fn registry_snapshot_checks_workspace_and_git_identities_against_the_same_lock() {
-    let cache = Cache::new(NAME, &[("Cargo.toml", MANIFEST), ("LICENSE", b"License\n")]);
-    let root = cache.home();
-    let git_source = "git+https://example.org/dependency?rev=0123#0123";
-    let git_record = format!(
-        "\n[[package]]\nname = \"dependency\"\nversion = \"1.0.0\"\nsource = \"{git_source}\"\n"
-    );
-    let lock = format!(
-        "{}\n[[package]]\nname = \"workspace\"\nversion = \"0.1.0\"\n{git_record}",
-        cache.lock()
-    );
-    fs::write(root.join("Cargo.lock"), &lock).unwrap();
-    let workspace = json!({"name": "workspace", "version": "0.1.0", "source": null});
-    let git = json!({"name": "dependency", "version": "1.0.0", "source": git_source});
-    let registry = snapshot_request(&cache, true, false);
-    let request = [workspace.clone(), registry.clone(), git.clone()];
-    let snapshot = json_output(registry_command(root, &["snapshot"], &request));
-    assert_eq!(snapshot["lock_digest"], sha256_hex(lock.as_bytes()));
-    let registry_only = json_output(registry_command(root, &["snapshot"], &[registry]));
-    assert_eq!(snapshot, registry_only);
-
-    let expect_error = |requests: &[Value], reason: &str| {
-        let output = registry_command(root, &["snapshot"], requests);
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(reason), "{stderr}");
-    };
-    let mut wrong_workspace = workspace;
-    wrong_workspace["version"] = json!("0.2.0");
-    expect_error(&[wrong_workspace], "No exact Cargo.lock identity");
-    let mut wrong_git = git;
-    wrong_git["source"] = json!("git+https://example.org/dependency?rev=0123#4567");
-    expect_error(&[wrong_git], "No exact Cargo.lock identity");
-    expect_error(
-        &[json!({"name": NAME, "version": VERSION, "source": SOURCE})],
-        "Registry packages need source or notice verification",
-    );
-    fs::write(root.join("Cargo.lock"), lock + &git_record).unwrap();
-    expect_error(&request, "No unique Cargo.lock identity");
-}
-
-#[test]
-fn registry_snapshot_distinguishes_source_only_verification_from_an_empty_notice_graph() {
+fn registry_capture_verifies_retained_notice_selection() {
     let retained = Retained::new(&[(".cargo_vcs_info.json", VCS_INFO)]);
     let root = retained.cache.home();
     fs::write(root.join("Cargo.lock"), retained.cache.lock()).unwrap();
-    let notice_request = snapshot_request(&retained.cache, false, true);
-    let mut legacy_request = notice_request.clone();
-    legacy_request.as_object_mut().unwrap().remove("notices");
-    legacy_request.as_object_mut().unwrap().remove("sources");
-    let legacy = registry_command(root, &[], &[legacy_request]);
-    assert!(legacy.status.success());
+    let request = json!({
+        "name": retained.cache.name,
+        "version": VERSION,
+        "source": SOURCE,
+        "manifest_path": retained.cache.crate_path().join("Cargo.toml"),
+    });
+    let verify = registry_command(root, &[], &[request]);
+    assert!(verify.status.success());
     assert_eq!(
-        legacy.stdout,
+        verify.stdout,
         b"Verified registry dependency notices against the locked Cargo archives.\n"
     );
 
-    let notice_failure = registry_command(root, &["snapshot", "ThirdParty"], &[] as &[Value]);
-    assert!(!notice_failure.status.success());
-    assert!(String::from_utf8_lossy(&notice_failure.stderr).contains("outside the selected graph"));
-    let file = retained.notice();
-    fs::write(file, b"corrupt retained").unwrap();
-    let source_only = json_output(registry_command(
-        root,
-        &["snapshot"],
-        &[snapshot_request(&retained.cache, true, false)],
-    ));
-    assert_eq!(source_only["files"], json!({}));
-    assert_eq!(source_only["retained"], json!({}));
-    assert!(source_only["packages"][0]["inputs"]["Cargo.toml"].is_string());
+    let failure = registry_command(root, &["capture", "ThirdParty"], &[] as &[Value]);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("outside the selected graph"));
+
     let empty = json_output(registry_command(
         root,
-        &["snapshot", "Other"],
+        &["capture", "Other"],
         &[] as &[Value],
     ));
-    assert_eq!(empty["packages"], json!([]));
     assert_eq!(
         empty["files"],
         json!({"registry-notices.json": hex::encode(b"[]\n")})
     );
     assert_eq!(empty["retained"], json!({}));
-}
-
-#[test]
-fn registry_snapshot_skips_notice_selection_for_sources_only() {
-    let cache = Cache::new(
-        NAME,
-        &[(
-            "Cargo.toml",
-            &[MANIFEST, b"license-file = 'absent.txt'\n"].concat(),
-        )],
-    );
-    let root = cache.home();
-    fs::write(root.join("Cargo.lock"), cache.lock()).unwrap();
-    let sources = json_output(registry_command(
-        root,
-        &["snapshot"],
-        &[snapshot_request(&cache, true, false)],
-    ));
-    assert!(sources["packages"][0]["inputs"]["Cargo.toml"].is_string());
-    let result = registry_command(
-        root,
-        &["snapshot", "ThirdParty"],
-        &[snapshot_request(&cache, true, true)],
-    );
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("license-file is missing"));
 }
 
 #[test]

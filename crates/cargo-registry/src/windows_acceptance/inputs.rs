@@ -129,6 +129,22 @@ pub(super) fn rust_inputs(root: &Path, packages: &[String]) -> Result<BTreeMap<S
         .collect()
 }
 
+pub(super) fn remove_fixture_outputs(directory: &Path, names: &[String]) -> Result<()> {
+    match directory.symlink_metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let directory = ordinary_directory(directory)?;
+    for name in names {
+        let relative = relative_path(name)?;
+        if workspace::input_file(&directory, relative, true)?.is_some() {
+            fs::remove_file(ordinary_file(&directory, relative)?)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn fixture_inventory(
     directory: &Path,
     names: &[String],
@@ -327,6 +343,28 @@ mod tests {
     }
 
     #[test]
+    fn removes_only_declared_fixture_executables_before_the_explicit_build() {
+        let temp = tempfile::tempdir().unwrap();
+        let build = temp.path().canonicalize().unwrap().join("target");
+        let names = [
+            "debug/examples/fixture.exe".into(),
+            "debug/examples/missing.exe".into(),
+        ];
+        remove_fixture_outputs(&build, &names).unwrap();
+        fs::create_dir_all(build.join("debug/examples")).unwrap();
+        let fixture = build.join(&names[0]);
+        let dependency = build.join("debug/examples/other.exe");
+        fs::write(&fixture, pe(X64_MACHINE, b"checked")).unwrap();
+        fs::write(&dependency, b"cached dependency").unwrap();
+        remove_fixture_outputs(&build, &names).unwrap();
+        assert!(!fixture.exists());
+        assert_eq!(fs::read(&dependency).unwrap(), b"cached dependency");
+        assert!(fixture_inventory(&build, &names[..1], None).is_err());
+        fs::write(&fixture, pe(X64_MACHINE, b"built")).unwrap();
+        assert!(fixture_inventory(&build, &names[..1], None).is_ok());
+    }
+
+    #[test]
     fn stages_only_selected_x64_fixtures_and_checks_the_receipt_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -457,6 +495,9 @@ mod tests {
         fs::write(actual.join("child/fixture.exe"), pe(X64_MACHINE, b"")).unwrap();
         fs::write(actual.join("child/result.json"), br#"{"status":"passed"}"#).unwrap();
         symlink(&actual, &linked).unwrap();
+        assert!(remove_fixture_outputs(&linked.join("child"), &["fixture.exe".into()]).is_err());
+        assert!(remove_fixture_outputs(&root, &["linked/child/fixture.exe".into()]).is_err());
+        assert!(actual.join("child/fixture.exe").exists());
         assert!(fixture_inventory(&linked.join("child"), &["fixture.exe".into()], None).is_err());
         assert!(fixture_inventory(&root, &["linked/child/fixture.exe".into()], None).is_err());
         assert!(desktop_report(&linked.join("child")).is_err());

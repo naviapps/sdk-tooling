@@ -2,14 +2,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
-    fmt::Write as _,
-    fs,
+    env, fs,
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     str::Split,
 };
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 type Check<T> = Result<T, &'static str>;
 
@@ -48,64 +49,124 @@ impl<'a> Fields<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Package<'a> {
-    name: &'a str,
-    version: &'a str,
-    source: &'a str,
+/// The selected dependency information for a Cargo package ID.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildPackage<'a> {
+    pub id: &'a str,
+    pub manifest_path: &'a Path,
+    pub name: &'a str,
+    pub version: &'a str,
+    pub source: Option<&'a str>,
 }
 
-impl<'a> Package<'a> {
-    fn read(fields: &mut Fields<'a>) -> Check<Self> {
+impl BuildPackage<'_> {
+    fn identity(&self) -> Package {
+        Package {
+            name: self.name.into(),
+            version: self.version.into(),
+            source: self
+                .source
+                .filter(|source| !source.is_empty())
+                .unwrap_or("workspace")
+                .into(),
+        }
+    }
+}
+
+/// A Cargo compiler-artifact message.
+#[derive(Debug, Deserialize)]
+pub struct Artifact {
+    pub package_id: String,
+    pub manifest_path: PathBuf,
+    pub target: ArtifactTarget,
+    pub filenames: Vec<PathBuf>,
+    pub features: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ArtifactTarget {
+    pub name: String,
+    pub kind: Vec<String>,
+    pub crate_types: Vec<String>,
+}
+
+impl Artifact {
+    fn read(id: &str, fields: &mut Fields<'_>) -> Check<Self> {
         Ok(Self {
-            name: fields.next()?,
-            version: fields.next()?,
-            source: fields.next()?,
+            package_id: id.into(),
+            manifest_path: fields.next()?.into(),
+            target: ArtifactTarget {
+                name: fields.next()?.into(),
+                kind: fields.list()?.into_iter().map(String::from).collect(),
+                crate_types: fields.list()?.into_iter().map(String::from).collect(),
+            },
+            filenames: fields.list()?.into_iter().map(PathBuf::from).collect(),
+            features: fields.list()?.into_iter().map(String::from).collect(),
         })
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Unit<'a> {
-    package: Package<'a>,
-    target_name: &'a str,
-    kind: Vec<&'a str>,
-    compilation: &'a str,
-    features: Vec<&'a str>,
+/// Collect compiler artifacts only from one successful Cargo build.
+pub fn completed_artifacts(output: &[u8]) -> Check<Vec<Artifact>> {
+    let mut artifacts = Vec::new();
+    for line in output.split(|&byte| byte == b'\n') {
+        if !line.starts_with(b"{") {
+            continue;
+        }
+        let message: Value = serde_json::from_slice(line).map_err(|_| INVALID_UNIT)?;
+        match message.get("reason").and_then(Value::as_str) {
+            Some("compiler-artifact") => {
+                artifacts.push(serde_json::from_value(message).map_err(|_| INVALID_UNIT)?)
+            }
+            Some("build-finished") if message["success"] == true => return Ok(artifacts),
+            Some("build-finished") => break,
+            _ => (),
+        }
+    }
+    Err("Cargo didn't report a successful native build")
 }
 
-impl<'a> Unit<'a> {
-    fn read(fields: &mut Fields<'a>) -> Check<Self> {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Package {
+    pub name: String,
+    pub version: String,
+    pub source: String,
+}
+
+impl Package {
+    fn read(fields: &mut Fields<'_>) -> Check<Self> {
+        Ok(Self {
+            name: fields.next()?.into(),
+            version: fields.next()?.into(),
+            source: fields.next()?.into(),
+        })
+    }
+}
+
+/// One portable compiled Cargo unit, independent of the producer's filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unit {
+    #[serde(flatten)]
+    pub package: Package,
+    pub target_name: String,
+    pub compilation: String,
+    pub kind: Vec<String>,
+    pub features: Vec<String>,
+}
+
+impl Unit {
+    fn read(fields: &mut Fields<'_>) -> Check<Self> {
         let package = Package::read(fields)?;
-        let target_name = fields.next()?;
-        let compilation = fields.next()?;
+        let target_name = fields.next()?.into();
+        let compilation = fields.next()?.into();
         Ok(Self {
             package,
             target_name,
             compilation,
-            kind: fields.list()?,
-            features: fields.list()?,
+            kind: fields.list()?.into_iter().map(String::from).collect(),
+            features: fields.list()?.into_iter().map(String::from).collect(),
         })
-    }
-
-    fn write_json(&self, output: &mut String) {
-        output.push('{');
-        for (name, field) in [
-            ("name", self.package.name),
-            ("version", self.package.version),
-            ("source", self.package.source),
-            ("targetName", self.target_name),
-            ("compilation", self.compilation),
-        ] {
-            write!(output, "\"{name}\":").expect("writing to String");
-            json_string(output, field);
-            output.push(',');
-        }
-        output.push_str("\"kind\":");
-        json_array(output, &self.kind);
-        output.push_str(",\"features\":");
-        json_array(output, &self.features);
-        output.push('}');
     }
 
     fn is_library(&self, package: &str, library: &str) -> bool {
@@ -113,44 +174,28 @@ impl<'a> Unit<'a> {
             && self.package.source == "workspace"
             && self.target_name == library
             && self.compilation == "target"
-            && self.kind.contains(&"cdylib")
+            && self.kind.iter().any(|kind| kind == "cdylib")
     }
 
     fn well_formed(&self) -> bool {
-        [self.package.name, self.package.version, self.target_name]
+        [&self.package.name, &self.package.version, &self.target_name]
             .into_iter()
-            .all(word)
-            && matches!(self.compilation, "host" | "target")
+            .all(|value| word(value))
+            && matches!(self.compilation.as_str(), "host" | "target")
             && !self.kind.is_empty()
             && words(&self.kind)
             && words(&self.features)
     }
-}
 
-fn json_string(output: &mut String, value: &str) {
-    output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\0'..='\u{1f}' => {
-                write!(output, "\\u{:04x}", u32::from(character)).expect("writing to String")
-            }
-            _ => output.push(character),
-        }
+    fn order_key(&self) -> (&Package, &str, &[String], &str, &[String]) {
+        (
+            &self.package,
+            &self.target_name,
+            &self.kind,
+            &self.compilation,
+            &self.features,
+        )
     }
-    output.push('"');
-}
-
-fn json_array(output: &mut String, values: &[&str]) {
-    output.push('[');
-    for (index, value) in values.iter().enumerate() {
-        if index != 0 {
-            output.push(',');
-        }
-        json_string(output, value);
-    }
-    output.push(']');
 }
 
 fn word(value: &str) -> bool {
@@ -161,39 +206,44 @@ fn word(value: &str) -> bool {
         })
 }
 
-fn words(values: &[&str]) -> bool {
-    values.iter().copied().all(word) && values.windows(2).all(|pair| pair[0] < pair[1])
+fn words(values: &[String]) -> bool {
+    values.iter().all(|value| word(value)) && values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
-fn record(fields: &mut Fields<'_>) -> Check<String> {
-    let selected = fields.next()?;
-    let target = fields.next()?;
-    let output = fs::canonicalize(fields.next()?).map_err(|_| INVALID_PATH)?;
+/// Admit Cargo outputs against the selected dependency graph and return ordered receipt units.
+pub fn record(
+    selected: &str,
+    target: &str,
+    output: &Path,
+    library: &Path,
+    packages: &[BuildPackage<'_>],
+    artifacts: &[Artifact],
+) -> Check<Vec<Unit>> {
+    let output = fs::canonicalize(output).map_err(|_| INVALID_PATH)?;
     let target_output = output.join(target);
-    let expected = fs::canonicalize(fields.next()?).map_err(|_| MISSING_LIBRARY)?;
-    let packages: BTreeMap<_, _> = fields
-        .rows(|fields| Ok((fields.next()?, (fields.next()?, Package::read(fields)?))))?
-        .into_iter()
+    let expected = fs::canonicalize(library).map_err(|_| MISSING_LIBRARY)?;
+    let packages: BTreeMap<_, _> = packages
+        .iter()
+        .map(|package| (package.id, package))
         .collect();
 
-    let mut units = BTreeSet::new();
+    let mut units = Vec::new();
     let mut linked = false;
-    while let Some(id) = fields.0.next() {
-        let manifest = fields.next()?;
-        let &(expected_manifest, package) = packages.get(id).ok_or(INVALID_GRAPH)?;
-        if manifest != expected_manifest {
+    for artifact in artifacts {
+        let package = packages
+            .get(artifact.package_id.as_str())
+            .ok_or(INVALID_GRAPH)?;
+        if artifact.manifest_path.as_os_str() != package.manifest_path.as_os_str() {
             return Err(INVALID_GRAPH);
         }
-        let target_name = fields.next()?;
-        let mut kind = fields.list()?;
-        let crate_types = fields.list()?;
-        let paths = fields.list()?;
-        let mut features = fields.list()?;
-        if paths.is_empty() || !paths.iter().all(|value| Path::new(value).is_absolute()) {
+        if artifact.filenames.is_empty()
+            || !artifact.filenames.iter().all(|path| path.is_absolute())
+        {
             return Err("Cargo artifact requires absolute paths to its outputs");
         }
-        let mut paths = paths
-            .into_iter()
+        let mut paths = artifact
+            .filenames
+            .iter()
             .map(|path| fs::canonicalize(path).map_err(|_| INVALID_PATH))
             .collect::<Check<Vec<_>>>()?;
         let first = paths.pop().ok_or(INVALID_PATH)?;
@@ -209,33 +259,34 @@ fn record(fields: &mut Fields<'_>) -> Check<String> {
             if linked || package.name != selected || !target_build {
                 return Err("Cargo reported an ambiguous native library");
             }
-            if !crate_types.contains(&"cdylib") {
+            if !artifact
+                .target
+                .crate_types
+                .iter()
+                .any(|kind| kind == "cdylib")
+            {
                 return Err("Cargo native library isn't a cdylib");
             }
             linked = true;
         }
+        let mut kind = artifact.target.kind.clone();
+        let mut features = artifact.features.clone();
         kind.sort_unstable();
         features.sort_unstable();
-        units.insert(Unit {
-            package,
-            target_name,
+        units.push(Unit {
+            package: package.identity(),
+            target_name: artifact.target.name.clone(),
             kind,
-            compilation: if target_build { "target" } else { "host" },
+            compilation: if target_build { "target" } else { "host" }.into(),
             features,
         });
     }
     if !linked {
         return Err(MISSING_LIBRARY);
     }
-    let mut output = String::from("[");
-    for (index, unit) in units.into_iter().enumerate() {
-        if index != 0 {
-            output.push(',');
-        }
-        unit.write_json(&mut output);
-    }
-    output.push(']');
-    Ok(output)
+    units.sort_unstable_by(|left, right| left.order_key().cmp(&right.order_key()));
+    units.dedup();
+    Ok(units)
 }
 
 fn verify(fields: &mut Fields<'_>) -> Check<()> {
@@ -274,7 +325,7 @@ fn verify(fields: &mut Fields<'_>) -> Check<()> {
             if resolved.is_none_or(|features| {
                 unit.features
                     .iter()
-                    .any(|feature| !features.contains(feature))
+                    .any(|feature| !features.contains(&feature.as_str()))
             }) {
                 return Err(
                     "Cargo build receipt contains a package or feature outside its dependency graph",
@@ -282,7 +333,11 @@ fn verify(fields: &mut Fields<'_>) -> Check<()> {
             }
             linked += usize::from(unit.is_library(selected, library));
         }
-        if linked != 1 || units.windows(2).any(|pair| pair[0] >= pair[1]) {
+        if linked != 1
+            || units
+                .windows(2)
+                .any(|pair| pair[0].order_key() >= pair[1].order_key())
+        {
             return Err(ORDERED_BUILD);
         }
     }
@@ -297,9 +352,26 @@ fn request_fields(request: &[u8]) -> Check<Fields<'_>> {
 /// Check the native Cargo artifact records and return ordered JSON receipt units.
 pub fn record_request(request: &[u8]) -> Check<String> {
     let mut fields = request_fields(request)?;
-    let output = record(&mut fields)?;
+    let selected = fields.next()?;
+    let target = fields.next()?;
+    let output = Path::new(fields.next()?);
+    let library = Path::new(fields.next()?);
+    let packages = fields.rows(|fields| {
+        Ok(BuildPackage {
+            id: fields.next()?,
+            manifest_path: Path::new(fields.next()?),
+            name: fields.next()?,
+            version: fields.next()?,
+            source: Some(fields.next()?),
+        })
+    })?;
+    let mut artifacts = Vec::new();
+    while let Some(id) = fields.0.next() {
+        artifacts.push(Artifact::read(id, &mut fields)?);
+    }
     fields.finish()?;
-    Ok(output)
+    let units = record(selected, target, output, library, &packages, &artifacts)?;
+    serde_json::to_string(&units).map_err(|_| INVALID_UNIT)
 }
 
 /// Verify the portable receipt units against the selected dependency graph.

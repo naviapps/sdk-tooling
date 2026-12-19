@@ -29,6 +29,7 @@ pub(super) fn checkout_root(crate_dir: &Path, revision: &str) -> Result<PathBuf>
     checkout_root_in_environment(crate_dir, revision, Path::new("git"), None)
 }
 
+#[cfg(feature = "consumer-checks")]
 pub(super) fn checkout_root_with_git(
     crate_dir: &Path,
     revision: &str,

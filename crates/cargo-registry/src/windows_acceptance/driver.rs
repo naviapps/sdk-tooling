@@ -120,12 +120,17 @@ pub fn check_windows_rust(root: &Path, arguments: WindowsOptions) -> Result<()> 
         let metadata = CargoMetadata::with_environment(cargo.clone(), metadata_environment);
         acceptance.verify_git_sources(&metadata, &git)?;
     }
+    let shared_target = build_fixtures && !static_crt && matching_build_inputs(&check, &build);
+    let target_directory = workspace.join("target");
     for operation in ["clippy", "test"] {
         let mut command = cargo_command(&cargo, &source, &selected);
         command
             .arg(operation)
             .args(&check)
             .args(["--target", TARGET, "--locked", "--offline"]);
+        if shared_target {
+            command.arg("--target-dir").arg(&target_directory);
+        }
         if operation == "clippy" {
             command.args(["--all-targets", "--", "-D", "warnings"]);
         } else {
@@ -149,12 +154,22 @@ pub fn check_windows_rust(root: &Path, arguments: WindowsOptions) -> Result<()> 
     }
     let mut output = None;
     if build_fixtures {
+        if shared_target {
+            verify_original()?;
+            let admitted = acceptance.admitted()?;
+            acceptance.verify_inputs(admitted)?;
+            // Only the explicit build may supply the receipt's executables.
+            super::inputs::remove_fixture_outputs(
+                &target_directory.join(TARGET),
+                &admitted.plan.fixtures.names(),
+            )?;
+        }
         let mut command = cargo_command(&cargo, &source, &selected);
         command
             .arg("build")
             .args(&build)
             .args(["--target", TARGET, "--target-dir"])
-            .arg(workspace.join("target"))
+            .arg(&target_directory)
             .args(["--locked", "--offline"]);
         if static_crt {
             let flags = static_flags(&selected)?;
@@ -244,6 +259,40 @@ fn cargo_command(cargo: &Path, source: &Path, environment: &Environment) -> Comm
         .envs(environment)
         .stdin(Stdio::null());
     command
+}
+
+// Cargo can reuse compilation between package and target selections. Keep other
+// options equal, and isolate invocations with unknown options or explicit
+// manifest/configuration overrides.
+fn matching_build_inputs(check: &[String], build: &[String]) -> bool {
+    fn settings(arguments: &[String]) -> Option<Vec<&str>> {
+        let mut settings = Vec::new();
+        let mut arguments = arguments.iter().map(String::as_str);
+        while let Some(argument) = arguments.next() {
+            let (option, value) = argument
+                .split_once('=')
+                .map_or((argument, None), |(option, value)| (option, Some(value)));
+            match option {
+                "-p" | "--package" | "--exclude" | "--bin" | "--example" | "--test" | "--bench" => {
+                    value.or_else(|| arguments.next())?;
+                }
+                "--workspace" | "--all" | "--lib" | "--bins" | "--examples" | "--tests"
+                | "--benches" | "--all-targets"
+                    if value.is_none() => {}
+                "--profile" | "--features" | "-F" => {
+                    settings.push(option);
+                    settings.push(value.or_else(|| arguments.next())?);
+                }
+                "--release" | "--all-features" | "--no-default-features" if value.is_none() => {
+                    settings.push(option);
+                }
+                _ => return None,
+            }
+        }
+        Some(settings)
+    }
+
+    settings(check).is_some_and(|check| settings(build).as_ref() == Some(&check))
 }
 
 pub(super) fn run(command: &mut Command, timeout: Option<u64>) -> Result<()> {
@@ -514,6 +563,40 @@ mod tests {
         {
             std::os::unix::fs::symlink(&root, &output).unwrap();
             assert!(new_output(&output, "fixture").is_err());
+        }
+    }
+
+    #[test]
+    fn shared_target_requires_matching_build_settings() {
+        let matches = |check: &[&str], build: &[&str]| {
+            matching_build_inputs(
+                &check
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>(),
+                &build
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(matches(
+            &["-p", "core", "-p", "windows"],
+            &["--package=windows", "--examples"],
+        ));
+        assert!(matches(
+            &["--workspace", "--profile=fixture", "--features", "desktop"],
+            &["--profile", "fixture", "--features=desktop", "--examples"],
+        ));
+        assert!(!matches(&["--workspace"], &["--release", "--examples"]));
+        assert!(!matches(
+            &["--release", "--no-default-features"],
+            &["--release", "--examples"],
+        ));
+        for option in ["--manifest-path", "--target-dir", "--config"] {
+            let arguments = ["--workspace", option, "different"];
+            assert!(!matches(&arguments, &arguments));
+            assert!(!matches(&arguments, &["--examples"]));
         }
     }
 

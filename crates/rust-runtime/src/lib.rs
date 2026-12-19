@@ -31,11 +31,12 @@ const COMPILER_TIMEOUT: Duration = Duration::from_secs(30);
 
 type NoticeCatalog = &'static [(&'static str, &'static [u8])];
 
+/// Exact Rust release provenance for the native tooling source catalog.
+pub const PROVENANCE_SOURCE: &[u8] =
+    include_bytes!("../../../resources/rust-notices/1.100.0/provenance.json");
+
 const BUNDLED_1_100_0: NoticeCatalog = &[
-    (
-        PROVENANCE,
-        include_bytes!("../../../resources/rust-notices/1.100.0/provenance.json"),
-    ),
+    (PROVENANCE, PROVENANCE_SOURCE),
     (
         "LICENSE-APACHE",
         include_bytes!("../../../resources/rust-notices/1.100.0/LICENSE-APACHE"),

@@ -1,7 +1,6 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_notices, capture_snapshot, native_output_inventory,
-    prepare_native_from_workspace, read_workspace_lock, require_remote_source, support_inputs,
-    verify_retained, verify_selected_notices_from_workspace,
+    PackageRequest, Result, capture_notices, native_output_inventory, read_workspace_lock,
+    require_remote_source, support_inputs, verify_retained, verify_selected_notices_from_workspace,
 };
 use serde::Deserialize;
 use std::{
@@ -23,8 +22,6 @@ struct Package {
 enum Mode<'a> {
     Verify,
     Capture(&'a str),
-    Snapshot(Option<&'a str>),
-    PrepareNative(Option<&'a str>),
     VerifySelectedNotices,
 }
 
@@ -57,21 +54,11 @@ fn run() -> Result<()> {
     let mode = match args.as_slice() {
         [] => Mode::Verify,
         [command] if command == "verify-selected-notices" => Mode::VerifySelectedNotices,
-        [command] if command == "prepare-native" => Mode::PrepareNative(None),
-        [command, directory] if command == "prepare-native" => {
-            Mode::PrepareNative(Some(notice_directory(directory)?))
-        }
         [command, directory] if command == "capture" => Mode::Capture(notice_directory(directory)?),
-        [command] if command == "snapshot" => Mode::Snapshot(None),
-        [command, directory] if command == "snapshot" => {
-            Mode::Snapshot(Some(notice_directory(directory)?))
-        }
         _ => {
             return Err(concat!(
                 "Usage: sdk-cargo-registry ",
-                "[verify-selected-notices | capture notice-directory | ",
-                "snapshot [notice-directory] | ",
-                "prepare-native [notice-directory]] < request.json\n",
+                "[verify-selected-notices | capture notice-directory] < request.json\n",
                 "       sdk-cargo-registry support-inputs sdk-root",
             )
             .into());
@@ -82,22 +69,10 @@ fn run() -> Result<()> {
     let mut stdout = io::stdout().lock();
     let cwd = env::current_dir()?;
     let root = cwd.canonicalize()?;
-    if let Mode::PrepareNative(directory) = mode {
-        let preparation = prepare_native_from_workspace(&input, &root, &cwd, directory)?;
-        serde_json::to_writer(&mut stdout, &preparation)?;
-        writeln!(stdout)?;
-        return Ok(());
-    }
     if matches!(mode, Mode::VerifySelectedNotices) {
         verify_selected_notices_from_workspace(&input, &root, &cwd)?;
     } else {
         let lock = read_workspace_lock(&root)?;
-        if let Mode::Snapshot(directory) = mode {
-            let snapshot = capture_snapshot(&lock, &input, &root, directory)?;
-            serde_json::to_writer(&mut stdout, &snapshot)?;
-            writeln!(stdout)?;
-            return Ok(());
-        }
         let packages: Vec<Package> = serde_json::from_slice(&input)?;
         let requests = packages
             .iter()

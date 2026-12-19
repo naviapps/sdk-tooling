@@ -118,21 +118,22 @@ artifact verification. Use Cargo dependencies for normal linked Rust code.
 
 The [`sdk-macos-inspector`](../crates/macos-inspector/Cargo.toml) library exposes
 `assemble_xcframework` and `inspect_signed_framework`. Assembly uses the
-application's verified arm64 and x86_64 dylibs, header names and length-prefixed
-header, module map, plist and notice bytes. It creates a versioned framework,
+application's verified arm64 and x86_64 dylibs and typed `FrameworkMembers`
+containing named header, module map, plist and notice bytes. It creates a versioned framework,
 combines and strips the slices, signs it ad hoc and packages it with Xcode. Pass
 the explicit child process environment. Signed-framework inspection verifies
 both slice's deployment version, install name, C exports and expected ABI
 before checking the bundle signature. The product retains its own input and
 artifact inventory and verifies that the staged and published bytes agree.
 
-The `cargo-build-receipt` catalog role supplies the standalone Cargo
-compiler-artifact verifier for product-owned native producers. Keep the exact
-selected Cargo graph, compiler identity and build flags in the product receipt.
-The `sdk-cargo-consumer-identity` crate exposes the same verifier as
-`record_request` and `verify_request`; enable its `source-bytes` feature to
-compare `RECEIPT_SOURCE` with the retained catalog input before linking its
-implementation to a product-owned verifier.
+The `cargo-build-receipt` catalog role supplies the Cargo compiler-artifact
+verifier source. Keep the exact selected Cargo graph, compiler identity and
+build flags in the product receipt. The `sdk-cargo-consumer-identity` crate
+parses Cargo messages with `completed_artifacts`, recording typed `Unit`
+values with `record` from the expected `BuildPackage` identities. Its CLI
+uses `record_request` and `verify_request`. Enable its `source-bytes` feature
+to compare `RECEIPT_SOURCE` with the retained catalog input before linking
+its implementation to a product-owned verifier.
 
 ### Generated C declarations
 
@@ -141,9 +142,22 @@ implementation to a product-owned verifier.
 path and the selected environment. A product declares its Cargo package, FFI
 crate path, module, C symbol prefix and umbrella-header policy. Tooling resolves
 and checks the pinned generator, then returns the UTF-8 header and module map.
+The generator CLI accepts caller-acquired locked metadata through `--metadata`,
+which lets Tooling control the subprocess environment and reuse one metadata
+result across products.
 The standalone Rust CLI also accepts a `render` JSON request or a `stage` array
 for publication as a batch. Preserve exact generated ABI semantics and regenerate
 headers from Rust when changing the ABI.
+
+### Sparkle release verification
+
+The [`sparkle-release`](../crates/sparkle-release/Cargo.toml) library verifies
+Sparkle appcasts, candidate build numbers, SHA-256 manifests and Ed25519 artifact
+signatures. It originated in the [Homebrew tap](https://github.com/naviapps/homebrew-tap)
+and retains its [original license](../crates/sparkle-release/LICENSE). Release
+consumers pin the crate by full Git revision and supply the expected version,
+artifact URL, checksums and trusted public key. Hosts own publication, credential
+handling and release authorization.
 
 ### Upstream notices
 
@@ -155,9 +169,13 @@ notices. `verify_with_retained_notices` verifies separately retained originals.
 The library's `consumer-checks` feature enables independent Git consumer and
 Windows acceptance checks. The `sdk-tooling` CLI enables this feature. Notice
 verification requires neither the feature nor its MSVC inspection dependencies.
-The native `registry-notices` command checks default-feature normal and build
-dependency graphs, with repeated `--package` and `--target` arguments. It uses
-locked offline metadata for each target and the verified registry archives.
+The `acquire_locked_graph` API acquires default-feature normal and build
+dependency graphs from locked offline Cargo metadata with a caller-selected
+environment. It returns typed package identities, paths and target features.
+`select_locked_graph_from_metadata` admits equivalent existing metadata against
+the same lock snapshot. The native `registry-notices` command verifies registry
+archives for the selected graph using repeated `--package` and `--target`
+arguments.
 
 When an exact crate archive omits an upstream license body, retain the original
 from its declared Git commit or a separately pinned authoritative source.
@@ -215,6 +233,9 @@ target; x64 product fixtures can run under Windows emulation on ARM64.
 
 `windows-rust` accepts SDK policy from `[checks.windows_rust]` and runs the
 locked fetch, offline Clippy/tests and fixture builds with verified x64 MSVC.
+Within one acceptance, checks and fixture builds share a fresh Cargo target
+directory when build settings match. Fixture executables must come from the
+explicit build, and static CRT or differently configured builds remain isolated.
 Declare `name`, Cargo `check` and `build` argument arrays, and one of:
 
 - `executable` for a single owned program, optionally `packaged_desktop = true`

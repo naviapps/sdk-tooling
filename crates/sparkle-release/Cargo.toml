@@ -1,0 +1,13 @@
+[package]
+name = "sparkle-release"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99.1"
+
+[dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["hazmat"] }
+roxmltree = { version = "0.21.2", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.1", default-features = false }

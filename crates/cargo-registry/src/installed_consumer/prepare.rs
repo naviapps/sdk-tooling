@@ -255,7 +255,7 @@ pub(super) fn prepare(
 fn pinned_channel(root: &Path) -> Result<String> {
     let input = crate::workspace::read_input(root, Path::new("rust-toolchain.toml"))?
         .ok_or("Expected an ordinary rust-toolchain.toml")?;
-    let manifest: toml::Value = toml::from_slice(&input.bytes)?;
+    let manifest: toml::Value = toml::from_slice(&input)?;
     Ok(manifest
         .get("toolchain")
         .and_then(|table| table.get("channel"))

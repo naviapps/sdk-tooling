@@ -1,6 +1,8 @@
 #![cfg(target_os = "macos")]
 
-use sdk_macos_inspector::{FrameworkContract, inspect_signed_framework};
+use sdk_macos_inspector::{
+    FrameworkContract, FrameworkMembers, assemble_xcframework, inspect_signed_framework,
+};
 use std::{
     env,
     ffi::OsStr,
@@ -124,6 +126,7 @@ __attribute__((visibility(\"default\"))) int fixture_second(void) { return 2; }
     assert_eq!(output.stdout, b"2");
     assert!(output.stderr.is_empty(), "{output:?}");
     verify_signed_framework(&fixture, &library);
+    verify_assembly(&fixture, [&arm, &intel]);
     rejected(inspect_header(
         &library,
         INSTALL_NAME,
@@ -145,6 +148,71 @@ __attribute__((visibility(\"default\"))) int fixture_second(void) { return 2; }
     let different_intel = fixture.slice(&source, "x86_64", "12.0");
     let library = fixture.universal("mixed minimum.dylib", &[&arm, &different_intel]);
     rejected(inspect_header(&library, INSTALL_NAME, HEADER));
+}
+
+fn verify_assembly(fixture: &Fixture, libraries: [&Path; 2]) {
+    let root = fixture.0.canonicalize().unwrap();
+    let work = root.join("assembly");
+    fs::create_dir(&work).unwrap();
+    let output = root.join("CInspector.xcframework");
+    let headers = [
+        (OsStr::new("fixture.h"), HEADER),
+        (
+            OsStr::new("nested/other.h"),
+            b"/* second header */\n".as_slice(),
+        ),
+    ];
+    let module_map = b"framework module CInspector { header \"fixture.h\" export * }\n";
+    let info_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>CInspector</string>
+<key>CFBundleIdentifier</key><string>org.example.CInspector</string>
+<key>CFBundleName</key><string>CInspector</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>MinimumOSVersion</key><string>11.0</string>
+</dict></plist>"#;
+    let notices = b"Fixture notice.\n";
+    assemble_xcframework(
+        &output,
+        &work,
+        OsStr::new("CInspector"),
+        libraries,
+        FrameworkMembers {
+            headers: &headers,
+            module_map,
+            info_plist,
+            notices,
+        },
+        &env::vars_os().collect(),
+    )
+    .unwrap();
+    let framework = output.join("macos-arm64_x86_64/CInspector.framework");
+    for (path, expected) in [
+        ("Headers/fixture.h", HEADER),
+        ("Headers/nested/other.h", headers[1].1),
+        ("Modules/module.modulemap", module_map.as_slice()),
+        ("Resources/Info.plist", info_plist.as_slice()),
+        ("Resources/ThirdPartyNotices.txt", notices.as_slice()),
+    ] {
+        assert_eq!(fs::read(framework.join(path)).unwrap(), expected);
+    }
+    assert_eq!(
+        inspect_signed_framework(
+            &framework.join("CInspector"),
+            &framework,
+            HEADER,
+            FrameworkContract {
+                minimum_macos: OsStr::new(MINIMUM_MACOS),
+                install_name: OsStr::new(INSTALL_NAME),
+                symbol_prefix: OsStr::new("fixture_"),
+                abi_macro: OsStr::new("FIXTURE_ABI_VERSION"),
+            },
+            Some(2),
+            &env::vars_os().collect(),
+        ),
+        Ok(2)
+    );
 }
 
 fn verify_signed_framework(fixture: &Fixture, library: &Path) {

@@ -8,6 +8,7 @@ members = [
   "crates/quality",
   "crates/rust-runtime",
   "crates/sdk-tooling",
+  "crates/sparkle-release",
   "crates/windows-pe",
 ]
 resolver = "3"

@@ -29,7 +29,7 @@ mod retained;
 #[cfg(feature = "consumer-checks")]
 #[path = "../../sdk_manifest.rs"]
 mod sdk_manifest;
-mod snapshot;
+mod selected_notices;
 mod support_inputs;
 #[cfg(feature = "consumer-checks")]
 mod windows_acceptance;
@@ -44,7 +44,9 @@ pub use git_build::{
 #[doc(hidden)]
 pub use git_notice::verify_inherited_notice;
 #[doc(hidden)]
-pub use graph::{select_graphs, select_locked_graph_from_metadata};
+pub use graph::{
+    DependencyGraph, DependencyPackage, acquire_locked_graph, select_locked_graph_from_metadata,
+};
 #[cfg(feature = "consumer-checks")]
 #[doc(hidden)]
 pub use installed_consumer::{ConsumerOptions, check_declared_consumer, run_consumer};
@@ -57,9 +59,8 @@ pub use retained::{
     verify_with_retained_notices,
 };
 #[doc(hidden)]
-pub use snapshot::{
-    capture_snapshot, prepare_native, prepare_native_from_workspace, verify_registry_notices,
-    verify_selected_notices, verify_selected_notices_from_workspace,
+pub use selected_notices::{
+    verify_registry_notices, verify_selected_notices, verify_selected_notices_from_workspace,
 };
 #[doc(hidden)]
 pub use support_inputs::support_inputs;
@@ -111,8 +112,6 @@ pub enum NoticeScope {
 struct VerifiedArchive {
     package: VerifiedPackage,
     checksum: String,
-    crate_path: PathBuf,
-    inputs: Option<Hashes>,
 }
 
 #[derive(Deserialize)]
@@ -183,7 +182,7 @@ fn verify_packages(
     let index = lock.index();
     requests
         .iter()
-        .map(|request| verify_package(&index, request, false, Some(scope), retained.as_deref_mut()))
+        .map(|request| verify_package(&index, request, scope, retained.as_deref_mut()))
         .collect()
 }
 
@@ -222,14 +221,13 @@ impl<'a> LockIndex<'a> {
 fn verify_package(
     lock: &LockIndex<'_>,
     request: &PackageRequest<'_>,
-    sources: bool,
-    scope: Option<NoticeScope>,
+    scope: NoticeScope,
     retained: Option<&mut retained::Index>,
 ) -> Result<VerifiedArchive> {
     if !ordinary_component(request.name) || !ordinary_component(request.version) {
         return Err("Unsafe Cargo package identity".into());
     }
-    verify_locked_package(lock, request, sources, scope, retained).map_err(|error| {
+    verify_locked_package(lock, request, scope, retained).map_err(|error| {
         format!(
             "Registry dependency {}-{}: {error}",
             request.name, request.version
@@ -241,8 +239,7 @@ fn verify_package(
 fn verify_locked_package(
     lock: &LockIndex<'_>,
     request: &PackageRequest<'_>,
-    sources: bool,
-    scope: Option<NoticeScope>,
+    scope: NoticeScope,
     retained: Option<&mut retained::Index>,
 ) -> Result<VerifiedArchive> {
     if !request.source.starts_with("registry+") && !request.source.starts_with("sparse+") {
@@ -273,17 +270,13 @@ fn verify_locked_package(
         return Err("Registry archive package identity differs".into());
     }
     verify_tree(&crate_path, &archive.files)?;
-    let notices = if scope.is_some() {
-        finish_notices(
-            &content,
-            &directory,
-            &archive.files,
-            &manifest.package,
-            archive.notices,
-        )?
-    } else {
-        Vec::new()
-    };
+    let notices = finish_notices(
+        &content,
+        &directory,
+        &archive.files,
+        &manifest.package,
+        archive.notices,
+    )?;
     if let Some(retained) = retained {
         retained.verify_package(
             &directory,
@@ -300,8 +293,6 @@ fn verify_locked_package(
             notices,
         },
         checksum: checksum.to_owned(),
-        crate_path,
-        inputs: sources.then_some(archive.files),
     })
 }
 
@@ -441,7 +432,7 @@ fn index_archive(
     content: &[u8],
     directory: &str,
     capture_vcs: bool,
-    scope: Option<NoticeScope>,
+    scope: NoticeScope,
     sqlite: bool,
 ) -> Result<ArchiveIndex> {
     let mut archive = open_archive(content);
@@ -477,25 +468,22 @@ fn index_archive(
         let relative = relative.to_owned();
         let is_manifest = relative == "Cargo.toml";
         let is_vcs = capture_vcs && relative == ".cargo_vcs_info.json";
-        let mut capture_notice = scope.is_some_and(|scope| {
-            is_notice_name(&relative, scope)
-                || manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest.package.declared_license())
-                    == Some(relative.as_str())
-                || (sqlite && relative == SQLITE_HEADER)
-        });
+        let mut capture_notice = is_notice_name(&relative, scope)
+            || manifest
+                .as_ref()
+                .and_then(|manifest| manifest.package.declared_license())
+                == Some(relative.as_str())
+            || (sqlite && relative == SQLITE_HEADER);
         let (size, digest) = if is_manifest || is_vcs || capture_notice {
             let mut bytes = Vec::new();
             let size = entry.read_to_end(&mut bytes)?;
             let digest = Sha256::digest(&bytes).into();
             if is_manifest {
                 manifest = toml::from_slice(&bytes).ok();
-                capture_notice = scope.is_some()
-                    && manifest
-                        .as_ref()
-                        .and_then(|manifest| manifest.package.declared_license())
-                        == Some(relative.as_str());
+                capture_notice = manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.package.declared_license())
+                    == Some(relative.as_str());
             }
             if capture_notice {
                 if is_vcs {
