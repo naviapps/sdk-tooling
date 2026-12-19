@@ -136,6 +136,8 @@ pub fn check_windows_rust(root: &Path, arguments: &[OsString]) -> Result<()> {
             .args(["--target", TARGET, "--locked", "--offline"]);
         if operation == "clippy" {
             command.args(["--all-targets", "--", "-D", "warnings"]);
+        } else {
+            command.arg("--quiet");
         }
         run(&mut command, None)?;
     }

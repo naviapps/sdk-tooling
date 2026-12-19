@@ -2,6 +2,8 @@
 
 use crate::{Error, MANIFEST, PLATFORMS, Plan, load_plan};
 use clap::Args;
+use serde::Deserialize;
+use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -46,6 +48,151 @@ pub struct HostedArguments {
     tooling_repository: Option<String>,
 }
 
+#[derive(Args)]
+pub struct HostedPlanArguments {
+    #[arg(long, default_value = "")]
+    sdk: String,
+    #[arg(long, default_value = "")]
+    revision: String,
+    #[arg(long, default_value = "")]
+    requests: String,
+    #[arg(long)]
+    tooling_repository: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SdkRequest {
+    sdk: String,
+    revision: String,
+}
+
+pub(crate) fn plan_batch(arguments: HostedPlanArguments) -> Result<(), Error> {
+    let tooling_repository = arguments
+        .tooling_repository
+        .or_else(|| env::var("GITHUB_REPOSITORY").ok())
+        .unwrap_or_default();
+    let requests = batch_requests(
+        &tooling_repository,
+        &arguments.sdk,
+        &arguments.revision,
+        &arguments.requests,
+    )?;
+    let workspace = tempfile::Builder::new()
+        .prefix("sdk-distribution-plan-")
+        .tempdir()?;
+    let root = workspace.path().canonicalize()?;
+    let mut include = Vec::new();
+    for (index, (request, repository)) in requests.iter().enumerate() {
+        let source = root.join(index.to_string());
+        let environment = child_environment(env::vars_os(), &request.revision);
+        let url = format!("https://github.com/{repository}.git");
+        checkout_main(&source, &url, &request.revision, &environment)?;
+        let (plan, pin) = admit_plan(&source, &request.revision, repository, &environment)?;
+        include.extend(matrix_rows(request, repository, &plan, &pin));
+    }
+    workspace.close()?;
+    write_output(&[("matrix", &json!({ "include": include }).to_string())])
+}
+
+fn batch_requests(
+    tooling_repository: &str,
+    sdk: &str,
+    revision: &str,
+    requests: &str,
+) -> Result<Vec<(SdkRequest, String)>, Error> {
+    let requests: Vec<SdkRequest> = if requests.is_empty() {
+        vec![SdkRequest {
+            sdk: sdk.into(),
+            revision: revision.into(),
+        }]
+    } else {
+        if !sdk.is_empty() || !revision.is_empty() {
+            return Err("Specify one SDK and revision or a JSON request array".into());
+        }
+        serde_json::from_str(requests)?
+    };
+    if requests.is_empty() || requests.len() > 64 {
+        return Err("Specify between 1 and 64 SDK requests".into());
+    }
+    let mut seen = BTreeSet::new();
+    requests
+        .into_iter()
+        .map(|request| {
+            let repository = sdk_repository(tooling_repository, &request.sdk, &request.revision)?;
+            if !seen.insert((repository.to_ascii_lowercase(), request.revision.clone())) {
+                return Err("Duplicate SDK distribution request".into());
+            }
+            Ok((request, repository))
+        })
+        .collect()
+}
+
+fn matrix_rows(request: &SdkRequest, repository: &str, plan: &Plan, pin: &str) -> Vec<Json> {
+    PLATFORMS
+        .iter()
+        .filter(|platform| plan.contains_key(**platform))
+        .map(|platform| {
+            json!({
+                "sdk": request.sdk,
+                "repository": repository,
+                "revision": request.revision,
+                "tooling-revision": pin,
+                "platform": platform,
+            })
+        })
+        .collect()
+}
+
+fn checkout_main(
+    root: &Path,
+    url: &str,
+    revision: &str,
+    environment: &Environment,
+) -> Result<(), Error> {
+    fs::create_dir(root)?;
+    invoke(
+        root,
+        environment,
+        &strings(&["git", "init", "--quiet", "--template="]),
+    )?;
+    invoke(
+        root,
+        environment,
+        &strings(&["git", "remote", "add", "origin", url]),
+    )?;
+    invoke(
+        root,
+        environment,
+        &strings(&[
+            "git",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ]),
+    )?;
+    invoke(
+        root,
+        environment,
+        &strings(&["git", "checkout", "--quiet", "--detach", revision]),
+    )
+}
+
+fn admit_plan(
+    root: &Path,
+    revision: &str,
+    repository: &str,
+    environment: &Environment,
+) -> Result<(Plan, String), Error> {
+    verify_checkout(root, revision, repository, environment, true)?;
+    let plan = load_plan(root)?;
+    let pin = tooling_revision(&read_table(root, MANIFEST)?)?.to_owned();
+    Ok((plan, pin))
+}
+
 pub(crate) fn run(arguments: HostedArguments, root: &Path) -> Result<(), Error> {
     let repository = arguments
         .tooling_repository
@@ -58,18 +205,9 @@ pub(crate) fn run(arguments: HostedArguments, root: &Path) -> Result<(), Error> 
 
     let source = root.canonicalize()?;
     let mut environment = child_environment(env::vars_os(), &arguments.revision);
-    verify_checkout(
-        &source,
-        &arguments.revision,
-        &sdk_repository,
-        &environment,
-        true,
-    )?;
-    let plan = load_plan(&source)?;
-    let manifest = read_table(&source, MANIFEST)?;
-    let pin = tooling_revision(&manifest)?;
+    let (plan, pin) = admit_plan(&source, &arguments.revision, &sdk_repository, &environment)?;
     if arguments.mode == "plan" {
-        let workflow = workflow_plan(&plan, pin);
+        let workflow = workflow_plan(&plan, &pin);
         let values: Vec<_> = workflow
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
@@ -84,7 +222,7 @@ pub(crate) fn run(arguments: HostedArguments, root: &Path) -> Result<(), Error> 
         .tooling
         .ok_or("Distribution checks require --tooling with the pinned checkout")?
         .canonicalize()?;
-    verify_checkout(&tooling, pin, &repository, &environment, false)?;
+    verify_checkout(&tooling, &pin, &repository, &environment, false)?;
     if let Some(temp) = environment
         .get(OsStr::new("RUNNER_TEMP"))
         .filter(|value| !value.is_empty())
@@ -446,6 +584,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn single_and_batch_requests_use_the_same_exact_identity_validation() {
+        let revision = "a".repeat(40);
+        let historical = "b".repeat(40);
+        let single = batch_requests("owner/tooling", "sdk", &revision, "").unwrap();
+        let requests = json!([
+            {"sdk": "sdk", "revision": revision},
+            {"sdk": "other", "revision": historical}
+        ])
+        .to_string();
+        let batch = batch_requests("owner/tooling", "", "", &requests).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].0.sdk, single[0].0.sdk);
+        assert_eq!(batch[0].0.revision, single[0].0.revision);
+        assert_eq!(batch[0].1, single[0].1);
+        assert_eq!(batch[1].0.revision, historical);
+        assert_eq!(batch[1].1, "owner/other");
+        assert!(batch_requests("owner/tooling", "sdk", &revision, &requests).is_err());
+        assert!(batch_requests("owner/tooling", "", "", "").is_err());
+        for invalid in [
+            json!([]),
+            json!([{"sdk": "sdk", "revision": "main"}]),
+            json!([{"sdk": "../sdk", "revision": revision}]),
+            json!([{"sdk": "tooling", "revision": revision}]),
+            json!([{"sdk": "sdk", "revision": revision, "platform": "windows"}]),
+            json!([
+                {"sdk": "sdk", "revision": revision},
+                {"sdk": "SDK", "revision": revision}
+            ]),
+            json!(
+                (0..65)
+                    .map(|index| json!({"sdk": "sdk", "revision": format!("{index:040x}")}))
+                    .collect::<Vec<_>>()
+            ),
+        ] {
+            assert!(batch_requests("owner/tooling", "", "", &invalid.to_string()).is_err());
+        }
+    }
+
+    #[test]
     fn hosted_request_and_environment_bind_the_exact_public_source() {
         let revision = "a".repeat(40);
         assert_eq!(
@@ -513,21 +690,68 @@ mod tests {
             "https://github.com/owner/sdk.git",
         ]);
         fs::write(root.join("source"), "initial").unwrap();
-        git(&["add", "source"]);
+        let producer_pin = "b".repeat(40);
+        fs::write(
+            root.join(MANIFEST),
+            format!(
+                "[tooling]\nrevision = '{producer_pin}'\n[distribution.macos]\ncommands = [['cargo', 'test']]\n[distribution.windows]\ncommands = [['sdk-tooling', 'rust-consumers']]\n"
+            ),
+        )
+        .unwrap();
+        git(&["add", "source", MANIFEST]);
         git(&["commit", "--quiet", "-m", "initial"]);
         let revision = git(&["rev-parse", "HEAD"]);
         git(&["update-ref", "refs/remotes/origin/main", &revision]);
-        verify_checkout(&root, &revision, "owner/sdk", &environment, true).unwrap();
+        let (plan, pin) = admit_plan(&root, &revision, "owner/sdk", &environment).unwrap();
+        let request = SdkRequest {
+            sdk: "sdk".into(),
+            revision: revision.clone(),
+        };
+        let rows = matrix_rows(&request, "owner/sdk", &plan, &pin);
+        assert_eq!(
+            rows,
+            vec![
+                json!({"sdk": "sdk", "repository": "owner/sdk", "revision": revision, "tooling-revision": producer_pin, "platform": "macos"}),
+                json!({"sdk": "sdk", "repository": "owner/sdk", "revision": revision, "tooling-revision": producer_pin, "platform": "windows"})
+            ]
+        );
         assert!(verify_checkout(&root, &revision, "owner/other", &environment, false).is_err());
         fs::write(root.join("untracked"), "changed").unwrap();
-        assert!(verify_checkout(&root, &revision, "owner/sdk", &environment, true).is_err());
+        assert!(admit_plan(&root, &revision, "owner/sdk", &environment).is_err());
         fs::remove_file(root.join("untracked")).unwrap();
         fs::write(root.join("source"), "next").unwrap();
         git(&["add", "source"]);
         git(&["commit", "--quiet", "-m", "next"]);
         let next = git(&["rev-parse", "HEAD"]);
-        assert!(verify_checkout(&root, &next, "owner/sdk", &environment, true).is_err());
+        assert!(admit_plan(&root, &next, "owner/sdk", &environment).is_err());
         assert!(verify_checkout(&root, &revision, "owner/sdk", &environment, false).is_err());
         verify_checkout(&root, &next, "owner/sdk", &environment, false).unwrap();
+
+        // The planner runs on Linux. Fetch only main, then admit the requested historical revision.
+        #[cfg(unix)]
+        {
+            let workspace = tempfile::tempdir().unwrap();
+            let checkout = workspace.path().canonicalize().unwrap().join("checkout");
+            checkout_main(&checkout, root.to_str().unwrap(), &revision, &environment).unwrap();
+            invoke(
+                &checkout,
+                &environment,
+                &strings(&[
+                    "git",
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "https://github.com/owner/sdk.git",
+                ]),
+            )
+            .unwrap();
+            assert_eq!(
+                admit_plan(&checkout, &revision, "owner/sdk", &environment).unwrap(),
+                (plan, pin)
+            );
+            // The checkout can supply its own exact revision, with other revisions rejected.
+            verify_checkout(&checkout, &revision, "owner/sdk", &environment, false).unwrap();
+            assert!(verify_checkout(&checkout, &next, "owner/sdk", &environment, false).is_err());
+        }
     }
 }

@@ -65,4 +65,4 @@ jobs:
           set -euo pipefail
           target='${{ matrix.target }}'
           cargo clippy --locked --offline --workspace --target "$target" --all-targets -- -D warnings
-          cargo test --locked --offline --workspace --target "$target"
+          cargo test --quiet --locked --offline --workspace --target "$target"

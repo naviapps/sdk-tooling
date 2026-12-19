@@ -55,6 +55,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check out the SDK's pinned tooling
+        if: inputs.tooling-revision != github.sha
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tooling-revision }}
@@ -71,7 +72,9 @@ jobs:
           add_shims_to_path: false
       - name: Run SDK distribution checks
         working-directory: dispatcher
-        run: cargo run --quiet --locked --target host-tuple -p sdk-tooling -- hosted --root ../sdk "$SDK_PLATFORM" "$SDK_NAME" "$SDK_REVISION" --tooling ../sdk-tooling
+        env:
+          SDK_TOOLING_ROOT: ${{ inputs.tooling-revision == github.sha && '../dispatcher' || '../sdk-tooling' }}
+        run: cargo run --quiet --locked --target host-tuple -p sdk-tooling -- hosted --root ../sdk "$SDK_PLATFORM" "$SDK_NAME" "$SDK_REVISION" --tooling "$SDK_TOOLING_ROOT"
 
       - name: Upload Windows native builds and acceptance evidence
         if: inputs.platform == 'windows'

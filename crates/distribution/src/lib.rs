@@ -10,7 +10,7 @@ use toml::{Table, Value};
 use unicode_general_category::get_general_category;
 
 mod hosted;
-pub use hosted::HostedArguments;
+pub use hosted::{HostedArguments, HostedPlanArguments};
 
 pub type Error = Box<dyn std::error::Error>;
 type Plan = BTreeMap<String, Vec<Vec<String>>>;
@@ -73,6 +73,11 @@ fn remove_workspace(scratch: tempfile::TempDir) -> io::Result<()> {
 /// Admit a pinned SDK checkout and dispatch its distribution command.
 pub fn run_hosted(arguments: HostedArguments, root: &Path) -> Result<(), Error> {
     hosted::run(arguments, root)
+}
+
+/// Admit SDK revisions and emit their hosted platform matrix.
+pub fn run_hosted_plan(arguments: HostedPlanArguments) -> Result<(), Error> {
+    hosted::plan_batch(arguments)
 }
 
 fn load_plan(root: &Path) -> Result<Plan, Error> {

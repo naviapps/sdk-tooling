@@ -72,16 +72,30 @@ that use `--offline`.
 ## Hosted distribution
 
 The [distribution workflow](../.github/workflows/check-sdk-distribution.yml)
-accepts the repository name and its full commit SHA on `main`. It admits the
-exact clean checkout, reads the producer pin, and runs only the platforms
-listed in the distribution plan. A worker builds the locked native CLI from
-that producer revision and verifies that it reads the same plan before running
-it. The dispatcher removes credentials and unrelated Git and VM settings from
-child environments.
+accepts a repository name and its full commit SHA on `main`, or a batch of up
+to 64 unique SDK revisions. One planner admits each exact clean checkout,
+reads its producer pin, and dispatches the declared platforms as independent
+jobs. A worker builds the locked native CLI from that producer revision and
+verifies that it reads the same plan before running it. When the producer pin
+equals the dispatcher revision, both use the same checkout and Cargo build
+directory. The dispatcher removes credentials and unrelated Git and VM settings
+from child environments.
 
 ```sh
 gh workflow run check-sdk-distribution.yml --repo naviapps/sdk-tooling \
   --field sdk=configuration-storage --field "revision=$(git rev-parse HEAD)"
+```
+
+For a batch, set only the `requests` input to a JSON array with `sdk` and
+`revision` for every requested SDK. Each revision must be a full lowercase
+commit SHA on that SDK's `main` branch. The run reports every SDK and platform.
+
+```sh
+gh workflow run check-sdk-distribution.yml --repo naviapps/sdk-tooling \
+  --field 'requests=[
+    {"sdk":"configuration-storage","revision":"CONFIGURATION_STORAGE_FULL_SHA"},
+    {"sdk":"preset-documents","revision":"PRESET_DOCUMENTS_FULL_SHA"}
+  ]'
 ```
 
 Windows jobs upload `RUNNER_TEMP/sdk-acceptance` when present. Desktop checks

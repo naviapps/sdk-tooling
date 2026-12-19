@@ -12,7 +12,7 @@ description = "Verify shared SDK mechanisms and contributor tooling"
 depends = ["lint"]
 run = [
   "cargo clippy --locked --workspace --all-targets -- -D warnings",
-  "cargo test --locked --workspace",
+  "cargo test --quiet --locked --workspace",
 ]
 
 [tasks.lint]

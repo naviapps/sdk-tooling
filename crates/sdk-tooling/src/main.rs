@@ -63,6 +63,8 @@ enum Command {
         #[command(flatten)]
         arguments: sdk_distribution::HostedArguments,
     },
+    /// Plan hosted distribution checks for one or more verified SDK revisions.
+    HostedPlan(sdk_distribution::HostedPlanArguments),
 }
 
 #[derive(Args)]
@@ -152,6 +154,7 @@ fn run(command: Command) -> Result<ExitCode, Error> {
         Command::Hosted { root, arguments } => {
             sdk_distribution::run_hosted(arguments, &sdk_root(root)?)?;
         }
+        Command::HostedPlan(arguments) => sdk_distribution::run_hosted_plan(arguments)?,
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -402,6 +402,7 @@ name = "sdk-distribution"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde",
  "serde_json",
  "tempfile",
  "toml",

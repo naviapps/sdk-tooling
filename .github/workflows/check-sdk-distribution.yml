@@ -1,5 +1,5 @@
 name: SDK distribution checks
-run-name: ${{ inputs.sdk }} distribution at ${{ inputs.revision }}
+run-name: ${{ inputs.requests != '' && 'SDK distribution batch' || format('{0} distribution at {1}', inputs.sdk, inputs.revision) }}
 
 on:
   workflow_dispatch:
@@ -7,33 +7,33 @@ on:
       sdk:
         description: Repository name in this organization
         type: string
-        required: true
       revision:
         description: Full SDK commit SHA on main
         type: string
-        required: true
+      requests:
+        description: JSON array of SDK and revision pairs instead of a single SDK
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: sdk-distribution-${{ inputs.sdk }}-${{ inputs.revision }}
+  group: sdk-distribution-${{ inputs.requests != '' && github.run_id || format('{0}-{1}', inputs.sdk, inputs.revision) }}
   cancel-in-progress: false
 
 env:
   SDK_NAME: ${{ inputs.sdk }}
   SDK_REVISION: ${{ inputs.revision }}
+  SDK_REQUESTS: ${{ inputs.requests }}
   GIT_TERMINAL_PROMPT: "0"
 
 jobs:
   plan:
-    name: Read the distribution plan
+    name: Read distribution plans
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      repository: ${{ steps.source.outputs.repository }}
-      platforms: ${{ steps.plan.outputs.platforms }}
-      tooling-revision: ${{ steps.plan.outputs.revision }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - name: Check out the dispatcher
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,39 +43,21 @@ jobs:
       - name: Select dispatcher Rust toolchain
         working-directory: dispatcher
         run: rustup show
-      - name: Validate the requested source identity
-        id: source
-        working-directory: dispatcher
-        run: cargo run --quiet --locked --target host-tuple -p sdk-tooling -- hosted identity "$SDK_NAME" "$SDK_REVISION"
-      - name: Check out the candidate SDK
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ steps.source.outputs.repository }}
-          ref: ${{ inputs.revision }}
-          path: sdk
-          fetch-depth: 0
-          sparse-checkout: |
-            /sdk-tooling.toml
-            /mise.toml
-            /rust-toolchain.toml
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Read the verified SDK plan
+      - name: Read verified SDK plans
         id: plan
         working-directory: dispatcher
-        run: cargo run --quiet --locked --target host-tuple -p sdk-tooling -- hosted --root ../sdk plan "$SDK_NAME" "$SDK_REVISION"
+        run: cargo run --quiet --locked --target host-tuple -p sdk-tooling -- hosted-plan --sdk "$SDK_NAME" --revision "$SDK_REVISION" --requests "$SDK_REQUESTS"
 
   distribution:
-    name: Distribution
+    name: ${{ matrix.sdk }} distribution
     needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(needs.plan.outputs.platforms) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     uses: ./.github/workflows/check-sdk-distribution-platform.yml
     with:
-      sdk: ${{ inputs.sdk }}
-      repository: ${{ needs.plan.outputs.repository }}
-      revision: ${{ inputs.revision }}
-      tooling-revision: ${{ needs.plan.outputs.tooling-revision }}
+      sdk: ${{ matrix.sdk }}
+      repository: ${{ matrix.repository }}
+      revision: ${{ matrix.revision }}
+      tooling-revision: ${{ matrix.tooling-revision }}
       platform: ${{ matrix.platform }}
