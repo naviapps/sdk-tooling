@@ -1,8 +1,12 @@
 #![cfg(target_os = "macos")]
 
+use sdk_macos_inspector::{FrameworkContract, inspect_signed_framework};
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{ErrorKind, Write},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{self, Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
@@ -119,6 +123,7 @@ __attribute__((visibility(\"default\"))) int fixture_second(void) { return 2; }
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"2");
     assert!(output.stderr.is_empty(), "{output:?}");
+    verify_signed_framework(&fixture, &library);
     rejected(inspect_header(
         &library,
         INSTALL_NAME,
@@ -140,4 +145,64 @@ __attribute__((visibility(\"default\"))) int fixture_second(void) { return 2; }
     let different_intel = fixture.slice(&source, "x86_64", "12.0");
     let library = fixture.universal("mixed minimum.dylib", &[&arm, &different_intel]);
     rejected(inspect_header(&library, INSTALL_NAME, HEADER));
+}
+
+fn verify_signed_framework(fixture: &Fixture, library: &Path) {
+    let framework = fixture.0.join("CInspector.framework");
+    let version = framework.join("Versions/A");
+    fs::create_dir_all(version.join("Resources")).unwrap();
+    symlink("A", framework.join("Versions/Current")).unwrap();
+    for name in ["CInspector", "Resources"] {
+        symlink(
+            Path::new("Versions/Current").join(name),
+            framework.join(name),
+        )
+        .unwrap();
+    }
+    let binary = version.join("CInspector");
+    fs::copy(library, &binary).unwrap();
+    let info = version.join("Resources/Info.plist");
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>CInspector</string>
+<key>CFBundleIdentifier</key><string>org.example.CInspector</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+</dict></plist>"#;
+    fs::write(&info, plist).unwrap();
+    let output = Command::new("codesign")
+        .args(["--force", "--sign", "-", "--timestamp=none"])
+        .arg(&framework)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let inspect = |library: &Path, expected_abi| {
+        inspect_signed_framework(
+            library,
+            &framework,
+            HEADER,
+            FrameworkContract {
+                minimum_macos: OsStr::new(MINIMUM_MACOS),
+                install_name: OsStr::new(INSTALL_NAME),
+                symbol_prefix: OsStr::new("fixture_"),
+                abi_macro: OsStr::new("FIXTURE_ABI_VERSION"),
+            },
+            expected_abi,
+        )
+    };
+    assert_eq!(inspect(&framework.join("CInspector"), Some(2)), Ok(2));
+    assert_eq!(
+        inspect(&binary, Some(3)),
+        Err("Native ABI receipt differs from the public headers".into())
+    );
+    assert_eq!(
+        inspect(library, None),
+        Err("Native framework library escapes its bundle".into())
+    );
+    fs::write(info, format!("{plist}\n")).unwrap();
+    assert!(
+        inspect(&binary, None)
+            .unwrap_err()
+            .starts_with("Native framework signature verification failed")
+    );
 }

@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+source-bytes = []
+
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 caseless = "0.2.2"
 hex = "0.4"

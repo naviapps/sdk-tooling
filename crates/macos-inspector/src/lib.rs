@@ -15,6 +15,14 @@ mod c_header;
 
 use c_header::CHeader;
 
+/// Source compiled for the `macos-inspector` role in the native tooling bundle.
+#[cfg(feature = "source-bytes")]
+pub const INSPECTOR_SOURCE: &[u8] = include_bytes!("lib.rs");
+
+/// Source compiled for the `c-header` role in the native tooling bundle.
+#[cfg(feature = "source-bytes")]
+pub const C_HEADER_SOURCE: &[u8] = include_bytes!("../../c_header.rs");
+
 const ARM64: u32 = 0x0100_000c;
 const X86_64: u32 = 0x0100_0007;
 const FAT32: u32 = 0xcafe_babe;
@@ -509,7 +517,7 @@ fn minimum_macos(version: &OsStr) -> Result<u32, &'static str> {
 }
 
 fn inspect_library_file(
-    library: &OsStr,
+    library: &Path,
     minimum: u32,
     install: &OsStr,
     exports: &BTreeSet<&[u8]>,
@@ -520,17 +528,17 @@ fn inspect_library_file(
 }
 
 fn inspect_c_header(
-    library: &OsStr,
-    minimum: u32,
-    install: &OsStr,
-    prefix: &OsStr,
-    abi_macro: &OsStr,
+    library: &Path,
+    header: impl Read,
+    contract: FrameworkContract<'_>,
 ) -> Result<u32, String> {
-    let prefix = c_header::identifier(prefix).ok_or("A C identifier prefix is required")?;
-    let text = io::read_to_string(io::stdin())
-        .map_err(|error| format!("Cannot read C header: {error}"))?;
+    let minimum = minimum_macos(contract.minimum_macos)?;
+    let prefix =
+        c_header::identifier(contract.symbol_prefix).ok_or("A C identifier prefix is required")?;
+    let text =
+        io::read_to_string(header).map_err(|error| format!("Cannot read C header: {error}"))?;
     let header = CHeader::parse(&text, prefix, None);
-    let version = header.version(abi_macro)?;
+    let version = header.version(contract.abi_macro)?;
     if header.functions.is_empty() {
         return Err("No public C functions match the SDK's declared prefix".into());
     }
@@ -540,11 +548,55 @@ fn inspect_c_header(
         .map(|name| format!("_{name}"))
         .collect();
     let exports = names.iter().map(|name| name.as_bytes()).collect();
-    inspect_library_file(library, minimum, install, &exports)?;
+    inspect_library_file(library, minimum, contract.install_name, &exports)?;
     Ok(version)
 }
 
-fn verify_framework_signature(framework: &OsStr) -> Result<(), String> {
+/// Deployment, linkage and C ABI expectations for a universal macOS framework.
+pub struct FrameworkContract<'a> {
+    pub minimum_macos: &'a OsStr,
+    pub install_name: &'a OsStr,
+    pub symbol_prefix: &'a OsStr,
+    pub abi_macro: &'a OsStr,
+}
+
+/// Verify a macOS framework library against its UTF-8 C header and return the header ABI.
+/// The library must match the contract in both slices before `codesign` verifies the bundle.
+pub fn inspect_signed_framework(
+    library: &Path,
+    framework: &Path,
+    header: impl Read,
+    contract: FrameworkContract<'_>,
+    expected_abi: Option<u32>,
+) -> Result<u32, String> {
+    inspect_signed_framework_matching(library, framework, header, contract, |version| {
+        expected_abi.is_none_or(|expected| expected == version)
+    })
+}
+
+fn inspect_signed_framework_matching(
+    library: &Path,
+    framework: &Path,
+    header: impl Read,
+    contract: FrameworkContract<'_>,
+    abi_matches: impl FnOnce(u32) -> bool,
+) -> Result<u32, String> {
+    let root = framework
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let binary = library.canonicalize().map_err(|error| error.to_string())?;
+    if !root.is_dir() || !binary.starts_with(&root) || !binary.is_file() {
+        return Err("Native framework library escapes its bundle".into());
+    }
+    let version = inspect_c_header(&binary, header, contract)?;
+    if !abi_matches(version) {
+        return Err("Native ABI receipt differs from the public headers".into());
+    }
+    verify_framework_signature(&root)?;
+    Ok(version)
+}
+
+fn verify_framework_signature(framework: &Path) -> Result<(), String> {
     let result = Command::new("codesign")
         .args(["--verify", "--strict"])
         .arg(framework)
@@ -700,25 +752,35 @@ fn inspect_command(arguments: &[OsString]) -> Result<(), String> {
     }
     let version = match arguments {
         [mode, library, minimum, install, prefix, abi_macro] if mode == "--inspect-c-header" => {
-            inspect_c_header(library, minimum_macos(minimum)?, install, prefix, abi_macro)
+            inspect_c_header(
+                Path::new(library),
+                io::stdin().lock(),
+                FrameworkContract {
+                    minimum_macos: minimum,
+                    install_name: install,
+                    symbol_prefix: prefix,
+                    abi_macro,
+                },
+            )
         }
         [mode, library, minimum, install, prefix, abi_macro, framework, expected_abi]
             if mode == "--inspect-signed-framework" =>
         {
-            let root = fs::canonicalize(framework).map_err(|error| error.to_string())?;
-            let binary = fs::canonicalize(library).map_err(|error| error.to_string())?;
-            if !root.is_dir() || !binary.starts_with(&root) || !binary.is_file() {
-                return Err("Native framework library escapes its bundle".into());
-            }
-            let version =
-                inspect_c_header(binary.as_os_str(), minimum_macos(minimum)?, install, prefix, abi_macro)?;
-            if !expected_abi.is_empty()
-                && expected_abi.to_str().and_then(|value| value.parse().ok()) != Some(version)
-            {
-                return Err("Native ABI receipt differs from the public headers".into());
-            }
-            verify_framework_signature(root.as_os_str())?;
-            Ok(version)
+            inspect_signed_framework_matching(
+                Path::new(library),
+                Path::new(framework),
+                io::stdin().lock(),
+                FrameworkContract {
+                    minimum_macos: minimum,
+                    install_name: install,
+                    symbol_prefix: prefix,
+                    abi_macro,
+                },
+                |version| {
+                    expected_abi.is_empty()
+                        || expected_abi.to_str().and_then(|value| value.parse().ok()) == Some(version)
+                },
+            )
         }
         [mode, ..] if mode == "--inspect-c-header" => Err("Usage: sdk-macos-inspector --inspect-c-header LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO".into()),
         [mode, ..] if mode == "--inspect-signed-framework" => Err("Usage: sdk-macos-inspector --inspect-signed-framework LIBRARY MINIMUM_MACOS INSTALL_NAME PREFIX ABI_MACRO FRAMEWORK EXPECTED_ABI".into()),
