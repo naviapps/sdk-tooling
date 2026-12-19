@@ -36,7 +36,7 @@ pub use git_consumer::verify_inherited_notice;
 #[doc(hidden)]
 pub use graph::{select_graphs, select_locked_graph_from_metadata};
 #[doc(hidden)]
-pub use installed_consumer::installed_consumer;
+pub use installed_consumer::run_installed_consumer;
 #[doc(hidden)]
 pub use native_outputs::native_output_inventory;
 #[doc(hidden)]

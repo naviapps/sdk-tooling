@@ -1,36 +1,19 @@
-use crate::{Lock, Result, git_consumer::Delivery, graph::Dependency};
+use crate::{Lock, Result, graph::Dependency};
 use sdk_windows_pe::executable_machine;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     fs::File,
     path::{Path, PathBuf},
 };
 
+mod run;
+
+pub use run::run_installed_consumer;
+
 const PUBLIC_REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const INVALID_GRAPH: &str = "Invalid Cargo normal graph record";
-
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
-enum Request {
-    Setup(Box<Delivery>),
-    Verify {
-        pins: Pins,
-        lock: Option<String>,
-        metadata: Option<String>,
-        roots: Option<[PathBuf; 2]>,
-        mode: Option<Box<Mode>>,
-        windows: bool,
-    },
-    SelectExecutable {
-        target_directory: PathBuf,
-        target: String,
-        binary: Binary,
-        messages: String,
-    },
-}
 
 #[derive(Deserialize)]
 pub(super) struct Pins {
@@ -87,73 +70,32 @@ struct Mode {
     excluded_package_affixes: BTreeSet<(String, String)>,
 }
 
-#[derive(Serialize)]
-struct Resolution<'a> {
+struct Resolution {
     package_count: usize,
-    normal_dependencies: Option<Vec<&'a str>>,
+    normal_dependencies: Option<Vec<String>>,
     graph_error: Option<String>,
     binary: Option<Binary>,
 }
 
-#[derive(Deserialize, Serialize)]
 struct Binary {
     package_id: String,
     name: String,
 }
 
-/// Generate and admit the installed fixture's Cargo inputs and select its Windows executable.
-pub fn installed_consumer(input: &[u8]) -> Result<Vec<u8>> {
-    let request = serde_json::from_slice(input).map_err(|_| "Invalid Cargo consumer request")?;
-    match request {
-        Request::Setup(delivery) => {
-            let dependencies = fixture_dependencies(&delivery.pins, &delivery.optional)?;
-            delivery.prepare(&env::current_dir()?)?;
-            Ok(serde_json::to_vec(&dependencies)?)
-        }
-        Request::Verify {
-            pins,
-            lock,
-            metadata,
-            roots,
-            mode,
-            windows,
-        } => {
-            if lock.is_none() && metadata.is_none() {
-                return Err("Supply Cargo.lock or Cargo metadata for a Rust consumer".into());
-            }
-            if let Some(lock) = lock {
-                let lock = Lock::parse(lock.as_bytes())?;
-                verify_identities(
-                    "Cargo.lock",
-                    lock.package.iter().map(|package| {
-                        (
-                            package.name.as_str(),
-                            package.version.as_str(),
-                            package.source.as_deref(),
-                        )
-                    }),
-                    &pins,
-                    None,
-                )?;
-            }
-            match (metadata, roots) {
-                (Some(metadata), Some(roots)) => {
-                    verify_metadata(&metadata, &roots, &pins, mode.as_deref(), windows)
-                }
-                (None, None) if mode.is_none() && !windows => Ok(b"null".to_vec()),
-                _ => Err("Supply Cargo metadata with the client and cache roots".into()),
-            }
-        }
-        Request::SelectExecutable {
-            target_directory,
-            target,
-            binary,
-            messages,
-        } => {
-            let executable = select_executable(&target_directory, &target, &binary, &messages)?;
-            Ok(serde_json::to_vec(&executable)?)
-        }
-    }
+fn verify_lock(lock: &str, pins: &Pins) -> Result<()> {
+    let lock = Lock::parse(lock.as_bytes())?;
+    verify_identities(
+        "Cargo.lock",
+        lock.package.iter().map(|package| {
+            (
+                package.name.as_str(),
+                package.version.as_str(),
+                package.source.as_deref(),
+            )
+        }),
+        pins,
+        None,
+    )
 }
 
 fn verify_metadata(
@@ -162,7 +104,7 @@ fn verify_metadata(
     pins: &Pins,
     mode: Option<&Mode>,
     windows: bool,
-) -> Result<Vec<u8>> {
+) -> Result<Resolution> {
     let metadata: Metadata =
         serde_json::from_str(metadata).map_err(|_| "Invalid Cargo metadata")?;
     let [client, cache] = roots;
@@ -207,11 +149,14 @@ fn verify_metadata(
     if let Some(mode) = mode {
         // Keep admitted identities and manifests available for the diagnostic sidecar.
         match verify_normal_graph(&metadata, mode) {
-            Ok(names) => resolution.normal_dependencies = Some(names),
+            Ok(names) => {
+                resolution.normal_dependencies =
+                    Some(names.into_iter().map(str::to_owned).collect())
+            }
             Err(error) => resolution.graph_error = Some(error),
         }
     }
-    Ok(serde_json::to_vec(&resolution)?)
+    Ok(resolution)
 }
 
 fn verify_identities<'a>(
@@ -642,3 +587,6 @@ fn verify_normal_graph<'a>(
     }
     Ok(names)
 }
+
+#[cfg(test)]
+mod tests;

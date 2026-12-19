@@ -975,9 +975,9 @@ fixture with a fresh Cargo home. Explicit source arguments and VM Runner's captu
 mirrors take precedence.
 
 The launcher builds the pinned `sdk-cargo-registry` helper offline with the SDK's
-selected Rust compiler. In one setup call, the helper generates the fixture
-dependency table, resolves locked dependency checkouts when requested, clones and
-verifies the complete mirrors, and checks any inherited notices. Fetch the
+selected Rust compiler. The helper generates the fixture dependency table, resolves
+locked dependency checkouts when requested, verifies the complete mirrors and
+inherited notices, and runs the installed consumer in one session. Fetch the
 helper's locked dependencies into the host Cargo home before the build by adding
 the following argument array to the distribution plan after Rust setup.
 
@@ -1008,13 +1008,14 @@ and metadata accept Git packages only from the exact declared SDK revisions,
 including workspace crates from those revisions.
 For the default consumer check, one Cargo metadata command produces the complete
 lock and the consumer graph, filtered to the selected target on Windows. The
-Rust verifier checks both against the same pins in one invocation and selects
-the fixture binary on Windows.
+Rust helper checks both against the same pins and selects the fixture binary
+on Windows.
 
 The Rust helper confirms package manifests are inside the client or its cache.
 On Windows it reads Cargo build messages and checks the selected executable path
 and PE machine. The launcher retains the verified lockfile and original metadata
-and runs the SDK's fixture, which owns its API and feature assertions.
+before the helper runs the SDK's fixture. The fixture owns its API and feature
+assertions.
 
 For a client that needs one public registry library, declare its exact version
 and explicit features through `rust_registry_dependencies`. Cargo's lock and

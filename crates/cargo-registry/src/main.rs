@@ -1,7 +1,7 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_notices, capture_snapshot, installed_consumer,
-    native_output_inventory, prepare_native_from_workspace, read_workspace_lock,
-    require_remote_source, run_windows_rust_admission, support_inputs, verify_retained,
+    PackageRequest, Result, capture_notices, capture_snapshot, native_output_inventory,
+    prepare_native_from_workspace, read_workspace_lock, require_remote_source,
+    run_installed_consumer, run_windows_rust_admission, support_inputs, verify_retained,
     verify_selected_notices_from_workspace,
 };
 use serde::Deserialize;
@@ -136,19 +136,14 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    if env::args_os().skip(1).eq(["installed-consumer"]) {
-        let result = (|| -> Result<()> {
-            let mut input = Vec::new();
-            io::stdin().lock().read_to_end(&mut input)?;
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&installed_consumer(&input)?)?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            eprintln!("{error}");
-            return ExitCode::from(2);
-        }
-        return ExitCode::SUCCESS;
+    if env::args_os().skip(1).eq(["installed-consumer-run"]) {
+        return match run_installed_consumer(io::stdin().lock(), io::stdout().lock()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
     }
     if let Err(error) = run() {
         eprintln!("Registry notices: {error}");

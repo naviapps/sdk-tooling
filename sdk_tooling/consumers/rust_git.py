@@ -5,6 +5,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -188,35 +190,95 @@ class _ConsumerVerifier:
         ):
             raise ValueError("The compiled installed-consumer verifier changed during inspection")
 
-    def __call__(self, operation, **request):
+    def run(self, request, *, resolved, mode_completed):
         self._verify_executable()
         try:
-            result = subprocess.run(
-                [self.executable, "installed-consumer"],
-                input=json.dumps({"operation": operation, **request}, default=str).encode(),
-                cwd=self.cwd,
-                env=self.env,
-                capture_output=True,
-                timeout=None if operation == "setup" else 120,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            raise ValueError("Cannot run the installed-consumer verifier") from None
-        self._verify_executable()
-        if result.returncode == 2 and result.stderr and not result.stdout:
-            raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
-        if not result.returncode and not result.stderr:
+            with tempfile.TemporaryFile() as diagnostics:
+                try:
+                    process = subprocess.Popen(
+                        [self.executable, "installed-consumer-run"],
+                        cwd=self.cwd,
+                        env=self.env,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=diagnostics,
+                    )
+                except OSError:
+                    raise ValueError("Cannot run the installed Rust consumer") from None
+                with process:
+                    try:
+                        return self._run_session(
+                            process, diagnostics, request, resolved, mode_completed
+                        )
+                    except BaseException:
+                        # At an evidence checkpoint the helper cannot launch the next command.
+                        if process.poll() is None:
+                            process.kill()
+                        raise
+        finally:
+            self._verify_executable()
+
+    @staticmethod
+    def _run_session(process, diagnostics, request, resolved, mode_completed):
+        process.stdin.write(json.dumps(request, default=str).encode() + b"\n")
+        process.stdin.flush()
+        lock = None
+        outputs = {}
+        complete = False
+        for line in process.stdout:
             try:
-                response = json.loads(result.stdout)
-            except ValueError:
-                pass
+                progress = json.loads(line)
+                event = progress["event"]
+            except (ValueError, TypeError, KeyError):
+                raise ValueError("Unexpected response from the installed Rust consumer") from None
+            if event == "prepared":
+                delivery = request["delivery"]
+                if delivery["inherited_notice"] is not None:
+                    package, directory = delivery["inherited_notice"]
+                    revision = delivery["dependencies"][package]["rev"]
+                    print(f"Inherited Git notice {directory} matches {package} at {revision}.")
+            elif event == "complete":
+                complete = True
+                break
+            elif event == "command-failed":
+                for stream in ("stdout", "stderr"):
+                    print(progress[stream], end="", file=sys.stderr)
+                raise subprocess.CalledProcessError(
+                    progress["returncode"],
+                    progress["command"],
+                    output=progress["stdout"],
+                    stderr=progress["stderr"],
+                )
+            elif event == "resolved":
+                if progress["lock"] is not None:
+                    lock = progress["lock"].encode("utf-8")
+                resolved(
+                    progress["mode"],
+                    lock,
+                    progress["metadata"],
+                    progress["package_count"],
+                    progress["normal_dependencies"],
+                )
+            elif event == "runtime":
+                mode = progress["mode"]
+                outputs[mode] = progress["output"]
+                if mode is not None:
+                    mode_completed(mode, outputs[mode])
             else:
-                if operation == "verify":
-                    expected = dict if "metadata" in request else type(None)
-                    if isinstance(response, expected):
-                        return response
-                elif isinstance(response, str) and response and "\0" not in response:
-                    return response
-        raise ValueError("Unexpected response from the installed-consumer verifier")
+                raise ValueError("Unexpected installed Rust consumer progress")
+            process.stdin.write(b"ok\n")
+            process.stdin.flush()
+        process.stdin.close()
+        pending = process.stdout.read()
+        status = process.wait()
+        diagnostics.seek(0)
+        details = diagnostics.read().decode("utf-8", errors="replace").strip()
+        if status == 2 and details:
+            raise ValueError(details)
+        expected = [mode["name"] for mode in request["modes"]] or [None]
+        if status or details or pending or not complete or list(outputs) != expected:
+            raise ValueError("Unexpected response from the installed Rust consumer")
+        return outputs if request["modes"] else outputs[None]
 
 
 def _prepare_consumer_verifier(work, env, target=None, *, executable=None, target_dir=None):
@@ -259,22 +321,6 @@ def _prepare_consumer_verifier(work, env, target=None, *, executable=None, targe
     if "XDG_CONFIG_HOME" in os.environ:
         helper_env["XDG_CONFIG_HOME"] = os.environ["XDG_CONFIG_HOME"]
     return _ConsumerVerifier(executable, work, helper_env)
-
-
-def _run_windows_rust_client(run, command, *, cwd, env, binary, target, runtime_dir, verifier):
-    result = run(
-        [*command, "--bin", binary["name"], "--message-format=json-render-diagnostics"],
-        cwd=cwd,
-        env=env,
-    )
-    executable = verifier(
-        "select-executable",
-        target_directory=env["CARGO_TARGET_DIR"],
-        target=target,
-        binary=binary,
-        messages=result.stdout,
-    )
-    return run([executable, str(runtime_dir)], cwd=cwd, env=env).stdout
 
 
 def _run_rust(
@@ -378,18 +424,11 @@ def _run_rust(
         dependency_sources = {
             url: _host_mirror(url, work, env) for url in sorted(_dependency_pins(dependencies))
         }
-    cargo_home = work / "cargo-home"
-    cargo_home.mkdir()
-    env = dict(
-        env,
-        CARGO_HOME=str(cargo_home),
-        CARGO_TARGET_DIR=str(work / "target"),
-        CARGO_NET_GIT_FETCH_WITH_CLI="true",
-    )
     fixture = root / "fixtures/consumers/rust"
     client = work / "client"
     client.mkdir()
     shutil.copytree(fixture / "src", client / "src")
+    (client / "Cargo.toml").write_text(_rust_manifest_header(fixture), encoding="utf-8")
     expected = git_package_identity(git_url, revision)
     pins = {
         "git": dict.fromkeys(packages, expected)
@@ -403,9 +442,7 @@ def _run_rust(
         for name in packages
         if modes and any(name not in selection.packages for selection in modes.values())
     }
-    header = _rust_manifest_header(fixture)
-    generated = verifier(
-        "setup",
+    delivery = dict(
         producer_root=root,
         source=Path(delivery).resolve(strict=True),
         url=git_url,
@@ -424,93 +461,35 @@ def _run_rust(
         pins=pins,
         optional=sorted(optional),
     )
-    (client / "Cargo.toml").write_text(f"{header}\n\n{generated}", encoding="utf-8")
-    if inherited_notice is not None:
-        package, directory = inherited_notice
-        print(
-            f"Inherited Git notice {directory} matches {package} at {dependencies[package]['rev']}."
-        )
-    target_flags = ["--target", target] if target else []
-    platform = target or host_target
-    metadata_command = [cargo, "metadata", "--format-version", "1"]
-    if platform:
-        metadata_command.extend(("--filter-platform", platform))
-    if modes:
-        # Resolve one lockfile covering the feature selections before checking each mode.
-        run([cargo, "fetch", *target_flags], cwd=client, env=env)
-        default_metadata = None
-    else:
-        # One metadata command writes the complete lockfile and fetches the selected graph.
-        default_metadata = run(metadata_command, cwd=client, env=env).stdout
-    lock = (client / "Cargo.lock").read_bytes()
-    lock_text = lock.decode("utf-8")
-    if modes:
-        verifier("verify", pins=pins, lock=lock_text, windows=False)
-    owned = work / "files"
-    owned.mkdir()
-    outputs = {}
+    selections = []
+    for name, selection in (modes or {}).items():
+        graph = asdict(selection)
+        features = graph.pop("features")
+        graph["public_packages"] = packages
+        selections.append({"name": name, "features": features, "graph": graph})
     host_evidence = {"windows_host": windows_host} if windows_host else {}
-    for mode, selection in (modes or {None: ConsumerMode((), packages)}).items():
-        flags = ["--no-default-features"] if mode else []
-        if selection.features:
-            flags.extend(("--features", ",".join(selection.features)))
-        metadata_output = default_metadata
-        if metadata_output is None:
-            metadata_output = run(
-                [*metadata_command, "--locked", "--offline", *flags],
-                cwd=client,
-                env=env,
-            ).stdout
-        graph = None
-        if mode:
-            graph = asdict(selection)
-            del graph["features"]
-            graph["public_packages"] = packages
-        admission = verifier(
-            "verify",
-            pins=pins,
-            lock=lock_text if default_metadata is not None else None,
-            metadata=metadata_output,
-            roots=(client, cargo_home),
-            mode=graph,
-            windows=bool(target),
-        )
+
+    def retain_resolution(mode, lock, metadata, package_count, normal_dependencies):
         resolved(
             tree,
             expected,
             lock,
-            metadata_output,
-            admission["package_count"],
+            metadata,
+            package_count,
             mode=mode,
-            normal_dependencies=admission["normal_dependencies"],
+            normal_dependencies=normal_dependencies,
             **host_evidence,
         )
-        if admission["graph_error"]:
-            raise ValueError(admission["graph_error"])
-        files_for_mode = owned / mode if mode else owned
-        if mode:
-            files_for_mode.mkdir()
-        locked = ["--locked", "--offline", *target_flags, *flags]
-        if windows_architecture:
-            # Keep admitted metadata even when no fixture binary can be selected.
-            binary = admission["binary"]
-            if not binary:
-                raise ValueError("Select the external Rust fixture binary with default-run")
-            output = _run_windows_rust_client(
-                run,
-                [cargo, "build", *locked],
-                cwd=client,
-                env=env,
-                binary=binary,
-                target=target,
-                runtime_dir=files_for_mode,
-                verifier=verifier,
-            )
-        else:
-            output = run(
-                [cargo, "run", *locked, "--", str(files_for_mode)], cwd=client, env=env
-            ).stdout
-        if mode and mode_completed:
-            mode_completed(mode, output)
-        outputs[mode] = output
-    return outputs if modes else outputs[None]
+
+    return verifier.run(
+        dict(
+            delivery=delivery,
+            cargo=cargo,
+            environment=env,
+            platform=target or host_target,
+            target=target,
+            modes=selections,
+        ),
+        resolved=retain_resolution,
+        mode_completed=mode_completed or (lambda _mode, _output: None),
+    )

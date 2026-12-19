@@ -1,6 +1,7 @@
 """Exercise actual delivery, identity verification and isolation with a fake SDK builder."""
 
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -17,11 +18,135 @@ from unittest.mock import patch
 from sdk_tooling import windows
 from sdk_tooling.cargo import git_package_identity
 from sdk_tooling.consumers import rust_c, rust_git, workspace
-from tests.filesystem_fixtures import symlink_or_skip, write_pe
 
 GIT_URL = "https://producer.example.org:8443/team/sdk/fixture.git"
 DEPENDENCY_URL = "https://git.example.net/team/libs/dependency"
 FIXTURE_RUSTC_REPORT = "release: 1.99.1\nhost: aarch64-apple-darwin\n"
+
+CLIENT_CARGO = """\
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+settings = json.loads(Path(sys.argv[1]).read_bytes())
+action, *flags = sys.argv[2:]
+cwd = Path.cwd().resolve()
+producer = settings.get("producer")
+if producer and cwd == Path(producer["root"]):
+    variables = (
+        "CARGO_HOME", "CARGO_NET_OFFLINE", "RUSTUP_AUTO_INSTALL",
+        "XDG_CONFIG_HOME", "GH_TOKEN", "VM_RUNNER_SOURCE_MANIFEST",
+    )
+    invocation = {
+        "cwd": str(cwd), "args": [action, *flags],
+        "env": {key: os.environ[key] for key in variables if key in os.environ},
+    }
+    Path(producer["invocation"]).write_text(json.dumps(invocation), encoding="utf-8")
+    sys.stdout.buffer.write(Path(producer["metadata"]).read_bytes())
+    sys.exit(0)
+
+cache = Path(os.environ["CARGO_HOME"])
+assert cache == cwd.parent / "cargo-home"
+assert Path(os.environ["CARGO_TARGET_DIR"]) == cwd.parent / "target"
+assert os.environ["GIT_ALLOW_PROTOCOL"] == "file"
+assert os.environ["RUSTUP_TOOLCHAIN"] == "1.99.1"
+assert os.environ["RUSTUP_AUTO_INSTALL"] == "0"
+for key in ("GH_TOKEN", "GIT_CONFIG_COUNT", "GITHUB_TOKEN", "RUSTFLAGS",
+            "VM_RUNNER_SOURCE_MANIFEST"):
+    assert key not in os.environ
+for key, value in settings.get("excluded_environment", {}).items():
+    assert os.environ[key] != value
+with Path(settings["log"]).open("a", encoding="utf-8") as log:
+    print(json.dumps({"action": action, "cache": str(cache), "cwd": str(cwd)}), file=log)
+
+lock = cwd / "Cargo.lock"
+modes = settings.get("modes")
+if action == ("fetch" if modes else "metadata"):
+    assert not lock.exists()
+    assert not list(cache.iterdir())
+    assert "--locked" not in flags and "--offline" not in flags
+    manifest = tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))
+    for name, expected in settings.get("manifest", {}).items():
+        assert manifest[name] == expected
+    if mirrors := settings.get("mirrors"):
+        config = Path(os.environ["GIT_CONFIG_GLOBAL"]).read_text(encoding="utf-8")
+        assert config.count("insteadOf = ") == len(mirrors)
+        for url, revision in mirrors:
+            checkout = cache / revision
+            subprocess.run(["git", "clone", "--quiet", url, checkout], check=True)
+            head = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"])
+            assert head.decode().strip() == revision
+    lock.write_bytes(settings["lock"].encode())
+
+if action == "fetch":
+    sys.exit(0)
+
+mode = None
+if modes:
+    assert "--locked" in flags and "--offline" in flags
+    assert "--no-default-features" in flags
+    mode = flags[flags.index("--features") + 1] if "--features" in flags else "recognition"
+
+if action == "run":
+    assert flags[:2] == ["--locked", "--offline"]
+    runtime = Path(flags[-1])
+    assert not list(runtime.iterdir())
+    assert runtime.name == (mode or "files")
+    if report := settings.get("report"):
+        report = Path(report)
+        suffix = f".{mode}.cargo-metadata.json" if mode else ".cargo-metadata.json"
+        assert report.with_suffix(suffix).is_file()
+        assert report.with_suffix(".Cargo.lock").read_bytes() == settings["lock"].encode()
+    if settings.get("fail_run"):
+        sys.exit(1)
+    if mode:
+        print(mode + " passed")
+    sys.exit(0)
+
+assert action == "metadata"
+assert flags[:2] == ["--format-version", "1"]
+sources = settings["sources"]
+if not modes:
+    assert len(flags) == 2
+    if sentinel := settings.get("occupy_metadata"):
+        report = Path(settings["report"])
+        report.with_suffix(".cargo-metadata.json").symlink_to(sentinel)
+    marker = cache / "Cargo.toml"
+    marker.touch()
+    print(json.dumps({"packages": [
+        {"name": name, "source": source, "version": settings["versions"].get(name, "1.0.0"),
+         "manifest_path": str(marker)}
+        for name, source in sources.items()
+    ]}))
+    sys.exit(0)
+
+def edge(name, kind=None):
+    return {"pkg": name, "dep_kinds": [{"kind": kind}]}
+
+assert flags[2:4] == ["--filter-platform", "aarch64-apple-darwin"]
+issue = settings.get("geometry_issue") if mode == "geometry" else None
+active = modes[mode]
+entries = [{"id": "client", "name": "client", "manifest_path": str(cwd / "Cargo.toml")}]
+nodes = [{"id": "client", "features": [], "deps": [edge(name) for name in active]}]
+for name in (*active, "paint"):
+    manifest = cache / name / "Cargo.toml"
+    manifest.parent.mkdir(exist_ok=True)
+    manifest.touch()
+    source = "wrong-source" if issue == "identity" and name == "rendering" else sources[name]
+    entries.append({"id": name, "name": name, "source": source, "manifest_path": str(manifest)})
+    draws = name == "rendering" and (mode == "raster" or issue is not None)
+    nodes.append({
+        "id": name,
+        "features": ["raster"] if draws else [],
+        "deps": [edge("paint", None if draws else "dev")] if name == "rendering" else [],
+    })
+if issue == "malformed-graph":
+    del nodes[0]["features"]
+print(json.dumps({"packages": entries, "resolve": {"root": "client", "nodes": nodes}}))
+"""
 
 
 class InstalledConsumersTests(unittest.TestCase):
@@ -47,23 +172,18 @@ class InstalledConsumersTests(unittest.TestCase):
 
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.operations = []
         self.prepare_verifier = self.enterContext(
             patch.object(rust_git, "_prepare_consumer_verifier", side_effect=self.prebuilt_verifier)
         )
 
     def prebuilt_verifier(self, work, env, target=None, *, executable=None, target_dir=None):
-        verifier = self.prepare_consumer_verifier(
+        return self.prepare_consumer_verifier(
             work, env, target, executable=executable or type(self).verifier.executable
         )
 
-        def verify(operation, **options):
-            self.operations.append(operation)
-            return verifier(operation, **options)
-
-        return verify
-
-    def prepare_delivery(self, root, work, env, *, packages=("configuration-storage",), **options):
+    def prepare_delivery(
+        self, root, work, env, *, packages=("configuration-storage",), fixture=None, **options
+    ):
         revision, tree = workspace._source_revision(root, None)
         request = {
             "producer_root": root,
@@ -86,7 +206,29 @@ class InstalledConsumersTests(unittest.TestCase):
             for name, pin in request["dependencies"].items()
         )
         request.setdefault("pins", {"git": git, "registry": {}})
-        return self.prebuilt_verifier(work, env)("setup", **request)
+        registry = request["pins"]["registry"]
+        cargo, _, _ = self.fake_client_cargo(
+            sources=git | dict.fromkeys(registry, rust_git.PUBLIC_REGISTRY),
+            versions={name: pin["version"][1:] for name, pin in registry.items()},
+        )
+        client = work / "client"
+        client.mkdir()
+        manifest = client / "Cargo.toml"
+        fixture = fixture if fixture is not None else root / "fixtures/consumers/rust"
+        manifest.write_text(rust_git._rust_manifest_header(fixture), encoding="utf-8")
+        self.prebuilt_verifier(work, env).run(
+            dict(
+                delivery=request,
+                cargo=cargo,
+                environment=dict(env, RUSTUP_TOOLCHAIN="1.99.1", RUSTUP_AUTO_INSTALL="0"),
+                target=None,
+                platform=None,
+                modes=[],
+            ),
+            resolved=lambda *_: None,
+            mode_completed=lambda *_: None,
+        )
+        return tomllib.loads(manifest.read_text(encoding="utf-8"))
 
     def directory(self, name):
         path = self.work / name
@@ -196,17 +338,71 @@ class InstalledConsumersTests(unittest.TestCase):
             f"sys.stdout.buffer.write(Path({str(metadata)!r}).read_bytes())\n",
             encoding="utf-8",
         )
+        return self.python_launcher(script), metadata, capture
+
+    def python_launcher(self, script, *arguments):
+        args = [str(script), *map(str, arguments)]
         if os.name == "nt":
-            launcher = self.work / "fixture-cargo.cmd"
-            launcher.write_text(f'@"{sys.executable}" -I "{script}" %*\n', encoding="utf-8")
+            launcher = script.with_suffix(".cmd")
+            command = " ".join([f'"{sys.executable}"', "-I", *(f'"{arg}"' for arg in args)])
+            launcher.write_text(f"@{command} %*\n", encoding="utf-8")
         else:
-            launcher = self.work / "fixture-cargo"
-            launcher.write_text(
-                f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(script))} "$@"\n',
+            launcher = script.with_suffix("")
+            command = shlex.join([sys.executable, "-I", *args])
+            launcher.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8")
+            launcher.chmod(0o755)
+        return launcher
+
+    def fake_client_cargo(self, *, sources, versions=None, **defaults):
+        script = self.work / "fixture_cargo.py"
+        script.write_text(CLIENT_CARGO, encoding="utf-8")
+        settings = self.work / "fixture-cargo.json"
+        log = self.work / "cargo-invocations.jsonl"
+        versions = versions or {}
+        lock = "".join(
+            f'[[package]]\nname = "{name}"\nversion = "{versions.get(name, "1.0.0")}"\n'
+            f'source = "{source}"\n'
+            for name, source in sources.items()
+        )
+
+        def configure(**changes):
+            settings.write_text(
+                json.dumps(
+                    dict(defaults, sources=sources, lock=lock, log=str(log), versions=versions)
+                    | changes
+                ),
                 encoding="utf-8",
             )
-            launcher.chmod(0o755)
-        return launcher, metadata, capture
+            log.write_text("", encoding="utf-8")
+
+        configure()
+        return self.python_launcher(script, settings), configure, log
+
+    @staticmethod
+    def cargo_commands(log):
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+    def cargo_actions(self, log):
+        return [command["action"] for command in self.cargo_commands(log)]
+
+    def rustc_preflight(self, command, *, cwd, env):
+        self.assertEqual(command[1:], ["-vV"])
+        self.assertNotIn("CARGO_HOME", env)
+        self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
+        return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
+
+    def use_fake_cargo(self, executable, *, runner=None):
+        original = rust_git._run_rust
+        which = shutil.which
+
+        def run(*args, **options):
+            return original(*args, runner=runner or self.rustc_preflight, **options)
+
+        def select(name, **options):
+            return str(executable) if name == "cargo" else which(name, **options)
+
+        self.enterContext(patch.object(rust_git, "_run_rust", side_effect=run))
+        self.enterContext(patch.object(shutil, "which", side_effect=select))
 
     def test_additional_sdk_uses_exact_file_only_delivery(self):
         root = self.repository()
@@ -246,8 +442,8 @@ class InstalledConsumersTests(unittest.TestCase):
         config.write_text(
             f'[url "{source.as_uri()}"]\n  insteadOf = {row["url"]}\n', encoding="utf-8"
         )
-        original = rust_git._run_rust
-        producer_cargo, producer_metadata, producer_invocation = self.fake_producer_cargo()
+        producer_metadata = self.work / "producer-metadata.json"
+        producer_invocation = self.work / "producer-cargo-invocation.json"
         producer_metadata.write_text(
             json.dumps(
                 {
@@ -265,61 +461,30 @@ class InstalledConsumersTests(unittest.TestCase):
             encoding="utf-8",
         )
         (manifest.parent / "untracked").touch()
-        which = shutil.which
-
-        def select_executable(name, **options):
-            return str(producer_cargo) if name == "cargo" else which(name, **options)
-
-        def cargo(command, *, cwd, env):
-            if command[1] == "-vV":
-                return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
-            cache = Path(env["CARGO_HOME"])
-            self.assertNotEqual(cache, producer_cache)
-            self.assertNotEqual(env["XDG_CONFIG_HOME"], str(host_config))
-            if command[1] == "metadata":
-                self.assertFalse(cwd.is_relative_to(root))
-                self.assertEqual(list(cache.iterdir()), [])
-                self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
-                self.assertEqual(
-                    tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))["dependencies"],
-                    {
-                        "configuration-storage": {"git": GIT_URL, "rev": producer},
-                        "dependency": {"git": DEPENDENCY_URL, "rev": revision},
-                    },
-                )
-                for name in ("GH_TOKEN", "GIT_CONFIG_COUNT", "VM_RUNNER_SOURCE_MANIFEST"):
-                    self.assertNotIn(name, env)
-                for url, pin in ((GIT_URL, producer), (DEPENDENCY_URL, revision)):
-                    checkout = cache / pin
-                    workspace._git(cwd, "clone", url, str(checkout), env=env)
-                    self.assertEqual(workspace._git(checkout, "rev-parse", "HEAD", env=env), pin)
-                (cwd / "Cargo.lock").write_text(
-                    "".join(
-                        f'[[package]]\nname = "{name}"\nversion = "1.0.0"\nsource = "{identity}"\n'
-                        for name, identity in sources.items()
-                    ),
-                    encoding="utf-8",
-                )
-                marker = cache / "Cargo.toml"
-                marker.write_text("", encoding="utf-8")
-                return SimpleNamespace(
-                    stdout=json.dumps(
-                        {
-                            "packages": [
-                                {"name": name, "source": identity, "manifest_path": str(marker)}
-                                for name, identity in sources.items()
-                            ]
-                        }
-                    )
-                )
-            return SimpleNamespace(stdout="")
-
-        def run_rust(*args, **kwargs):
-            return original(*args, runner=cargo, **kwargs)
-
         pin = {"git": DEPENDENCY_URL, "rev": revision}
+        cargo, configure, log = self.fake_client_cargo(
+            sources=sources,
+            producer={
+                "root": str(root),
+                "metadata": str(producer_metadata),
+                "invocation": str(producer_invocation),
+            },
+            excluded_environment={
+                "CARGO_HOME": str(producer_cache),
+                "XDG_CONFIG_HOME": str(host_config),
+            },
+            manifest={
+                "dependencies": {
+                    "configuration-storage": {"git": GIT_URL, "rev": producer},
+                    "dependency": pin,
+                }
+            },
+            mirrors=[(GIT_URL, producer), (DEPENDENCY_URL, revision)],
+        )
+        self.use_fake_cargo(cargo)
         for delivery in ("controller", "explicit", "lock"):
             report = self.work / f"evidence-{delivery}.json"
+            configure(report=str(report))
             selected = dict(
                 os.environ,
                 CARGO_HOME=str(producer_cache),
@@ -334,8 +499,6 @@ class InstalledConsumersTests(unittest.TestCase):
                 selected["VM_RUNNER_SOURCE_MANIFEST"] = str(self.work / "manifest.json")
             with (
                 self.subTest(delivery=delivery),
-                patch.object(rust_git, "_run_rust", side_effect=run_rust),
-                patch.object(shutil, "which", side_effect=select_executable),
                 patch.dict(os.environ, selected, clear=True),
             ):
                 argv = [
@@ -383,6 +546,12 @@ class InstalledConsumersTests(unittest.TestCase):
                 self.assertEqual(evidence["rust"]["mirrorTree"], tree)
                 self.assertEqual(evidence["rust"]["gitIdentity"], sources["configuration-storage"])
                 self.assertEqual(evidence["rust"]["gitDependencies"], {"dependency": extra})
+                self.assertTrue(
+                    all(
+                        not Path(json.loads(row)["cwd"]).is_relative_to(root)
+                        for row in log.read_text(encoding="utf-8").splitlines()
+                    )
+                )
 
         producer_invocation.unlink()
         with (
@@ -392,8 +561,6 @@ class InstalledConsumersTests(unittest.TestCase):
                 VM_RUNNER_SOURCE_MANIFEST=str(self.work / "manifest.json"),
                 XDG_CONFIG_HOME=str(host_config),
             ),
-            patch.object(rust_git, "_run_rust", side_effect=run_rust),
-            patch.object(shutil, "which", side_effect=select_executable),
         ):
             with self.assertRaisesRegex(
                 ValueError, "^Supply a local Git mirror with --git-dependency-source$"
@@ -530,109 +697,66 @@ class InstalledConsumersTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        calls = []
-
-        def cargo(command, *, cwd, env):
-            if command[1] == "-vV":
-                return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
-            calls.append(command[1])
-            marker = Path(env["CARGO_HOME"]) / "Cargo.toml"
-            if command[1] == "metadata":
-                self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
-                config = Path(env["GIT_CONFIG_GLOBAL"]).read_text(encoding="utf-8")
-                self.assertEqual(config.count("insteadOf = "), 3)
-                for url, commit in [
-                    (GIT_URL, revision),
-                    *((row["url"], row["revision"]) for row in origins),
-                ]:
-                    target = marker.parent / commit
-                    workspace._git(cwd, "clone", url, target, env=env)
-                    self.assertEqual(workspace._git(target, "rev-parse", "HEAD", env=env), commit)
-                (cwd / "Cargo.lock").write_text(
-                    "".join(
-                        f'[[package]]\nname = "{name}"\nversion = "1.0.0"\nsource = "{source}"\n'
-                        for name, source in identities.items()
-                    ),
-                    encoding="utf-8",
-                )
-                marker.touch()
-                return SimpleNamespace(
-                    stdout=json.dumps(
-                        {
-                            "packages": [
-                                {"name": name, "source": source, "manifest_path": str(marker)}
-                                for name, source in identities.items()
-                            ],
-                        }
-                    )
-                )
-            return SimpleNamespace(stdout="")
-
-        original = rust_git._run_rust
+        cargo, configure, log = self.fake_client_cargo(
+            sources=identities,
+            mirrors=[(GIT_URL, revision), *((row["url"], row["revision"]) for row in origins)],
+        )
+        self.use_fake_cargo(cargo)
         explicit = [
             "--git-dependency-source",
             f"{second_row['url']}={second}",
             "--git-dependency-source",
             f"{first_row['url']}={first}",
         ]
-        with (
-            patch.object(
-                rust_git,
-                "_run_rust",
-                side_effect=lambda *args, **kw: original(*args, runner=cargo, **kw),
-            ),
-            patch.object(shutil, "which", return_value="prepared-cargo"),
-        ):
-            for host_mirrors in (True, False):
-                evidence = self.work / f"multiple-{host_mirrors}.json"
-                with (
-                    self.subTest(host_mirrors=host_mirrors),
-                    patch.dict(
-                        os.environ, {"GIT_CONFIG_GLOBAL": str(config) if host_mirrors else ""}
-                    ),
-                ):
-                    self.cli(
-                        root,
-                        [
-                            "--language",
-                            "rust",
-                            "--evidence",
-                            str(evidence),
-                            *([] if host_mirrors else explicit),
-                        ],
-                        rust_git_dependencies=dependencies,
-                    )
-                    self.assertEqual(calls, ["metadata", "run"])
-                    calls.clear()
-                    summary = json.loads(evidence.read_text(encoding="utf-8"))
-                    self.assertEqual(summary["state"], "passed")
-                    self.assertEqual(
-                        summary["rust"]["gitDependencies"],
-                        {name: identities[name] for name in dependencies},
-                    )
-
-            (second / "producer").write_text("newer than the advertised pin", encoding="utf-8")
-            self.commit(second)
+        for host_mirrors in (True, False):
+            evidence = self.work / f"multiple-{host_mirrors}.json"
+            configure(report=str(evidence))
             with (
-                patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)),
-                self.assertRaisesRegex(ValueError, "mirror HEAD differs"),
+                self.subTest(host_mirrors=host_mirrors),
+                patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config) if host_mirrors else ""}),
             ):
-                self.cli(root, ["--language", "rust"], rust_git_dependencies=dependencies)
-            self.assertEqual(calls, [])
-
-            with self.assertRaisesRegex(ValueError, "requires a distinct delivery"):
                 self.cli(
                     root,
                     [
                         "--language",
                         "rust",
-                        *explicit[:1],
-                        f"{second_row['url']}={first}",
-                        *explicit[2:],
+                        "--evidence",
+                        str(evidence),
+                        *([] if host_mirrors else explicit),
                     ],
                     rust_git_dependencies=dependencies,
                 )
-            self.assertEqual(calls, [])
+                self.assertEqual(self.cargo_actions(log), ["metadata", "run"])
+                summary = json.loads(evidence.read_text(encoding="utf-8"))
+                self.assertEqual(summary["state"], "passed")
+                self.assertEqual(
+                    summary["rust"]["gitDependencies"],
+                    {name: identities[name] for name in dependencies},
+                )
+
+        configure()
+        (second / "producer").write_text("newer than the advertised pin", encoding="utf-8")
+        self.commit(second)
+        with (
+            patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)),
+            self.assertRaisesRegex(ValueError, "mirror HEAD differs"),
+        ):
+            self.cli(root, ["--language", "rust"], rust_git_dependencies=dependencies)
+        self.assertEqual(self.cargo_actions(log), [])
+
+        with self.assertRaisesRegex(ValueError, "requires a distinct delivery"):
+            self.cli(
+                root,
+                [
+                    "--language",
+                    "rust",
+                    *explicit[:1],
+                    f"{second_row['url']}={first}",
+                    *explicit[2:],
+                ],
+                rust_git_dependencies=dependencies,
+            )
+        self.assertEqual(self.cargo_actions(log), [])
 
     def test_each_local_source_needs_its_full_https_url_even_for_one_repository(self):
         a, b = GIT_URL, DEPENDENCY_URL
@@ -698,10 +822,9 @@ class InstalledConsumersTests(unittest.TestCase):
         packages = ("preset-documents", "preset-documents-file-io")
         revision, _ = workspace._source_revision(root, None)
         task = self.directory("task")
-        generated = self.prepare_delivery(
-            root, task, workspace._environment(task), packages=packages
+        manifest = self.prepare_delivery(
+            root, task, workspace._environment(task), packages=packages, fixture=fixture
         )
-        manifest = tomllib.loads(f"{rust_git._rust_manifest_header(fixture)}\n\n{generated}")
 
         self.assertEqual(
             manifest["package"],
@@ -735,17 +858,17 @@ class InstalledConsumersTests(unittest.TestCase):
             "registry": registry,
         }
         task = self.directory("task")
-        generated = self.prepare_delivery(
+        manifest = self.prepare_delivery(
             root,
             task,
             workspace._environment(task),
             packages=packages,
+            fixture=fixture,
             dependencies={"dependency": {"git": DEPENDENCY_URL, "rev": dependency}},
             dependency_sources={DEPENDENCY_URL: source},
             pins=pins,
             optional=["rendering"],
         )
-        manifest = tomllib.loads(f"{rust_git._rust_manifest_header(fixture)}\n\n{generated}")
 
         self.assertEqual(manifest["package"]["default-run"], "selected")
         self.assertEqual(manifest["workspace"], {"resolver": "3"})
@@ -783,73 +906,6 @@ class InstalledConsumersTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     rust_git._rust_manifest_header(fixture)
 
-    def test_rust_metadata_rejects_a_manifest_outside_the_client_and_fresh_cache(self):
-        client, cache = self.directory("client"), self.directory("cargo-home")
-        package = "configuration-storage"
-        expected = f"git+{GIT_URL}?rev={'a' * 40}#{'a' * 40}"
-        manifest = cache / "Cargo.toml"
-        manifest.write_text("resolved", encoding="utf-8")
-
-        def verify(path):
-            type(self).verifier(
-                "verify",
-                pins={"git": {package: expected}, "registry": {}},
-                metadata=json.dumps(
-                    {
-                        "packages": [
-                            {"name": package, "source": expected, "manifest_path": str(path)},
-                        ]
-                    }
-                ),
-                roots=(client, cache),
-                windows=False,
-            )
-
-        verify(manifest)
-        outside = self.directory("cargo-home-sibling") / "Cargo.toml"
-        outside.write_text("developer", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "escaped"):
-            verify(outside)
-        with self.assertRaisesRegex(ValueError, "absolute"):
-            verify("Cargo.toml")
-
-    @unittest.skipIf(os.name == "nt", "Windows symlink creation requires additional privileges")
-    def test_rust_metadata_resolves_symlinks_before_checking_the_manifest_boundary(self):
-        client, cache = self.directory("client"), self.directory("cargo-home")
-        package = "configuration-storage"
-        expected = f"git+{GIT_URL}?rev={'a' * 40}#{'a' * 40}"
-        alias = cache / "Cargo.toml"
-        inside, outside = client / "Cargo.toml", self.work / "developer-Cargo.toml"
-        inside.touch()
-        outside.touch()
-
-        def verify():
-            type(self).verifier(
-                "verify",
-                pins={"git": {package: expected}, "registry": {}},
-                metadata=json.dumps(
-                    {
-                        "packages": [
-                            {"name": package, "source": expected, "manifest_path": str(alias)},
-                        ]
-                    }
-                ),
-                roots=(client, cache),
-                windows=False,
-            )
-
-        alias.symlink_to(inside)
-        verify()
-        alias.unlink()
-        alias.symlink_to(outside)
-        with self.assertRaisesRegex(ValueError, "escaped"):
-            verify()
-        alias.unlink()
-        cache.rmdir()
-        cache.symlink_to(client, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "ordinary client and cache roots"):
-            verify()
-
     def test_consumer_verifier_builds_offline_using_the_prepared_host_cache(self):
         work = self.directory("fresh")
         executable = work / "staged-registry"
@@ -877,112 +933,36 @@ class InstalledConsumersTests(unittest.TestCase):
             )
             build.assert_not_called()
 
-    def test_identity_verifier_reports_transport_failures_without_process_output(self):
-        for result, exception, message in (
-            (None, subprocess.TimeoutExpired("fixture", 120), "Cannot run"),
-            (None, OSError("private process error"), "Cannot run"),
-            (
-                subprocess.CompletedProcess([], 1, b"", b"private process error"),
-                None,
-                "Unexpected response",
-            ),
-            (
-                subprocess.CompletedProcess([], 0, b"private process output", b""),
-                None,
-                "Unexpected response",
-            ),
+    def test_consumer_verifier_sanitizes_a_transport_startup_failure(self):
+        def unexpected(*_):
+            self.fail("A failed helper cannot send a checkpoint")
+
+        with (
+            patch.object(subprocess, "Popen", side_effect=OSError("private process error")),
+            self.assertRaisesRegex(ValueError, "Cannot run") as failure,
         ):
-            with (
-                self.subTest(message=message, result=result),
-                patch.object(subprocess, "run", return_value=result, side_effect=exception),
-                self.assertRaisesRegex(ValueError, message) as failure,
-            ):
-                type(self).verifier("verify", pins={"git": {}, "registry": {}}, windows=False)
-            self.assertNotIn("private", str(failure.exception))
+            type(self).verifier.run({}, resolved=unexpected, mode_completed=unexpected)
+        self.assertNotIn("private", str(failure.exception))
 
-    def test_fixture_selection_rejects_empty_or_invalid_transport_output(self):
-        for output in (b"", b'""', b'"bad\\u0000field"', b"\xff"):
+    def test_consumer_verifier_rejects_an_incomplete_or_invalid_session(self):
+        for output, status, details in (
+            (b"", 0, b""),
+            (b"", 1, b"private process error"),
+            (b'{"event":"complete"}\n', 0, b""),
+            (b'"private process output"\n', 0, b""),
+            (b"\xff", 0, b""),
+        ):
+            process = SimpleNamespace(
+                stdin=io.BytesIO(), stdout=io.BytesIO(output), wait=lambda: status
+            )
             with (
-                self.subTest(output=output),
-                patch.object(
-                    subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess([], 0, output, b""),
-                ),
-                self.assertRaisesRegex(ValueError, "Unexpected response"),
+                self.subTest(output=output, status=status),
+                self.assertRaisesRegex(ValueError, "Unexpected response") as failure,
             ):
-                type(self).verifier("select-executable")
-
-    def select_executable(self, target_directory, target, path):
-        return type(self).verifier(
-            "select-executable",
-            target_directory=target_directory,
-            target=target,
-            binary={"package_id": "id", "name": "fixture"},
-            messages="\n".join(
-                map(
-                    json.dumps,
-                    (
-                        {
-                            "reason": "compiler-artifact",
-                            "package_id": "id",
-                            "target": {"name": "fixture", "kind": ["bin"]},
-                            "executable": str(path),
-                        },
-                        {"reason": "build-finished", "success": True},
-                    ),
+                rust_git._ConsumerVerifier._run_session(
+                    process, io.BytesIO(details), {"modes": []}, None, None
                 )
-            ),
-        )
-
-    def test_windows_fixture_executable_stays_inside_its_selected_target(self):
-        target = windows.MSVC_TARGETS["x64"]
-        target_directory = self.directory("fresh files")
-        executable = target_directory / target / "debug" / "検証.EXE"
-        outside = target_directory / windows.MSVC_TARGETS["arm64"] / "debug" / "fixture.exe"
-        wrong_extension = executable.with_suffix(".txt")
-        for path in (executable, outside, wrong_extension):
-            write_pe(path, windows.MSVC_MACHINES["x64"])
-
-        def select(path):
-            return self.select_executable(target_directory, target, path)
-
-        self.assertEqual(select(executable), str(executable))
-        for path in (outside, executable.parent, wrong_extension, "検証.EXE"):
-            with (
-                self.subTest(path=path),
-                self.assertRaisesRegex(ValueError, "inside the fresh target directory"),
-            ):
-                select(path)
-
-        valid = executable.read_bytes()
-        for image in (
-            valid[:63],
-            b"NZ" + valid[2:],
-            valid[:60] + b"\x3f" + valid[61:],
-            valid[:60] + b"\xff" * 4 + valid[64:],
-            valid[:69],
-            valid[:64] + b"PX" + valid[66:],
-        ):
-            with (
-                self.subTest(image=image),
-                self.assertRaisesRegex(ValueError, r"Cannot read Windows PE image .*検証\.EXE"),
-            ):
-                executable.write_bytes(image)
-                select(executable)
-        write_pe(executable, windows.MSVC_MACHINES["arm64"])
-        with self.assertRaisesRegex(ValueError, "Expected target-native x64 PE image"):
-            select(executable)
-
-    def test_windows_fixture_executable_rejects_a_redirected_target_root(self):
-        target = windows.MSVC_TARGETS["x64"]
-        target_directory = self.directory("target")
-        external = self.directory("other") / target
-        write_pe(external / "fixture.exe", windows.MSVC_MACHINES["x64"])
-        linked = target_directory / target
-        symlink_or_skip(self, linked, external, target_is_directory=True)
-        with self.assertRaisesRegex(ValueError, "inside the fresh target directory"):
-            self.select_executable(target_directory, target, linked / "fixture.exe")
+            self.assertNotIn("private", str(failure.exception))
 
     def test_rust_modes_reuse_one_git_install_and_keep_selected_metadata(self):
         root = self.repository()
@@ -1012,115 +992,31 @@ class InstalledConsumersTests(unittest.TestCase):
                 required_features=(("rendering", "raster"),),
             ),
         }
-        report = self.work / "features.json"
-        actions, caches = [], set()
-        geometry_issue = None
-        original = rust_git._run_rust
-
-        def edge(name, kind=None):
-            return {"pkg": name, "dep_kinds": [{"kind": kind}]}
-
-        def fake_cargo(command, *, cwd, env):
-            action = command[1]
-            actions.append(action)
-            if action == "-vV":
-                self.assertNotIn("CARGO_HOME", env)
-                return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
-            cache = Path(env["CARGO_HOME"])
-            caches.add(cache)
-            if action == "fetch":
-                self.assertFalse((cwd / "Cargo.lock").exists())
-                self.assertNotIn("--locked", command)
-                manifest = tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))
-                self.assertEqual(
-                    manifest["features"], {"geometry": ["dep:rendering"], "raster": ["geometry"]}
-                )
-                self.assertEqual(
-                    manifest["dependencies"],
-                    {
-                        "recognition": {"git": GIT_URL, "rev": revision},
-                        "rendering": {"git": GIT_URL, "rev": revision, "optional": True},
-                    },
-                )
-                (cwd / "Cargo.lock").write_bytes(lock)
-            if action in {"metadata", "run"}:
-                self.assertIn("--locked", command)
-                self.assertIn("--offline", command)
-                self.assertIn("--no-default-features", command)
-                mode = (
-                    command[command.index("--features") + 1]
-                    if "--features" in command
-                    else "recognition"
-                )
-                if action == "run":
-                    self.assertEqual(Path(command[-1]).name, mode)
-                    self.assertTrue(report.with_suffix(f".{mode}.cargo-metadata.json").exists())
-                    return SimpleNamespace(stdout=mode + " passed\n")
-                self.assertIn("--filter-platform", command)
-                active = modes[mode].packages
-                raster = mode == "raster" or (mode == "geometry" and geometry_issue is not None)
-                entries = [
-                    {"id": "client", "name": "client", "manifest_path": str(cwd / "Cargo.toml")}
-                ]
-                nodes = [{"id": "client", "features": [], "deps": [edge(name) for name in active]}]
-                for name in (*active, "paint"):
-                    manifest = cache / name / "Cargo.toml"
-                    manifest.parent.mkdir(exist_ok=True)
-                    manifest.touch()
-                    source = identity if name in packages else rust_git.PUBLIC_REGISTRY
-                    if mode == "geometry" and geometry_issue == "identity" and name == "rendering":
-                        source = "wrong-source"
-                    entries.append(
-                        {
-                            "id": name,
-                            "name": name,
-                            "source": source,
-                            "manifest_path": str(manifest),
-                        }
-                    )
-                    draws = name == "rendering" and raster
-                    nodes.append(
-                        {
-                            "id": name,
-                            "features": ["raster"] if draws else [],
-                            "deps": [edge("paint", None if draws else "dev")]
-                            if name == "rendering"
-                            else [],
-                        }
-                    )
-                if mode == "geometry" and geometry_issue == "malformed-graph":
-                    del nodes[0]["features"]
-                return SimpleNamespace(
-                    stdout=json.dumps(
-                        {"packages": entries, "resolve": {"root": "client", "nodes": nodes}}
-                    )
-                )
-            return SimpleNamespace(stdout="")
-
-        def rust(*args, **kwargs):
-            return original(*args, runner=fake_cargo, **kwargs)
-
-        def check():
-            with (
-                patch.object(rust_git, "_run_rust", side_effect=rust),
-                patch.object(shutil, "which", return_value="prepared-cargo"),
-            ):
-                rust_c.check_installed(
-                    root=root,
-                    git_url=GIT_URL,
-                    rust_packages=packages,
-                    rust_modes=modes,
-                    argv=["--evidence", str(report)],
-                )
-
-        check()
-        self.assertEqual(
-            self.operations,
-            ["setup", *(["verify"] * (1 + len(modes)))],
+        cargo, configure, log = self.fake_client_cargo(
+            sources=dict.fromkeys(packages, identity) | {"paint": rust_git.PUBLIC_REGISTRY},
+            modes={mode: selection.packages for mode, selection in modes.items()},
+            manifest={
+                "features": {"geometry": ["dep:rendering"], "raster": ["geometry"]},
+                "dependencies": {
+                    "recognition": {"git": GIT_URL, "rev": revision},
+                    "rendering": {"git": GIT_URL, "rev": revision, "optional": True},
+                },
+            },
         )
-        self.assertEqual(actions.count("fetch"), 1)
+        self.use_fake_cargo(cargo)
+
+        def check(report, geometry_issue=None):
+            configure(report=str(report), geometry_issue=geometry_issue, lock=lock.decode())
+            self.cli(root, ["--evidence", str(report)], packages, rust_modes=modes)
+
+        report = self.work / "features.json"
+        check(report)
+        self.assertEqual(
+            self.cargo_actions(log), ["fetch", "metadata", "run"] + ["metadata", "run"] * 2
+        )
+        caches = {Path(command["cache"]) for command in self.cargo_commands(log)}
         self.assertEqual(len(caches), 1)
-        self.assertTrue(not any(cache.exists() for cache in caches))
+        self.assertFalse(any(cache.exists() for cache in caches))
         evidence = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(evidence["state"], "passed")
         self.assertEqual(report.with_suffix(".Cargo.lock").read_bytes(), lock)
@@ -1140,10 +1036,9 @@ class InstalledConsumersTests(unittest.TestCase):
             ("identity", "must retain the exact public SDK Git identities", False),
         ):
             report = self.work / f"rejected-{geometry_issue}.json"
-            actions.clear()
             with self.subTest(issue=geometry_issue), self.assertRaisesRegex(ValueError, diagnostic):
-                check()
-            self.assertEqual(actions.count("run"), 1)
+                check(report, geometry_issue)
+            self.assertEqual(self.cargo_actions(log), ["fetch", "metadata", "run", "metadata"])
             self.assertEqual(
                 report.with_suffix(".geometry.cargo-metadata.json").is_file(), admitted
             )
@@ -1172,71 +1067,36 @@ class InstalledConsumersTests(unittest.TestCase):
             for name in packages
         ).encode()
         report = self.work / "evidence.json"
-        events = []
-        work_dirs = []
-        original = rust_git._run_rust
+        cargo, configure, log = self.fake_client_cargo(
+            sources=dict.fromkeys(packages, identity),
+            fail_run=True,
+        )
+        configure(report=str(report))
 
-        def fake_cargo(command, *, cwd, env):
-            action = command[1]
-            events.append(action)
-            if action == "-vV":
-                self.prepare_verifier.assert_not_called()
-                self.assertNotIn("CARGO_HOME", env)
-                self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
-                return SimpleNamespace(stdout=FIXTURE_RUSTC_REPORT)
-            if action == "metadata":
-                self.assertEqual(command[2:], ["--format-version", "1"])
-                self.prepare_verifier.assert_called_once()
-                self.assertNotIn("CARGO_HOME", self.prepare_verifier.call_args.args[1])
-                self.assertNotIn("CARGO_TARGET_DIR", self.prepare_verifier.call_args.args[1])
-                self.assertEqual(
-                    self.prepare_verifier.call_args.args[1]["RUSTUP_AUTO_INSTALL"], "0"
-                )
-                self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
-                work_dirs.append(cwd.parent.parent)
-                self.assertFalse((cwd / "Cargo.lock").exists())
-                self.assertEqual(list(Path(env["CARGO_HOME"]).iterdir()), [])
-                self.assertEqual(Path(env["CARGO_TARGET_DIR"]), cwd.parent / "target")
-                self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.99.1")
-                self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
-                for key in ("RUSTFLAGS", "GITHUB_TOKEN", "VM_RUNNER_SOURCE_MANIFEST"):
-                    self.assertNotIn(key, env)
-                (cwd / "Cargo.lock").write_bytes(lock)
-                selected = []
-                for name in packages:
-                    manifest = Path(env["CARGO_HOME"]) / "git/checkouts/sdk" / name / "Cargo.toml"
-                    manifest.parent.mkdir(parents=True)
-                    manifest.write_text("dependency", encoding="utf-8")
-                    selected.append(
-                        {"name": name, "source": identity, "manifest_path": str(manifest)}
-                    )
-                return SimpleNamespace(stdout=json.dumps({"packages": selected}))
-            if action == "run":
-                self.assertEqual(command[2:5], ["--locked", "--offline", "--"])
-                self.assertEqual(list(Path(command[-1]).iterdir()), [])
-                self.assertEqual(report.with_suffix(".Cargo.lock").read_bytes(), lock)
-                self.assertTrue(report.with_suffix(".cargo-metadata.json").exists())
-                raise subprocess.CalledProcessError(1, command)
-            return SimpleNamespace(stdout="")
+        def preflight(command, *, cwd, env):
+            self.prepare_verifier.assert_not_called()
+            return self.rustc_preflight(command, cwd=cwd, env=env)
 
-        def rust(*args):
-            return original(*args, runner=fake_cargo)
-
+        self.use_fake_cargo(cargo, runner=preflight)
         with (
-            patch.object(rust_git, "_run_rust", side_effect=rust),
-            patch.object(shutil, "which", return_value="prepared-cargo"),
             patch.dict(os.environ, {"CARGO_HOME": "producer", "RUSTFLAGS": "producer"}),
-            self.assertRaises(subprocess.CalledProcessError),
+            self.assertRaises(subprocess.CalledProcessError) as failure,
         ):
             self.cli(root, ["--language", "rust", "--evidence", str(report)], packages)
+        self.assertEqual(failure.exception.returncode, 1)
+        self.prepare_verifier.assert_called_once()
+        helper_env = self.prepare_verifier.call_args.args[1]
+        self.assertNotIn("CARGO_HOME", helper_env)
+        self.assertNotIn("CARGO_TARGET_DIR", helper_env)
+        self.assertEqual(helper_env["RUSTUP_AUTO_INSTALL"], "0")
         evidence = json.loads(report.read_text(encoding="utf-8"))
         self.assertEqual(evidence["sdkTree"], tree)
         self.assertEqual(evidence["state"], "failed")
         self.assertEqual(evidence["rust"]["gitIdentity"], identity)
         self.assertEqual(evidence["rust"]["cargoLockSHA256"], hashlib.sha256(lock).hexdigest())
-        self.assertEqual(events, ["-vV", "metadata", "run"])
-        self.assertEqual(self.operations, ["setup", "verify"])
-        self.assertTrue(work_dirs and not any(path.exists() for path in work_dirs))
+        self.assertEqual(self.cargo_actions(log), ["metadata", "run"])
+        for command in self.cargo_commands(log):
+            self.assertFalse(Path(command["cwd"]).parent.parent.exists())
 
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")
     def test_evidence_refuses_report_and_selected_rust_sidecar_symlinks_before_work(self):
@@ -1273,23 +1133,23 @@ class InstalledConsumersTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "Requires POSIX symlinks")
     def test_new_sidecar_symlink_cannot_overwrite_producer_and_partial_evidence_survives(self):
         root = self.repository()
+        self.rust_fixture(root)
         sentinel = root / "producer"
         original = sentinel.read_bytes()
         revision = workspace._source_revision(root, None)
         report = self.work / "evidence.json"
-        lock = b"# resolved lock\n"
-
-        def run_rust(root, work, git_url, packages, revision, tree, delivery, resolved):
-            report.with_suffix(".cargo-metadata.json").symlink_to(sentinel)
-            resolved(tree, git_package_identity(git_url, revision), lock, '{"packages": []}', 0)
-            self.fail("A newly occupied sidecar must stop acceptance")
-
-        with patch.object(rust_git, "_run_rust", run_rust), self.assertRaises(FileExistsError):
+        identity = git_package_identity(GIT_URL, revision[0])
+        lock = f'[[package]]\nname = "configuration-storage"\nversion = "1.0.0"\nsource = "{identity}"\n'
+        cargo, configure, log = self.fake_client_cargo(sources={"configuration-storage": identity})
+        configure(report=str(report), occupy_metadata=str(sentinel), lock=lock)
+        self.use_fake_cargo(cargo)
+        with self.assertRaises(FileExistsError):
             self.cli(root, ["--language", "rust", "--evidence", str(report)])
         self.assertEqual(sentinel.read_bytes(), original)
         self.assertEqual(workspace._source_revision(root, None), revision)
-        self.assertEqual(report.with_suffix(".Cargo.lock").read_bytes(), lock)
+        self.assertEqual(report.with_suffix(".Cargo.lock").read_bytes(), lock.encode())
         self.assertEqual(json.loads(report.read_bytes())["state"], "failed")
+        self.assertEqual(self.cargo_actions(log), ["metadata"])
 
     def test_git_replace_cannot_relabel_a_different_producer_tree(self):
         root = self.repository()
@@ -1354,27 +1214,14 @@ class InstalledConsumersTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "clean committed SDK"):
             workspace._source_revision(root, None)
 
-    def test_windows_runs_the_same_fixture_for_native_and_emulated_targets(self):
+    def test_windows_consumer_uses_verified_native_and_emulated_environments(self):
         root = self.repository()
-        packages = ("configuration-storage",)
-        self.rust_fixture(
-            root,
-            manifest=(
-                '[package]\nname = "outside-client"\nversion = "0.0.0"\nedition = "2024"\n'
-                'default-run = "selected"\n[workspace]\n'
-                '[[bin]]\nname = "selected"\npath = "src/main.rs"\n'
-            ),
-        )
-        source = root / "fixtures/consumers/rust/src/bin/other.rs"
-        source.parent.mkdir()
-        source.write_text("fn main() {}\n", encoding="utf-8")
-        self.commit(root)
+        self.rust_fixture(root)
         revision, _ = workspace._source_revision(root, None)
         identity = git_package_identity(GIT_URL, revision)
+        lock = f'[[package]]\nname = "configuration-storage"\nsource = "{identity}"\n'.encode()
+        metadata = '{"packages": []}\n'
         original = rust_git._run_rust
-        ambiguous = "Select the external Rust fixture binary with default-run"
-        wrong_lock = "Cargo.lock must retain the exact public SDK Git identities"
-        wrong_metadata = "Cargo metadata must retain the exact public SDK Git identities"
         linker = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"
         compiler = "CC_x86_64_pc_windows_msvc"
         selected_environment = {
@@ -1394,16 +1241,19 @@ class InstalledConsumersTests(unittest.TestCase):
             compiler: "verified-cl.exe",
         }
 
-        def prepare(*args, **kwargs):
-            verifier = self.prebuilt_verifier(*args, **kwargs)
-
-            def verify(operation, **options):
-                actions.append(operation)
-                return verifier(operation, **options)
-
-            return verify
-
-        self.prepare_verifier.side_effect = prepare
+        def check_environment(env, work):
+            self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.99.1")
+            self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
+            self.assertEqual(env["LIB"], "prepared-msvc")
+            self.assertEqual(env["INCLUDE"], "prepared-sdk")
+            self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
+            self.assertEqual(Path(env["GIT_CONFIG_GLOBAL"]), work / "gitconfig")
+            self.assertEqual(Path(env["TEMP"]), work / "tmp")
+            for name in ("GH_TOKEN", "RUSTFLAGS", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER"):
+                self.assertNotIn(name, env)
+            if reused:
+                self.assertEqual(env[linker], selected_environment[linker])
+                self.assertEqual(env[compiler], selected_environment[compiler])
 
         def msvc(architecture, *, environment, target_architecture):
             self.assertEqual((architecture, target_architecture), (host, target_arch))
@@ -1414,136 +1264,59 @@ class InstalledConsumersTests(unittest.TestCase):
             return dict(environment, LIB="prepared-msvc", INCLUDE="prepared-sdk"), None
 
         def rust(*args, **kwargs):
-            def cargo(command, *, cwd, env):
-                self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.99.1")
-                self.assertEqual(env["RUSTUP_AUTO_INSTALL"], "0")
-                self.assertEqual(env["LIB"], "prepared-msvc")
-                self.assertEqual(env["INCLUDE"], "prepared-sdk")
-                self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "file")
-                self.assertNotIn("GH_TOKEN", env)
-                self.assertNotIn("RUSTFLAGS", env)
-                self.assertNotIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER", env)
-                cache = Path(env["GIT_CONFIG_GLOBAL"])
-                self.assertEqual(cache, args[1] / "gitconfig")
-                self.assertEqual(env["TEMP"], str(args[1] / "tmp"))
-                if reused:
-                    self.assertEqual(env[linker], selected_environment[linker])
-                    self.assertEqual(env[compiler], selected_environment[compiler])
-                if Path(command[0]).suffix == ".exe":
-                    actions.append("execute")
-                    self.assertEqual(Path(command[0]).name, "selected.exe")
-                    self.assertEqual(list(Path(command[1]).iterdir()), [])
-                    return SimpleNamespace(stdout="Installed fixture passed\n")
-                action = command[1]
-                actions.append(action)
-                if action == "-vV":
-                    triple = windows.MSVC_TARGETS[host]
-                    return SimpleNamespace(stdout=f"release: 1.99.1\nhost: {triple}\n")
-                if action == "--print":
-                    self.assertEqual(command[2:], ["target-libdir", "--target", target])
-                    return SimpleNamespace(stdout=str(stdlib))
-                if action == "metadata":
-                    self.assertNotIn("--locked", command)
-                    self.assertNotIn("--offline", command)
-                    self.assertEqual(command[-2:], ["--filter-platform", target])
-                    self.assertFalse((cwd / "Cargo.lock").exists())
-                    self.assertEqual(Path(env["CARGO_HOME"]), args[1] / "cargo-home")
-                    self.assertEqual(Path(env["CARGO_TARGET_DIR"]), args[1] / "target")
-                    self.assertEqual(list(Path(env["CARGO_HOME"]).iterdir()), [])
-                    self.assertFalse(Path(env["CARGO_TARGET_DIR"]).exists())
-                    manifest = tomllib.loads((cwd / "Cargo.toml").read_text(encoding="utf-8"))
-                    self.assertEqual(manifest["package"]["default-run"], "selected")
-                    self.assertEqual(manifest["bin"], [{"name": "selected", "path": "src/main.rs"}])
-                    self.assertEqual(
-                        (cwd / "src/main.rs").read_bytes(),
-                        (root / "fixtures/consumers/rust/src/main.rs").read_bytes(),
-                    )
-                    lock_source = (
-                        "git+https://unlisted.example/sdk" if failure == wrong_lock else identity
-                    )
-                    (cwd / "Cargo.lock").write_text(
-                        f'[[package]]\nname = "{packages[0]}"\nversion = "1.0.0"\nsource = "{identity}"\n'
-                        f'[[package]]\nname = "inactive-target"\nversion = "1.0.0"\nsource = "{lock_source}"\n'
-                    )
-                    manifest = Path(env["CARGO_HOME"]) / "Cargo.toml"
-                    manifest.touch()
+            def rustc(command, *, cwd, env):
+                actions.append(command[1])
+                check_environment(env, args[1])
+                self.assertNotIn("CARGO_HOME", env)
+                if command[1] == "-vV":
                     return SimpleNamespace(
-                        stdout=json.dumps(
-                            {
-                                "resolve": {"root": "client-package"},
-                                "workspace_root": str(cwd),
-                                "packages": [
-                                    {
-                                        "id": "sdk-dependency",
-                                        "name": packages[0],
-                                        "source": "wrong-source"
-                                        if failure == wrong_metadata
-                                        else identity,
-                                        "targets": [{"name": "dependency", "kind": ["bin"]}],
-                                        "manifest_path": str(manifest),
-                                    },
-                                    {
-                                        "id": "client-package",
-                                        "name": "outside-client",
-                                        "default_run": None
-                                        if failure in (ambiguous, wrong_metadata)
-                                        else "selected",
-                                        "targets": [
-                                            {"name": "other", "kind": ["bin"]},
-                                            {"name": "selected", "kind": ["bin"]},
-                                        ],
-                                        "manifest_path": str(cwd / "Cargo.toml"),
-                                    },
-                                ],
-                            }
-                        )
+                        stdout=f"release: 1.99.1\nhost: {windows.MSVC_TARGETS[host]}\n"
                     )
-                if action == "build":
-                    self.assertEqual(command[command.index("--target") + 1], target)
-                    self.assertIn("--locked", command)
-                    self.assertIn("--offline", command)
-                    self.assertEqual(command[command.index("--bin") + 1], "selected")
-                    program = Path(env["CARGO_TARGET_DIR"]) / target / "debug" / "selected.exe"
-                    write_pe(program, windows.MSVC_MACHINES[image_arch])
-                    messages = [
-                        {
-                            "reason": "compiler-artifact",
-                            "package_id": "client-package",
-                            "target": {"name": "selected", "kind": ["bin"]},
-                            "executable": str(program),
-                        },
-                        {"reason": "build-finished", "success": complete},
-                    ]
-                    return SimpleNamespace(stdout="\n".join(map(json.dumps, messages)))
-                return SimpleNamespace(stdout="")
+                self.assertEqual(command[1:], ["--print", "target-libdir", "--target", target])
+                return SimpleNamespace(stdout=str(stdlib))
 
-            return original(*args, runner=cargo, **kwargs)
+            return original(*args, runner=rustc, **kwargs)
+
+        def run_native(verifier, request, *, resolved, mode_completed):
+            actions.append("native")
+            work = verifier.cwd
+            self.assertEqual(request["platform"], target)
+            self.assertEqual(request["target"], target)
+            self.assertEqual(request["delivery"]["revision"], revision)
+            self.assertEqual(
+                request["delivery"]["pins"]["git"], {"configuration-storage": identity}
+            )
+            env = request["environment"]
+            check_environment(env, work)
+            self.assertNotIn("CARGO_HOME", env)
+            self.assertNotIn("CARGO_TARGET_DIR", env)
+            self.assertFalse((work / "cargo-home").exists())
+            self.assertFalse((work / "target").exists())
+            resolved(None, lock, metadata, 1, None)
+            self.assertEqual(report.with_suffix(".Cargo.lock").read_bytes(), lock)
+            self.assertEqual(
+                report.with_suffix(".cargo-metadata.json").read_bytes(), metadata.encode()
+            )
+            return "Installed fixture passed\n"
 
         stdlib = self.directory("target-library")
         stdlib_file = stdlib / "libstd-fixture.rlib"
-        cases = (
-            ("x64", "x64", "x64", True, True, None),
-            ("arm64", "arm64", "arm64", True, True, None),
-            ("arm64", "x64", "x64", True, True, None),
-            ("arm64", "x64", "arm64", True, True, "Expected target-native x64 PE image"),
-            ("arm64", "x64", "x64", False, True, "Install the pinned Rust standard library"),
-            ("x64", "x64", "x64", True, False, "successful native build"),
-            ("x64", "x64", "x64", True, True, ambiguous),
-            ("x64", "x64", "x64", True, True, wrong_lock),
-            ("x64", "x64", "x64", True, True, wrong_metadata),
+        for index, (host, target_arch, prepared, reused, failure) in enumerate(
             (
-                "x64",
-                "arm64",
-                "arm64",
-                True,
-                True,
-                "Select the native Windows Rust target or x64 on ARM64",
-            ),
-        )
-        for index, (host, target_arch, image_arch, prepared, complete, failure) in enumerate(
-            (*cases, cases[2])
+                ("x64", "x64", True, False, None),
+                ("arm64", "arm64", True, False, None),
+                ("arm64", "x64", True, False, None),
+                ("arm64", "x64", True, True, None),
+                ("arm64", "x64", False, False, "Install the pinned Rust standard library"),
+                (
+                    "x64",
+                    "arm64",
+                    True,
+                    False,
+                    "Select the native Windows Rust target or x64 on ARM64",
+                ),
+            )
         ):
-            reused = index == len(cases)
             target = windows.MSVC_TARGETS[target_arch]
             report = self.work / f"windows-consumer-{index}.json"
             actions = []
@@ -1552,18 +1325,12 @@ class InstalledConsumersTests(unittest.TestCase):
             else:
                 stdlib_file.unlink()
             with (
-                self.subTest(
-                    host=host,
-                    target=target_arch,
-                    image=image_arch,
-                    prepared=prepared,
-                    complete=complete,
-                    reused=reused,
-                ),
+                self.subTest(host=host, target=target_arch, prepared=prepared, reused=reused),
                 patch.object(sys, "platform", "win32"),
                 patch.object(windows, "host_architecture", return_value=host),
                 patch.object(windows, "native_msvc_environment", side_effect=msvc) as discovery,
                 patch.object(rust_git, "_run_rust", side_effect=rust),
+                patch.object(rust_git._ConsumerVerifier, "run", run_native),
                 patch.object(shutil, "which", side_effect=lambda exe, **_: "prepared-" + exe),
                 patch.dict(
                     os.environ,
@@ -1589,19 +1356,8 @@ class InstalledConsumersTests(unittest.TestCase):
             evidence = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(evidence["state"], "failed" if failure else "passed")
             if failure:
-                self.assertNotIn("execute", actions)
-                self.assertNotIn("execution", evidence.get("rust", {}))
-                if failure in (ambiguous, wrong_lock, wrong_metadata):
-                    retained = failure == ambiguous
-                    self.assertNotIn("build", actions)
-                    self.assertEqual(actions.count("verify"), 1)
-                    self.assertEqual("rust" in evidence, retained)
-                    self.assertEqual(report.with_suffix(".Cargo.lock").is_file(), retained)
-                    self.assertEqual(report.with_suffix(".cargo-metadata.json").is_file(), retained)
-                if (host, target_arch) == ("x64", "arm64"):
-                    self.assertEqual(actions, [])
-                if not prepared:
-                    self.assertEqual(actions, ["-vV", "--print"])
+                self.assertNotIn("rust", evidence)
+                self.assertEqual(actions, ["-vV", "--print"] if not prepared else [])
                 continue
             self.assertEqual(evidence["rust"]["host"], windows.MSVC_TARGETS[host])
             self.assertEqual(evidence["rust"]["target"], target)
@@ -1609,19 +1365,8 @@ class InstalledConsumersTests(unittest.TestCase):
                 evidence["rust"]["execution"], "emulated" if host != target_arch else "native"
             )
             self.assertEqual(evidence["rust"]["runtimeOutput"], "Installed fixture passed\n")
-            self.assertNotIn("c", evidence)
             self.assertEqual(
-                actions,
-                ["-vV"]
-                + (["--print"] if host != target_arch else [])
-                + [
-                    "setup",
-                    "metadata",
-                    "verify",
-                    "build",
-                    "select-executable",
-                    "execute",
-                ],
+                actions, ["-vV"] + (["--print"] if host != target_arch else []) + ["native"]
             )
 
     def test_windows_rejects_wrong_compiler_host_before_resolving_dependencies(self):

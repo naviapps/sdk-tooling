@@ -1,10 +1,12 @@
-use serde_json::{Value, json};
+use super::super::{Mode, Pins, Result, fixture_dependencies, verify_lock, verify_metadata};
+use crate::git_consumer::Delivery;
+use serde_json::json;
 use std::{
     env,
     ffi::OsStr,
     fs,
     path::{self, Path},
-    process::{Command, Output, Stdio},
+    process::Command,
 };
 
 const ORIGIN: &str = "https://github.com/naviapps/consumer-test.git";
@@ -39,33 +41,13 @@ fn isolated_git(program: impl AsRef<OsStr>, config: &Path) -> Command {
     command
 }
 
-fn request(root: &Path, body: &Value) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sdk-cargo-registry"))
-        .current_dir(root)
-        .arg("installed-consumer")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    serde_json::to_writer(command.stdin.take().unwrap(), body).unwrap();
-    command.wait_with_output().unwrap()
-}
-
-fn admitted(root: &Path, body: &Value) -> Value {
-    let output = request(root, body);
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty());
-    serde_json::from_slice(&output.stdout).unwrap()
-}
-
-fn rejected_identity(root: &Path, body: &Value, label: &str) {
-    let output = request(root, body);
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(output.stdout.is_empty());
+fn rejected_identity<T>(result: Result<T>, label: &str) {
+    let error = result
+        .err()
+        .expect("Expected Git identity admission to fail");
     assert_eq!(
-        output.stderr,
-        format!("The client {label} must retain the exact public SDK Git identities\n").as_bytes()
+        error.to_string(),
+        format!("The client {label} must retain the exact public SDK Git identities")
     );
 }
 
@@ -141,7 +123,6 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
     }
     let tree = git(&["rev-parse", "HEAD^{tree}"]);
     let setup = json!({
-        "operation": "setup",
         "producer_root": sdk,
         "source": sdk,
         "url": ORIGIN,
@@ -158,19 +139,22 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
     write(&occupied, "gitconfig", existing_config);
     let mut blocked_setup = setup.clone();
     blocked_setup["work_uri"] = json!(format!("{work_uri}/occupied"));
-    let blocked = request(&occupied, &blocked_setup);
-    assert_eq!(blocked.status.code(), Some(2), "{blocked:?}");
-    assert!(blocked.stdout.is_empty());
+    let blocked: Delivery = serde_json::from_value(blocked_setup).unwrap();
+    let error = blocked.prepare(&occupied).unwrap_err();
     assert!(
-        String::from_utf8_lossy(&blocked.stderr)
-            .starts_with("Cannot create private Rust consumer Git configuration:")
+        error
+            .to_string()
+            .starts_with("Cannot create private Rust consumer Git configuration:"),
+        "{error}"
     );
     assert_eq!(
         fs::read_to_string(occupied.join("gitconfig")).unwrap(),
         existing_config
     );
 
-    let dependencies = admitted(&root, &setup);
+    let delivery: Delivery = serde_json::from_value(setup).unwrap();
+    let dependencies = fixture_dependencies(&delivery.pins, &delivery.optional).unwrap();
+    delivery.prepare(&root).unwrap();
     assert_eq!(
         git(&["ls-remote", "--get-url", ORIGIN]).trim(),
         format!("{work_uri}/sdk.git")
@@ -183,7 +167,7 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
             "[package]\nname = \"outside-client\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
              [workspace]\n[features]\ndefault = [\"geometry\"]\ngeometry = [\"dep:rendering\"]\n\
              raster = [\"geometry\", \"rendering/raster\"]\n{}",
-            dependencies.as_str().unwrap(),
+            dependencies,
         ),
     );
     write(&client, "src/main.rs", "fn main() {}\n");
@@ -206,13 +190,16 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
     };
     cargo(&["generate-lockfile"]);
     let lock = fs::read_to_string(client.join("Cargo.lock")).unwrap();
-    let mut lock_request =
-        json!({"operation": "verify", "pins": pins, "lock": lock, "windows": false});
-    assert!(admitted(&root, &lock_request).is_null());
+    verify_lock(&lock, &delivery.pins).unwrap();
+    let mut wrong_pins = Pins {
+        git: delivery.pins.git.clone(),
+        registry: Default::default(),
+    };
     let wrong_identity = format!("git+https://example.org/unrelated?rev={revision}#{revision}");
-    lock_request["pins"]["git"]["recognition"] = json!(wrong_identity);
-    rejected_identity(&root, &lock_request, "Cargo.lock");
+    wrong_pins.git.insert("recognition".into(), wrong_identity);
+    rejected_identity(verify_lock(&lock, &wrong_pins), "Cargo.lock");
 
+    let roots = [client.clone(), cargo_home.clone()];
     for (feature, packages, expected) in [
         (
             "",
@@ -242,36 +229,36 @@ fn admits_one_git_lock_and_the_actual_cargo_feature_modes() {
             arguments.extend(["--features", feature]);
         }
         let metadata = cargo(&arguments);
-        let raster_packages = ["raster-support"];
-        let raster_features = [("rendering", "raster")];
         let raster = feature == "raster";
-        let mut verification = json!({
-            "operation": "verify",
-            "pins": pins,
-            "metadata": metadata,
-            "roots": [client, cargo_home],
-            "mode": {
-                "public_packages": ["recognition", "rendering"],
-                "packages": packages,
-                "required_packages": if raster { raster_packages.as_slice() } else { &[] },
-                "excluded_packages": if raster { &[] } else { raster_packages.as_slice() },
-                "required_features": if raster { raster_features.as_slice() } else { &[] },
-                "excluded_features": if raster { &[] } else { raster_features.as_slice() },
-                "excluded_package_affixes": [],
-            },
-            "windows": false,
-        });
-        let resolution = admitted(&root, &verification);
-        assert_eq!(resolution["package_count"], json!(expected.len() + 1));
-        assert_eq!(resolution["normal_dependencies"], json!(expected));
-        assert!(resolution["graph_error"].is_null());
-        assert!(resolution["binary"].is_null());
-        if feature.is_empty() {
-            verification["mode"]["packages"] = json!(["recognition", "rendering"]);
-            rejected_identity(&root, &verification, "Cargo metadata");
-            verification["mode"]["packages"] = json!(packages);
+        let mut mode = Mode {
+            public_packages: ["recognition".into(), "rendering".into()].into(),
+            packages: packages.iter().map(|name| (*name).to_owned()).collect(),
+            required_packages: Default::default(),
+            excluded_packages: Default::default(),
+            required_features: Default::default(),
+            excluded_features: Default::default(),
+            excluded_package_affixes: Default::default(),
+        };
+        let raster_feature = ("rendering".into(), "raster".into());
+        if raster {
+            mode.required_packages.insert("raster-support".into());
+            mode.required_features.insert(raster_feature);
+        } else {
+            mode.excluded_packages.insert("raster-support".into());
+            mode.excluded_features.insert(raster_feature);
         }
-        verification["pins"]["git"]["recognition"] = json!(wrong_identity);
-        rejected_identity(&root, &verification, "Cargo metadata");
+        let verify =
+            |pins: &Pins, mode: &Mode| verify_metadata(&metadata, &roots, pins, Some(mode), false);
+        let resolution = verify(&delivery.pins, &mode).unwrap();
+        assert_eq!(resolution.package_count, expected.len() + 1);
+        assert_eq!(resolution.normal_dependencies.unwrap(), expected);
+        assert!(resolution.graph_error.is_none());
+        assert!(resolution.binary.is_none());
+        if feature.is_empty() {
+            mode.packages.insert("rendering".into());
+            rejected_identity(verify(&delivery.pins, &mode), "Cargo metadata");
+            mode.packages.remove("rendering");
+        }
+        rejected_identity(verify(&wrong_pins, &mode), "Cargo metadata");
     }
 }
