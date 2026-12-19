@@ -230,7 +230,7 @@ pub(super) fn verify_strict_checkout(root: &Path, commit: &str, git: &Path) -> R
     command.args(["rev-parse", "--show-toplevel"]);
     let location = capture(command, "Windows source root", None)?;
     let location = Path::new(std::str::from_utf8(&location)?.trim_end_matches(['\r', '\n']));
-    if location.canonicalize()? != root || strict_checkout_revision(root, git)? != commit {
+    if dunce::canonicalize(location)? != root || strict_checkout_revision(root, git)? != commit {
         return Err("The SDK checkout differs from its accepted revision".into());
     }
     Ok(())
