@@ -8,6 +8,7 @@ rust-version = "1.99"
 
 [dependencies]
 caseless = "0.2.2"
+dunce = "1.0.5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hex = "0.4"
 sdk-windows-pe = { path = "../windows-pe", features = ["msvc"] }
@@ -24,4 +25,8 @@ toml = { version = "1.2", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = [
+  "Wdk_System_SystemServices",
+  "Win32_Storage_FileSystem",
+  "Win32_System_SystemInformation",
+] }

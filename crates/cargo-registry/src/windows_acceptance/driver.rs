@@ -22,7 +22,7 @@ use std::{
 
 /// Run the declared Windows checks, external consumer and owned fixtures.
 pub fn check_windows_rust(root: &Path, arguments: &[OsString]) -> Result<()> {
-    let root = root.canonicalize()?;
+    let root = dunce::canonicalize(root)?;
     let environment = unicode_environment(&env::vars_os().collect())?;
     let mut options = Options {
         hosted: environment
@@ -49,7 +49,9 @@ pub fn check_windows_rust(root: &Path, arguments: &[OsString]) -> Result<()> {
         }
     }
     let directory = tempfile::Builder::new().prefix("sdk-x64-").tempdir()?;
-    let workspace = directory.path().canonicalize()?;
+    // External Windows tools need ordinary DOS paths whenever possible. In
+    // particular Git's local fetch and MSVC's linker use these paths as inputs.
+    let workspace = dunce::canonicalize(directory.path())?;
     if workspace.starts_with(&root) {
         return Err("Windows acceptance workspace must be outside the SDK checkout".into());
     }
@@ -181,7 +183,7 @@ pub fn check_windows_rust(root: &Path, arguments: &[OsString]) -> Result<()> {
         source: commit,
         fingerprint,
         host: host.name().into(),
-        os: windows_version(&selected)?,
+        os: windows_version()?,
         run: environment.get("GITHUB_RUN_ID").cloned(),
         attempt: environment.get("GITHUB_RUN_ATTEMPT").cloned(),
     };
@@ -386,11 +388,12 @@ fn require_ordinary_output(path: &Path) -> Result<()> {
 fn new_output(parent: &Path, name: &str) -> Result<PathBuf> {
     require_ordinary_output(parent)?;
     fs::create_dir_all(parent)?;
-    Ok(tempfile::Builder::new()
-        .prefix(&format!("{name}-"))
-        .tempdir_in(parent)?
-        .keep()
-        .canonicalize()?)
+    Ok(dunce::canonicalize(
+        tempfile::Builder::new()
+            .prefix(&format!("{name}-"))
+            .tempdir_in(parent)?
+            .keep(),
+    )?)
 }
 
 fn static_flags(environment: &Environment) -> Result<String> {
@@ -413,22 +416,78 @@ fn static_flags(environment: &Environment) -> Result<String> {
     Ok(flags.join("\x1f"))
 }
 
-fn windows_version(environment: &Environment) -> Result<String> {
-    let system = environment
-        .get(OsStr::new("SYSTEMROOT"))
-        .ok_or("Missing Windows system root")?;
-    let mut command = Command::new(Path::new(system).join("System32/cmd.exe"));
-    command
-        .args(["/d", "/c", "ver"])
-        .env_clear()
-        .envs(environment);
-    let raw = inspection::capture_limited(command, "Windows version", 4096)?;
-    Ok(String::from_utf8_lossy(&raw).trim().to_owned())
+#[cfg(windows)]
+fn windows_version() -> Result<String> {
+    use windows_sys::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::System::SystemInformation::OSVERSIONINFOW,
+    };
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // The initialized buffer is valid for the duration of the native call.
+    let status = unsafe { RtlGetVersion(&mut version) };
+    if status != 0 {
+        return Err(format!("Cannot read Windows version: NTSTATUS {status:#x}").into());
+    }
+    Ok(format!(
+        "Windows {}.{}.{}",
+        version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber
+    ))
+}
+
+#[cfg(not(windows))]
+fn windows_version() -> Result<String> {
+    Err("Windows version requires a Windows host".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_version_is_available() {
+        let version = windows_version().unwrap();
+        assert!(version.starts_with("Windows "));
+        assert!(version["Windows ".len()..].split('.').count() == 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_detaches_sources_at_an_ordinary_path() {
+        let temp = tempfile::Builder::new()
+            .prefix("sdk source ")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let source = root.join("original");
+        fs::create_dir(&source).unwrap();
+        let git = Path::new("git");
+        let command = || git_checkout::isolated_command(git, &source);
+        run(command().args(["init", "--quiet", "--template="]), None).unwrap();
+        fs::write(source.join("input.txt"), "fixture").unwrap();
+        run(command().args(["add", "input.txt"]), None).unwrap();
+        run(
+            command().args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture",
+            ]),
+            None,
+        )
+        .unwrap();
+        let revision = git_checkout::strict_checkout_revision(&source, git).unwrap();
+        let destination = root.join("detached source");
+        detach(&source, &revision, &destination, git).unwrap();
+        assert_eq!(fs::read(destination.join("input.txt")).unwrap(), b"fixture");
+    }
 
     #[test]
     fn source_identity_and_output_are_bound_to_the_controller_environment() {
