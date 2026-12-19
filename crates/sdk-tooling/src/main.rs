@@ -28,20 +28,9 @@ enum Command {
         operation: Distribution,
     },
     /// Check an external Rust client from Git.
-    #[command(disable_help_flag = true)]
-    RustConsumers(Forwarded),
+    RustConsumers(sdk_cargo_registry::ConsumerOptions),
     /// Run declared Rust SDK acceptance on Windows x64.
-    WindowsRust {
-        /// Run the optional owned fixture.
-        #[arg(long)]
-        desktop: bool,
-        /// Run the optional MSIX fixture.
-        #[arg(long)]
-        packaged_desktop: bool,
-        /// Check a captured workspace without the independent Git consumer.
-        #[arg(long)]
-        workspace_only: bool,
-    },
+    WindowsRust(sdk_cargo_registry::WindowsOptions),
     /// Verify the original notices for selected Cargo dependencies.
     RegistryNotices {
         /// Workspace package name.
@@ -124,25 +113,11 @@ fn run(command: Command) -> Result<ExitCode, Error> {
                 sdk_distribution::check_native(&sdk_root(root)?, platform.as_deref())?;
             }
         },
-        Command::RustConsumers(forwarded) => {
-            sdk_cargo_registry::installed_consumer_cli(forwarded.arguments)
-                .map_err(|error| error as Error)?;
+        Command::RustConsumers(options) => {
+            sdk_cargo_registry::run_consumer(options).map_err(|error| error as Error)?;
         }
-        Command::WindowsRust {
-            desktop,
-            packaged_desktop,
-            workspace_only,
-        } => {
-            let options: Vec<_> = [
-                (desktop, "--desktop"),
-                (packaged_desktop, "--packaged-desktop"),
-                (workspace_only, "--workspace-only"),
-            ]
-            .into_iter()
-            .filter(|(enabled, _)| *enabled)
-            .map(|(_, option)| OsString::from(option))
-            .collect();
-            sdk_cargo_registry::check_windows_rust(&sdk_root(None)?, &options)
+        Command::WindowsRust(options) => {
+            sdk_cargo_registry::check_windows_rust(&sdk_root(None)?, options)
                 .map_err(|error| error as Error)?;
         }
         Command::RegistryNotices { packages, targets } => {

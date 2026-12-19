@@ -90,6 +90,10 @@ struct Arguments {
 
     #[arg(long = "language", value_enum)]
     languages: Vec<Language>,
+
+    /// Leave Rust formatting to the caller's source check; still check dependencies.
+    #[arg(long)]
+    skip_rust_format: bool,
 }
 
 /// Parses the command line and executes the selected checks.
@@ -112,6 +116,9 @@ fn execute(arguments: Arguments, policy: Policy) -> Result<(), Error> {
     if arguments.operation == Operation::CheckWorkflows && !arguments.languages.is_empty() {
         return Err("--language is available for check and format".into());
     }
+    if arguments.skip_rust_format && arguments.operation != Operation::Check {
+        return Err("--skip-rust-format is available for check".into());
+    }
     let root = match arguments.root {
         Some(root) => root,
         None => std::env::current_dir()?,
@@ -129,5 +136,12 @@ fn execute(arguments: Arguments, policy: Policy) -> Result<(), Error> {
     } else {
         &arguments.languages
     };
-    checks::check(&root, &files, arguments.operation, languages, policy)
+    checks::check(
+        &root,
+        &files,
+        arguments.operation,
+        languages,
+        arguments.skip_rust_format,
+        policy,
+    )
 }

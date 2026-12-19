@@ -12,6 +12,8 @@ mod declaration;
 mod evidence;
 mod prepare;
 mod run;
+#[path = "../../temp_workspace.rs"]
+mod temp_workspace;
 
 pub use prepare::ConsumerOptions;
 
@@ -606,50 +608,12 @@ fn verify_normal_graph<'a>(
 #[cfg(test)]
 mod tests;
 
-/// Standalone installed-consumer command using the SDK's selected host tools.
-pub fn installed_consumer_cli(
-    arguments: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Result<()> {
+/// Run an installed consumer with the selected host tools.
+pub fn run_consumer(options: ConsumerOptions) -> Result<()> {
     use sdk_windows_pe::msvc::{self, Architecture};
-    let mut options = ConsumerOptions::default();
-    let mut arguments = arguments.into_iter();
-    let value = |arguments: &mut _| -> Result<std::ffi::OsString> {
-        Iterator::next(arguments).ok_or_else(|| "Missing installed consumer option value".into())
-    };
-    let text = |value: std::ffi::OsString| -> Result<String> {
-        value
-            .into_string()
-            .map_err(|_| "Expected a UTF-8 installed consumer option".into())
-    };
-    while let Some(argument) = arguments.next() {
-        match argument.to_str().unwrap_or_default() {
-            "--revision" => options.revision = Some(text(value(&mut arguments)?)?),
-            "--git-source" => options.git_source = Some(value(&mut arguments)?.into()),
-            "--git-dependency-source" => options
-                .git_dependency_sources
-                .push(text(value(&mut arguments)?)?),
-            "--git-dependencies-from-lock" => options.git_dependencies_from_lock = true,
-            "--evidence" => options.evidence = Some(value(&mut arguments)?.into()),
-            "--windows-architecture" => {
-                options.windows_architecture = Some(text(value(&mut arguments)?)?)
-            }
-            "--help" | "-h" => {
-                println!(
-                    "rust-consumers [--revision SHA] [--git-source PATH] [--git-dependency-source HTTPS_URL=PATH] [--git-dependencies-from-lock] [--evidence PATH] [--windows-architecture arm64|x64]"
-                );
-                return Ok(());
-            }
-            _ => return Err("Unknown installed consumer option".into()),
-        }
-    }
     let host_environment: msvc::Environment = std::env::vars_os().collect();
-    let environment = if let Some(target) = options.windows_architecture.as_deref() {
+    let environment = if let Some(target) = options.windows_architecture {
         let host = msvc::host_architecture()?;
-        let target = match target {
-            "arm64" => Architecture::Arm64,
-            "x64" => Architecture::X64,
-            _ => return Err("Select MSVC target arm64 or x64".into()),
-        };
         if host == Architecture::X64 && target == Architecture::Arm64 {
             return Err("Select the native Windows Rust target or x64 on ARM64".into());
         }
@@ -678,25 +642,7 @@ pub fn installed_consumer_cli(
     let root = std::env::current_dir()?;
     let work = tempfile::Builder::new().prefix("sdk-").tempdir()?;
     let result = check_declared_consumer(&root, options, &environment, work.path());
-    #[cfg(not(windows))]
-    let cleanup = work.close();
-    #[cfg(windows)]
-    let cleanup = {
-        // Windows can hold executable file locks briefly after exit.
-        let path = work.keep();
-        let mut result = std::fs::remove_dir_all(&path);
-        for delay in [100, 200, 400, 800, 1600, 3200, 6400, 12800] {
-            if !result
-                .as_ref()
-                .is_err_and(|error| matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145)))
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(delay));
-            result = std::fs::remove_dir_all(&path);
-        }
-        result
-    };
+    let cleanup = temp_workspace::close(work);
     match (result, cleanup) {
         (Err(error), Err(cleanup)) => {
             Err(format!("{error}; could not remove consumer workspace: {cleanup}").into())

@@ -7,7 +7,7 @@ use serde::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::OpenOptions,
     io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
@@ -388,11 +388,25 @@ fn retained(version: String, read: impl Fn(&str, u64) -> Result<Vec<u8>>) -> Res
     })
 }
 
-fn compiler_text(root: &Path, compiler: &OsStr, args: [&str; 2]) -> Result<String> {
+fn compiler_text(
+    root: &Path,
+    compiler: &OsStr,
+    args: [&str; 2],
+    environment: Option<&BTreeMap<OsString, OsString>>,
+) -> Result<String> {
     let error = "The selected Rust compiler could not provide its notice provenance";
     // A temporary file keeps stdout bounded on read without blocking a child on a pipe.
     let mut output = tempfile::tempfile()?;
-    let mut child = Command::new(compiler)
+    let mut command = Command::new(compiler);
+    if let Some(environment) = environment {
+        command.env_clear().envs(environment);
+    }
+    #[cfg(unix)]
+    if environment.is_some() {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
         .args(args)
         .current_dir(root)
         .envs([("RUSTUP_AUTO_INSTALL", "0"), ("CARGO_NET_OFFLINE", "true")])
@@ -415,6 +429,11 @@ fn compiler_text(root: &Path, compiler: &OsStr, args: [&str; 2]) -> Result<Strin
                 thread::sleep(Duration::from_millis(10));
             }
             _ => {
+                #[cfg(unix)]
+                if environment.is_some() {
+                    // SAFETY: The child owns this process group and has not been reaped.
+                    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error.into());
@@ -432,7 +451,26 @@ fn compiler_text(root: &Path, compiler: &OsStr, args: [&str; 2]) -> Result<Strin
 
 /// Verify the selected rustc's release, commit, installed sysroot and library notice.
 pub fn read_compiler(root: &Path, retained: &Retained, compiler: &OsStr) -> Result<CompilerNotice> {
-    let report = compiler_text(root, compiler, ["--version", "--verbose"])?
+    read_compiler_in_environment(root, retained, compiler, None)
+}
+
+/// Verify the compiler and library notice using an explicit process environment.
+pub fn read_compiler_with_environment(
+    root: &Path,
+    retained: &Retained,
+    compiler: &OsStr,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<CompilerNotice> {
+    read_compiler_in_environment(root, retained, compiler, Some(environment))
+}
+
+fn read_compiler_in_environment(
+    root: &Path,
+    retained: &Retained,
+    compiler: &OsStr,
+    environment: Option<&BTreeMap<OsString, OsString>>,
+) -> Result<CompilerNotice> {
+    let report = compiler_text(root, compiler, ["--version", "--verbose"], environment)?
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let releases = report
@@ -449,7 +487,8 @@ pub fn read_compiler(root: &Path, retained: &Retained, compiler: &OsStr) -> Resu
         .lines()
         .next()
         .ok_or("Rust compiler did not report its identity")?;
-    let sysroot = PathBuf::from(compiler_text(root, compiler, ["--print", "sysroot"])?.trim());
+    let sysroot =
+        PathBuf::from(compiler_text(root, compiler, ["--print", "sysroot"], environment)?.trim());
     if !sysroot.is_absolute() || !sysroot.is_dir() {
         return Err("Rust compiler did not report an installed absolute sysroot".into());
     }

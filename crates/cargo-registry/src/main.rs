@@ -1,10 +1,8 @@
 use sdk_cargo_registry::{
-    PackageRequest, Result, capture_notices, capture_snapshot, clean_builds,
-    native_output_inventory, prepare_native_from_workspace, read_workspace_lock,
-    require_remote_source, support_inputs, verify_retained, verify_selected_notices_from_workspace,
+    PackageRequest, Result, capture_notices, capture_snapshot, native_output_inventory,
+    prepare_native_from_workspace, read_workspace_lock, require_remote_source, support_inputs,
+    verify_retained, verify_selected_notices_from_workspace,
 };
-#[cfg(feature = "consumer-checks")]
-use sdk_cargo_registry::{check_windows_rust, installed_consumer_cli};
 use serde::Deserialize;
 use std::{
     env,
@@ -38,19 +36,6 @@ fn notice_directory(directory: &OsStr) -> Result<&str> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    #[cfg(feature = "consumer-checks")]
-    if let [command, arguments @ ..] = args.as_slice()
-        && command == "rust-consumers"
-    {
-        return installed_consumer_cli(arguments.iter().cloned());
-    }
-
-    if let [command, root, paths @ ..] = args.as_slice()
-        && command == "clean-builds"
-        && !paths.is_empty()
-    {
-        return clean_builds(Path::new(root), paths);
-    }
     if let [command, directory] = args.as_slice()
         && command == "native-output-inventory"
     {
@@ -59,12 +44,6 @@ fn run() -> Result<()> {
         serde_json::to_writer(&mut stdout, &inventory)?;
         writeln!(stdout)?;
         return Ok(());
-    }
-    #[cfg(feature = "consumer-checks")]
-    if let [command, root, options @ ..] = args.as_slice()
-        && command == "windows-rust-check"
-    {
-        return check_windows_rust(Path::new(root), options);
     }
     if let [command, root] = args.as_slice()
         && command == "support-inputs"
@@ -93,7 +72,6 @@ fn run() -> Result<()> {
                 "[verify-selected-notices | capture notice-directory | ",
                 "snapshot [notice-directory] | ",
                 "prepare-native [notice-directory]] < request.json\n",
-                "       sdk-cargo-registry windows-rust-check sdk-root [options] (consumer-checks feature)\n",
                 "       sdk-cargo-registry support-inputs sdk-root",
             )
             .into());

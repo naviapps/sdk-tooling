@@ -1,6 +1,9 @@
 //! Execute the admitted Windows plan from one native process.
 
-use super::{Acceptance, Fixtures, Options, ReceiptContext, SOURCE_CHANGED, TARGET, lower_hex};
+use super::{
+    Acceptance, Fixtures, Options, ReceiptContext, SOURCE_CHANGED, TARGET, WindowsOptions,
+    lower_hex,
+};
 use crate::{
     Result, git_checkout,
     graph::CargoMetadata,
@@ -12,7 +15,7 @@ use sdk_windows_pe::msvc::{self, Architecture, Environment};
 use std::{
     collections::BTreeMap,
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -21,10 +24,13 @@ use std::{
 };
 
 /// Run the declared Windows checks, external consumer and owned fixtures.
-pub fn check_windows_rust(root: &Path, arguments: &[OsString]) -> Result<()> {
+pub fn check_windows_rust(root: &Path, arguments: WindowsOptions) -> Result<()> {
     let root = dunce::canonicalize(root)?;
     let environment = unicode_environment(&env::vars_os().collect())?;
-    let mut options = Options {
+    let options = Options {
+        desktop: arguments.desktop,
+        packaged_desktop: arguments.packaged_desktop,
+        workspace_only: arguments.workspace_only,
         hosted: environment
             .get("GITHUB_ACTIONS")
             .is_some_and(|value| value == "true"),
@@ -33,21 +39,7 @@ pub fn check_windows_rust(root: &Path, arguments: &[OsString]) -> Result<()> {
             .is_some_and(|value| value == "github-hosted"),
         captured_commit: environment.get("VM_RUNNER_SOURCE_COMMIT").cloned(),
         captured_fingerprint: environment.get("VM_RUNNER_SOURCE_FINGERPRINT").cloned(),
-        ..Options::default()
     };
-    for argument in arguments {
-        match argument.to_str() {
-            Some("--desktop") => options.desktop = true,
-            Some("--packaged-desktop") => options.packaged_desktop = true,
-            Some("--workspace-only") => options.workspace_only = true,
-            _ => {
-                return Err(
-                    "Usage: windows-rust [--desktop] [--packaged-desktop] [--workspace-only]"
-                        .into(),
-                );
-            }
-        }
-    }
     let directory = tempfile::Builder::new().prefix("sdk-x64-").tempdir()?;
     // External Windows tools need ordinary DOS paths whenever possible. In
     // particular Git's local fetch and MSVC's linker use these paths as inputs.
@@ -149,7 +141,7 @@ pub fn check_windows_rust(root: &Path, arguments: &[OsString]) -> Result<()> {
         let options = ConsumerOptions {
             revision: Some(commit.clone()),
             evidence: Some(super::inputs::consumer_report(&workspace)),
-            windows_architecture: Some("x64".into()),
+            windows_architecture: Some(Architecture::X64),
             ..ConsumerOptions::default()
         };
         check_declared_consumer(&root, options, &unicode_environment(&selected)?, &work)?;

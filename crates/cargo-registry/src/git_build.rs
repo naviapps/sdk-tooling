@@ -56,12 +56,29 @@ pub fn verify_git_build_sources(
     lock_bytes: &[u8],
     requests: &[GitBuildRequest<'_>],
 ) -> Result<Vec<VerifiedGitBuild>> {
+    verify_git_build_sources_in_environment(lock_bytes, requests, None)
+}
+
+/// Verify Git build sources with an explicit process environment for Git inspection.
+pub fn verify_git_build_sources_with_environment(
+    lock_bytes: &[u8],
+    requests: &[GitBuildRequest<'_>],
+    environment: &git_checkout::Environment,
+) -> Result<Vec<VerifiedGitBuild>> {
+    verify_git_build_sources_in_environment(lock_bytes, requests, Some(environment))
+}
+
+fn verify_git_build_sources_in_environment(
+    lock_bytes: &[u8],
+    requests: &[GitBuildRequest<'_>],
+    environment: Option<&git_checkout::Environment>,
+) -> Result<Vec<VerifiedGitBuild>> {
     let lock = Lock::parse(lock_bytes)?;
     let selected = requests
         .iter()
         .map(|request| Selection::request(&request.package, SelectionMode::Build(request)))
         .collect::<Result<Vec<_>>>()?;
-    let mut captured = capture(&lock.index(), selected, &[".git"])?;
+    let mut captured = capture(&lock.index(), selected, &[".git"], environment)?;
     captured.sort_unstable_by_key(|source| source.position);
     Ok(captured
         .into_iter()
@@ -92,7 +109,7 @@ pub fn verify_git_package_notices(
             )
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut captured = capture(&lock.index(), selected, &[".git"])?;
+    let mut captured = capture(&lock.index(), selected, &[".git"], None)?;
     captured.sort_unstable_by_key(|source| source.position);
     Ok(captured
         .into_iter()
@@ -386,7 +403,7 @@ pub(crate) fn capture_git(
             mode: SelectionMode::Snapshot,
         })
         .collect();
-    Ok(capture(index, selected, SNAPSHOT_EXCLUDED)?
+    Ok(capture(index, selected, SNAPSHOT_EXCLUDED, None)?
         .into_iter()
         .map(|source| GitSource {
             package: source.package,
@@ -401,6 +418,7 @@ fn capture(
     index: &LockIndex<'_>,
     selected: Vec<Selection<'_>>,
     excluded: &[&str],
+    environment: Option<&git_checkout::Environment>,
 ) -> Result<Vec<CapturedSource>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut identities = BTreeSet::new();
@@ -433,9 +451,12 @@ fn capture(
             .ok_or("Git dependency requires a crate directory")?;
         let root = match roots.entry((directory.to_owned(), revision.clone())) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                entry.insert(git_checkout::checkout_root(directory, &revision)?)
-            }
+            Entry::Vacant(entry) => entry.insert(git_checkout::checkout_root_in_environment(
+                directory,
+                &revision,
+                Path::new("git"),
+                environment,
+            )?),
         };
         groups
             .entry((root.clone(), revision))
@@ -444,7 +465,7 @@ fn capture(
     }
     let mut captured = Vec::new();
     for ((root, revision), packages) in groups {
-        git_checkout::check_clean(&root)?;
+        git_checkout::check_clean_in_environment(&root, environment)?;
         let mut notice_inputs = NoticeInputs::default();
         let scopes = packages
             .into_iter()
@@ -458,6 +479,7 @@ fn capture(
             scopes,
             excluded,
             &notice_inputs.manifests,
+            environment,
         )?);
     }
     Ok(captured)
@@ -469,6 +491,7 @@ fn capture_checkout(
     mut scopes: Vec<PackageScope>,
     excluded: &[&str],
     notice_manifests: &BTreeMap<String, Option<WorkspaceManifest>>,
+    environment: Option<&git_checkout::Environment>,
 ) -> Result<Vec<CapturedSource>> {
     let mut worktree = BTreeSet::new();
     let mut searched = BTreeSet::new();
@@ -487,7 +510,7 @@ fn capture_checkout(
     } else {
         query.iter().map(String::as_str).collect()
     };
-    let tree = git_checkout::tree(root, revision, &paths)?;
+    let tree = git_checkout::tree(root, revision, &paths, environment)?;
     for entry in tree_records(&tree) {
         let (metadata, name) = entry?;
         let path = Path::new(name);

@@ -383,9 +383,11 @@ name = "sdk-cargo-registry"
 version = "0.1.0"
 dependencies = [
  "caseless",
+ "clap",
  "dunce",
  "flate2",
  "hex",
+ "libc",
  "sdk-windows-pe",
  "serde",
  "serde_json",

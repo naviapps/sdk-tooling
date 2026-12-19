@@ -8,7 +8,9 @@ Run `sdk-tooling quality check` in the SDK root with the repository's pinned
 mise tools. Use `quality format` to format owned sources and
 `--language data` to select Markdown, JSON, TOML, YAML and workflow checks.
 Rust formatting belongs to rustfmt, dependency checks to Cargo Machete, and
-runtime verification to the SDK's own Clippy and workspace tests.
+runtime verification to the SDK's own Clippy and workspace tests. When the
+current source-check task already checks Rust formatting, use
+`quality check --skip-rust-format` to run the remaining checks.
 
 The Rust quality driver selects tracked and unignored source files, rejects
 linked inputs and skips generated output, vendored files and original notices.
@@ -127,6 +129,10 @@ artifact inventory and verifies that the staged and published bytes agree.
 The `cargo-build-receipt` catalog role supplies the standalone Cargo
 compiler-artifact verifier for product-owned native producers. Keep the exact
 selected Cargo graph, compiler identity and build flags in the product receipt.
+The `sdk-cargo-consumer-identity` crate exposes the same verifier as
+`record_request` and `verify_request`; enable its `source-bytes` feature to
+compare `RECEIPT_SOURCE` with the retained catalog input before linking its
+implementation to a product-owned verifier.
 
 ### Generated C declarations
 

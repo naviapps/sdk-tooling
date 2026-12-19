@@ -238,7 +238,7 @@ fn record(fields: &mut Fields<'_>) -> Check<String> {
     Ok(output)
 }
 
-fn verify(fields: &mut Fields<'_>) -> Check<String> {
+fn verify(fields: &mut Fields<'_>) -> Check<()> {
     let selected = fields.next()?;
     let library = fields.next()?;
     let mut expected = fields.list()?;
@@ -286,28 +286,47 @@ fn verify(fields: &mut Fields<'_>) -> Check<String> {
             return Err(ORDERED_BUILD);
         }
     }
-    Ok(String::new())
+    Ok(())
+}
+
+fn request_fields(request: &[u8]) -> Check<Fields<'_>> {
+    let input = std::str::from_utf8(request).map_err(|_| INVALID_WIRE)?;
+    Ok(Fields(input.split('\0')))
+}
+
+/// Check the native Cargo artifact records and return ordered JSON receipt units.
+pub fn record_request(request: &[u8]) -> Check<String> {
+    let mut fields = request_fields(request)?;
+    let output = record(&mut fields)?;
+    fields.finish()?;
+    Ok(output)
+}
+
+/// Verify the portable receipt units against the selected dependency graph.
+pub fn verify_request(request: &[u8]) -> Check<()> {
+    let mut fields = request_fields(request)?;
+    verify(&mut fields)?;
+    fields.finish()
 }
 
 fn run() -> Check<()> {
-    let mut input = String::new();
+    let mut input = Vec::new();
     io::stdin()
-        .read_to_string(&mut input)
+        .read_to_end(&mut input)
         .map_err(|_| INVALID_WIRE)?;
-    let mut fields = Fields(input.split('\0'));
     let output = match env::args().nth(1).as_deref() {
-        Some("record") => record(&mut fields),
-        Some("verify") => verify(&mut fields),
+        Some("record") => record_request(&input),
+        Some("verify") => return verify_request(&input),
         _ => Err("Invalid Cargo build evidence operation"),
     }?;
-    fields.finish()?;
     io::stdout()
         .lock()
         .write_all(output.as_bytes())
         .map_err(|_| "Cannot write Cargo build receipt")
 }
 
-fn main() -> ExitCode {
+/// Run the standalone verifier from stdin, keeping its exit status and diagnostics.
+pub fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

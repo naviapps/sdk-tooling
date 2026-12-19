@@ -1,6 +1,6 @@
 //! Admit the SDK checkout and execute its pinned producer on hosted runners.
 
-use crate::{Error, MANIFEST, PLATFORMS, Plan, load_plan};
+use crate::{Error, MANIFEST, PLATFORMS, Plan, load_document, parse_plan};
 use clap::Args;
 use serde::Deserialize;
 use serde_json::{Value as Json, json};
@@ -38,12 +38,12 @@ type Environment = BTreeMap<OsString, OsString>;
 
 #[derive(Args)]
 pub struct HostedArguments {
-    #[arg(value_parser = ["identity", "plan", "macos", "windows", "linux"])]
-    mode: String,
+    #[arg(value_parser = PLATFORMS)]
+    platform: String,
     sdk: String,
     revision: String,
     #[arg(long)]
-    tooling: Option<PathBuf>,
+    tooling: PathBuf,
     #[arg(long)]
     tooling_repository: Option<String>,
 }
@@ -188,8 +188,9 @@ fn admit_plan(
     environment: &Environment,
 ) -> Result<(Plan, String), Error> {
     verify_checkout(root, revision, repository, environment, true)?;
-    let plan = load_plan(root)?;
-    let pin = tooling_revision(&read_table(root, MANIFEST)?)?.to_owned();
+    let document = load_document(root)?;
+    let plan = parse_plan(&document)?;
+    let pin = tooling_revision(&document)?.to_owned();
     Ok((plan, pin))
 }
 
@@ -199,29 +200,13 @@ pub(crate) fn run(arguments: HostedArguments, root: &Path) -> Result<(), Error> 
         .or_else(|| env::var("GITHUB_REPOSITORY").ok())
         .unwrap_or_default();
     let sdk_repository = sdk_repository(&repository, &arguments.sdk, &arguments.revision)?;
-    if arguments.mode == "identity" {
-        return write_output(&[("repository", &sdk_repository)]);
-    }
-
     let source = root.canonicalize()?;
     let mut environment = child_environment(env::vars_os(), &arguments.revision);
     let (plan, pin) = admit_plan(&source, &arguments.revision, &sdk_repository, &environment)?;
-    if arguments.mode == "plan" {
-        let workflow = workflow_plan(&plan, &pin);
-        let values: Vec<_> = workflow
-            .iter()
-            .map(|(key, value)| (*key, value.as_str()))
-            .collect();
-        return write_output(&values);
-    }
-
-    if !plan.contains_key(&arguments.mode) {
+    if !plan.contains_key(&arguments.platform) {
         return Err("SDK distribution configuration does not declare this platform".into());
     }
-    let tooling = arguments
-        .tooling
-        .ok_or("Distribution checks require --tooling with the pinned checkout")?
-        .canonicalize()?;
+    let tooling = arguments.tooling.canonicalize()?;
     verify_checkout(&tooling, &pin, &repository, &environment, false)?;
     if let Some(temp) = environment
         .get(OsStr::new("RUNNER_TEMP"))
@@ -230,7 +215,7 @@ pub(crate) fn run(arguments: HostedArguments, root: &Path) -> Result<(), Error> 
         let temp = temp.clone();
         environment.insert("TMPDIR".into(), temp);
     }
-    execute(&source, &arguments.mode, &plan, &environment, &tooling)
+    execute(&source, &arguments.platform, &plan, &environment, &tooling)
 }
 
 fn is_revision(value: &str) -> bool {
@@ -476,10 +461,6 @@ fn regular_file(root: &Path, relative: &Path) -> Result<PathBuf, Error> {
     .into())
 }
 
-fn read_table(root: &Path, relative: &str) -> Result<Table, Error> {
-    Ok(fs::read_to_string(regular_file(root, Path::new(relative))?)?.parse()?)
-}
-
 fn tooling_revision(manifest: &Table) -> Result<&str, Error> {
     let tooling = manifest
         .get("tooling")
@@ -490,19 +471,6 @@ fn tooling_revision(manifest: &Table) -> Result<&str, Error> {
         .and_then(Value::as_str)
         .filter(|value| tooling.len() == 1 && is_revision(value))
         .ok_or_else(|| "Declare only a full lowercase Git SHA in [tooling].revision".into())
-}
-
-fn workflow_plan(plan: &Plan, pin: &str) -> [(&'static str, String); 2] {
-    let platforms = PLATFORMS
-        .iter()
-        .filter(|platform| plan.contains_key(**platform))
-        .map(|platform| format!("\"{platform}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    [
-        ("revision", pin.to_owned()),
-        ("platforms", format!("[{platforms}]")),
-    ]
 }
 
 fn write_output(values: &[(&str, &str)]) -> Result<(), Error> {
@@ -657,14 +625,6 @@ mod tests {
         ] {
             assert!(!environment.contains_key(OsStr::new(name)));
         }
-        let plan = BTreeMap::from([("windows".into(), vec![vec!["cargo".into()]])]);
-        assert_eq!(
-            workflow_plan(&plan, &revision),
-            [
-                ("revision", revision),
-                ("platforms", "[\"windows\"]".into())
-            ]
-        );
     }
 
     #[test]

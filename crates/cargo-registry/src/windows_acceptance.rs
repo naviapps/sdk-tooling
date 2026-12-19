@@ -4,7 +4,9 @@ use crate::{
     Result, check_relative_path,
     git_consumer::{Pin, git_pins, resolve_pinned_checkouts},
     graph::CargoMetadata,
-    is_link, sha256_hex, support_inputs,
+    is_link,
+    sdk_manifest::{self, MANIFEST},
+    sha256_hex, support_inputs,
     workspace::input_file,
 };
 use serde::Deserialize;
@@ -21,7 +23,6 @@ mod inputs;
 pub use driver::check_windows_rust;
 mod schedule;
 
-const MANIFEST: &str = "sdk-tooling.toml";
 const TARGET: &str = "x86_64-pc-windows-msvc";
 const SOURCE_CHANGED: &str = "Windows Rust sources or tools changed during acceptance";
 
@@ -34,6 +35,19 @@ struct ReceiptContext {
     os: String,
     run: Option<String>,
     attempt: Option<String>,
+}
+
+#[derive(Default, clap::Args)]
+pub struct WindowsOptions {
+    /// Run the optional owned fixture.
+    #[arg(long)]
+    pub desktop: bool,
+    /// Run the optional MSIX fixture.
+    #[arg(long)]
+    pub packaged_desktop: bool,
+    /// Check a captured workspace without the independent Git consumer.
+    #[arg(long)]
+    pub workspace_only: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -453,15 +467,7 @@ fn read_input(root: &Path, name: &str) -> Result<Vec<u8>> {
 }
 
 fn plan(text: &str, options: Options) -> Result<Plan> {
-    let document: Table = toml::from_str(text).map_err(|_| format!("Cannot parse {MANIFEST}"))?;
-    if let Some(name) = document.keys().find(|name| {
-        !matches!(
-            name.as_str(),
-            "tooling" | "native" | "checks" | "distribution"
-        )
-    }) {
-        return Err(format!("Unknown {MANIFEST} section: {name}").into());
-    }
+    let document = sdk_manifest::parse(text)?;
     // Only the accepted declaration is typed here. Distribution and producer
     // checks have separate readers.
     let declaration: Declaration = document

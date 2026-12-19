@@ -10,14 +10,17 @@ use toml::{Table, Value};
 use unicode_general_category::get_general_category;
 
 mod hosted;
+#[path = "../../sdk_manifest.rs"]
+mod sdk_manifest;
+#[path = "../../temp_workspace.rs"]
+mod temp_workspace;
 pub use hosted::{HostedArguments, HostedPlanArguments};
+use sdk_manifest::MANIFEST;
 
 pub type Error = Box<dyn std::error::Error>;
 type Plan = BTreeMap<String, Vec<Vec<String>>>;
 
-const MANIFEST: &str = "sdk-tooling.toml";
 pub const PLATFORMS: [&str; 3] = ["macos", "windows", "linux"];
-const SECTIONS: [&str; 3] = ["tooling", "checks", "distribution"];
 
 /// Read and print the declared command plan from an SDK checkout.
 pub fn plan(root: &Path) -> Result<(), Error> {
@@ -45,28 +48,13 @@ pub fn check_native(root: &Path, platform: Option<&str>) -> Result<(), Error> {
         scratch.path(),
         &executable,
     );
-    let cleanup = remove_workspace(scratch);
-    result?;
-    cleanup?;
-    Ok(())
-}
-
-fn remove_workspace(scratch: tempfile::TempDir) -> io::Result<()> {
-    #[cfg(not(windows))]
-    return scratch.close();
-    #[cfg(windows)]
-    {
-        // After a fixture exits, Windows may briefly retain open handles.
-        // Take ownership of the path once so TempDir does not delete it twice.
-        let path = scratch.keep();
-        for delay in [100, 200, 400, 800, 1600, 3200, 6400, 12800] {
-            match fs::remove_dir_all(&path) {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(delay)),
-            }
+    let cleanup = temp_workspace::close(scratch);
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => {
+            Err(format!("{error}; could not remove distribution workspace: {cleanup}").into())
         }
-        fs::remove_dir_all(path)
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), cleanup) => Ok(cleanup?),
     }
 }
 
@@ -81,6 +69,10 @@ pub fn run_hosted_plan(arguments: HostedPlanArguments) -> Result<(), Error> {
 }
 
 fn load_plan(root: &Path) -> Result<Plan, Error> {
+    parse_plan(&load_document(root)?)
+}
+
+fn load_document(root: &Path) -> Result<Table, Error> {
     let root = root.canonicalize()?;
     let manifest = root.join(MANIFEST);
     let ordinary = manifest.is_file()
@@ -89,23 +81,10 @@ fn load_plan(root: &Path) -> Result<Plan, Error> {
     if !ordinary {
         return Err(format!("Expected an ordinary {MANIFEST} at {}", root.display()).into());
     }
-    parse_plan(&fs::read_to_string(manifest)?)
+    Ok(sdk_manifest::parse(&fs::read_to_string(manifest)?)?)
 }
 
-fn parse_plan(text: &str) -> Result<Plan, Error> {
-    let data: Table = text.parse()?;
-    let mut unknown: Vec<_> = data
-        .keys()
-        .filter(|key| !SECTIONS.contains(&key.as_str()))
-        .collect();
-    unknown.sort_unstable();
-    if !unknown.is_empty() {
-        return Err(format!(
-            "Unknown {MANIFEST} section: {}",
-            unknown.into_iter().cloned().collect::<Vec<_>>().join(", ")
-        )
-        .into());
-    }
+fn parse_plan(data: &Table) -> Result<Plan, Error> {
     let distribution = data
         .get("distribution")
         .and_then(Value::as_table)
@@ -237,7 +216,7 @@ mod tests {
             commands = [["make", " ", " café ", "e\u0301", "日本語"]]
         "#;
         assert_eq!(
-            parse_plan(source).unwrap()["linux"][0],
+            parse_plan(&sdk_manifest::parse(source).unwrap()).unwrap()["linux"][0],
             ["make", " ", " café ", "e\u{0301}", "日本語"]
         );
         for invalid in [
@@ -248,7 +227,10 @@ mod tests {
             r#"["make", "\uE000"]"#,
         ] {
             let source = format!("[distribution.linux]\ncommands = [{invalid}]");
-            assert!(parse_plan(&source).is_err(), "{invalid}");
+            assert!(
+                parse_plan(&sdk_manifest::parse(&source).unwrap()).is_err(),
+                "{invalid}"
+            );
         }
     }
 

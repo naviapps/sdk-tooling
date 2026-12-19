@@ -26,6 +26,9 @@ mod installed_consumer;
 mod native_outputs;
 mod remote;
 mod retained;
+#[cfg(feature = "consumer-checks")]
+#[path = "../../sdk_manifest.rs"]
+mod sdk_manifest;
 mod snapshot;
 mod support_inputs;
 #[cfg(feature = "consumer-checks")]
@@ -36,7 +39,7 @@ mod workspace;
 pub use cleanup::clean_builds;
 pub use git_build::{
     GitBuildRequest, GitNoticeRequest, VerifiedGitBuild, verify_git_build_sources,
-    verify_git_package_notices,
+    verify_git_build_sources_with_environment, verify_git_package_notices,
 };
 #[doc(hidden)]
 pub use git_notice::verify_inherited_notice;
@@ -44,7 +47,7 @@ pub use git_notice::verify_inherited_notice;
 pub use graph::{select_graphs, select_locked_graph_from_metadata};
 #[cfg(feature = "consumer-checks")]
 #[doc(hidden)]
-pub use installed_consumer::{ConsumerOptions, check_declared_consumer, installed_consumer_cli};
+pub use installed_consumer::{ConsumerOptions, check_declared_consumer, run_consumer};
 #[doc(hidden)]
 pub use native_outputs::native_output_inventory;
 #[doc(hidden)]
@@ -62,7 +65,7 @@ pub use snapshot::{
 pub use support_inputs::support_inputs;
 #[cfg(feature = "consumer-checks")]
 #[doc(hidden)]
-pub use windows_acceptance::check_windows_rust;
+pub use windows_acceptance::{WindowsOptions, check_windows_rust};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

@@ -1,6 +1,14 @@
 [package]
 name = "sdk-cargo-consumer-identity"
 version = "0.1.0"
+autobins = false
 edition = "2024"
 license = "MIT"
 publish = false
+
+[features]
+source-bytes = []
+
+[[bin]]
+name = "sdk-cargo-build-receipt"
+path = "src/main.rs"

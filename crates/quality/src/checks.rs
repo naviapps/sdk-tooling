@@ -24,6 +24,7 @@ pub(crate) fn check(
     files: &[String],
     operation: Operation,
     languages: &[Language],
+    skip_rust_format: bool,
     policy: Policy,
 ) -> Result<(), Error> {
     let mut tools = Tools::new(root, policy.tools);
@@ -78,7 +79,7 @@ pub(crate) fn check(
         )?;
     }
     if languages.contains(&Language::Rust) {
-        check_rust(root, write, &mut tools)?;
+        check_rust(root, write, skip_rust_format, &mut tools)?;
     }
     if !write && languages.contains(&Language::Data) {
         check_workflows(root, files, policy.workflows, &mut tools)?;
@@ -287,20 +288,27 @@ fn check_swift(
     run(root, &mut lint)
 }
 
-fn check_rust(root: &Path, write: bool, tools: &mut Tools<'_>) -> Result<(), Error> {
+fn check_rust(
+    root: &Path,
+    write: bool,
+    skip_format: bool,
+    tools: &mut Tools<'_>,
+) -> Result<(), Error> {
     let manifest = root.join("Cargo.toml");
     if !manifest.is_file() {
         return Ok(());
     }
-    let mut command = Command::new("cargo");
-    command
-        .args(["fmt", "--manifest-path"])
-        .arg(manifest)
-        .arg("--all");
-    if !write {
-        command.args(["--", "--check"]);
+    if !skip_format {
+        let mut command = Command::new("cargo");
+        command
+            .args(["fmt", "--manifest-path"])
+            .arg(manifest)
+            .arg("--all");
+        if !write {
+            command.args(["--", "--check"]);
+        }
+        run(root, &mut command)?;
     }
-    run(root, &mut command)?;
     if !write {
         run(
             root,

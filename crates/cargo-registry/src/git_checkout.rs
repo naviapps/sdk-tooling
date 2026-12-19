@@ -1,6 +1,12 @@
-use crate::{Result, inspection::capture, is_link};
+use crate::{
+    Result,
+    inspection::{capture, capture_owned},
+    is_link,
+};
 use std::{
+    collections::BTreeMap,
     env,
+    ffi::OsString,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -10,6 +16,8 @@ const NULL_DEVICE: &str = "nul";
 #[cfg(not(windows))]
 const NULL_DEVICE: &str = "/dev/null";
 
+pub(super) type Environment = BTreeMap<OsString, OsString>;
+
 pub(super) fn is_commit_id(revision: &str) -> bool {
     revision.len() == 40
         && revision
@@ -18,13 +26,22 @@ pub(super) fn is_commit_id(revision: &str) -> bool {
 }
 
 pub(super) fn checkout_root(crate_dir: &Path, revision: &str) -> Result<PathBuf> {
-    checkout_root_with_git(crate_dir, revision, Path::new("git"))
+    checkout_root_in_environment(crate_dir, revision, Path::new("git"), None)
 }
 
 pub(super) fn checkout_root_with_git(
     crate_dir: &Path,
     revision: &str,
     git: &Path,
+) -> Result<PathBuf> {
+    checkout_root_in_environment(crate_dir, revision, git, None)
+}
+
+pub(super) fn checkout_root_in_environment(
+    crate_dir: &Path,
+    revision: &str,
+    git: &Path,
+    environment: Option<&Environment>,
 ) -> Result<PathBuf> {
     if !is_commit_id(revision) {
         return Err("Git dependency requires a full immutable commit SHA".into());
@@ -36,6 +53,7 @@ pub(super) fn checkout_root_with_git(
         &["rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"],
         None,
         git,
+        environment,
     )?;
     let (location, head) = std::str::from_utf8(&output)
         .map_err(|_| mismatch)?
@@ -90,10 +108,20 @@ fn ordinary_directory(path: &Path) -> Result<()> {
 }
 
 pub(super) fn check_clean(root: &Path) -> Result<()> {
-    let status = inspect(
+    check_clean_in_environment(root, None)
+}
+
+pub(super) fn check_clean_in_environment(
+    root: &Path,
+    environment: Option<&Environment>,
+) -> Result<()> {
+    let status = inspect_with_input(
         root,
         "Git worktree status",
         &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+        None,
+        Path::new("git"),
+        environment,
     )?;
     if status
         .split(|byte| *byte == 0)
@@ -104,7 +132,12 @@ pub(super) fn check_clean(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn tree(root: &Path, revision: &str, paths: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn tree(
+    root: &Path,
+    revision: &str,
+    paths: &[&str],
+    environment: Option<&Environment>,
+) -> Result<Vec<u8>> {
     let mut arguments = vec![
         "--literal-pathspecs",
         "ls-tree",
@@ -116,7 +149,14 @@ pub(super) fn tree(root: &Path, revision: &str, paths: &[&str]) -> Result<Vec<u8
         arguments.push("--");
         arguments.extend_from_slice(paths);
     }
-    inspect(root, "Git source tree", &arguments)
+    inspect_with_input(
+        root,
+        "Git source tree",
+        &arguments,
+        None,
+        Path::new("git"),
+        environment,
+    )
 }
 
 pub(super) fn top_level_tree(root: &Path, tree: &str) -> Result<Vec<u8>> {
@@ -150,11 +190,12 @@ pub(super) fn cat_notice_blobs(root: &Path, input: Vec<u8>) -> Result<Vec<u8>> {
         &["cat-file", "--batch"],
         Some(input),
         Path::new("git"),
+        None,
     )
 }
 
 fn inspect(root: &Path, operation: &str, arguments: &[&str]) -> Result<Vec<u8>> {
-    inspect_with_input(root, operation, arguments, None, Path::new("git"))
+    inspect_with_input(root, operation, arguments, None, Path::new("git"), None)
 }
 
 fn inspect_with_input(
@@ -163,29 +204,53 @@ fn inspect_with_input(
     arguments: &[&str],
     input: Option<Vec<u8>>,
     git: &Path,
+    environment: Option<&Environment>,
 ) -> Result<Vec<u8>> {
-    let mut command = isolated_command(git, root);
+    let mut command = isolated_command_in_environment(git, root, environment);
     command.args(arguments);
-    capture(command, operation, input)
+    if environment.is_some() {
+        capture_owned(command, operation, input)
+    } else {
+        capture(command, operation, input)
+    }
 }
 
 pub(super) fn isolated_command(git: &Path, root: &Path) -> Command {
+    isolated_command_in_environment(git, root, None)
+}
+
+fn isolated_command_in_environment(
+    git: &Path,
+    root: &Path,
+    environment: Option<&Environment>,
+) -> Command {
     let mut command = Command::new(git);
+    if let Some(environment) = environment {
+        command
+            .env_clear()
+            .envs(environment.iter().filter(|(name, _)| {
+                !name
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("GIT_")
+            }));
+    } else {
+        for (name, _) in env::vars_os() {
+            if name
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                command.env_remove(name);
+            }
+        }
+    }
     command
         .current_dir(root)
         .arg("-c")
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .args(["-c", "core.fsmonitor=false", "-c", "core.longpaths=true"])
         .stderr(Stdio::null());
-    for (name, _) in env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            command.env_remove(name);
-        }
-    }
     command.envs([
         ("GIT_ALLOW_PROTOCOL", ""),
         ("GIT_CONFIG_GLOBAL", NULL_DEVICE),

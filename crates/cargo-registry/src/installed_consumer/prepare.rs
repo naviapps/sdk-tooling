@@ -17,14 +17,34 @@ use std::{
     process::Command,
 };
 
-#[derive(Default)]
+#[derive(Default, clap::Args)]
 pub struct ConsumerOptions {
+    /// Full SDK Git revision (defaults to clean HEAD).
+    #[arg(long)]
     pub revision: Option<String>,
+    /// Local Git source for the producer.
+    #[arg(long)]
     pub git_source: Option<PathBuf>,
+    /// Additional verified Git mirror (HTTPS_URL=PATH).
+    #[arg(long = "git-dependency-source")]
     pub git_dependency_sources: Vec<String>,
+    /// Resolve Git dependency mirrors from the locked producer workspace.
+    #[arg(long)]
     pub git_dependencies_from_lock: bool,
+    /// Retain evidence at a new path outside the SDK checkout.
+    #[arg(long)]
     pub evidence: Option<PathBuf>,
-    pub windows_architecture: Option<String>,
+    /// Select the Windows target architecture (arm64 or x64).
+    #[arg(long, value_parser = parse_architecture, value_name = "ARCH")]
+    pub windows_architecture: Option<Architecture>,
+}
+
+fn parse_architecture(value: &str) -> std::result::Result<Architecture, String> {
+    match value {
+        "arm64" => Ok(Architecture::Arm64),
+        "x64" => Ok(Architecture::X64),
+        _ => Err("Select MSVC target arm64 or x64".into()),
+    }
 }
 
 type Environment = BTreeMap<String, String>;
@@ -63,12 +83,7 @@ pub(super) fn prepare(
         .values()
         .map(|pin| pin.git.clone())
         .collect();
-    let target = match options.windows_architecture.as_deref() {
-        Some("x64") => Some(Architecture::X64),
-        Some("arm64") => Some(Architecture::Arm64),
-        Some(_) => return Err("Select MSVC target arm64 or x64".into()),
-        None => None,
-    };
+    let target = options.windows_architecture;
     let host = target
         .map(|target| {
             let host = msvc::host_architecture()?;

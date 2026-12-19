@@ -3,7 +3,7 @@ use crate::{
     Lock, Result,
     git_consumer::{Pin, git_pins},
     remote::require_canonical_git_url,
-    workspace,
+    sdk_manifest, workspace,
 };
 use serde::Deserialize;
 use std::{
@@ -66,17 +66,9 @@ pub(super) struct DeclaredPlan {
 }
 
 pub(super) fn read_plan(root: &Path, revision: &str) -> Result<DeclaredPlan> {
-    let input = workspace::read_input(root, Path::new("sdk-tooling.toml"))?
+    let input = workspace::read_input(root, Path::new(sdk_manifest::MANIFEST))?
         .ok_or("Expected an ordinary sdk-tooling.toml")?;
-    let document: toml::Table = toml::from_slice(&input.bytes)?;
-    if document.keys().any(|name| {
-        !matches!(
-            name.as_str(),
-            "tooling" | "native" | "checks" | "distribution"
-        )
-    }) {
-        return Err("Unknown sdk-tooling.toml section".into());
-    }
+    let document = sdk_manifest::parse(std::str::from_utf8(&input.bytes)?)?;
     let declaration = document
         .get("checks")
         .and_then(|checks| checks.get("rust_consumers"))
